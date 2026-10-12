@@ -298,3 +298,164 @@ fn connect_rejects_nonzero_response_version() {
         assert!(err.to_string().contains("response version"));
     });
 }
+
+#[test]
+fn udp_association_loopback_through_vless_inbound() {
+    block_on(async {
+        std::env::set_var("RUST_XRAY_VLESS_UDP_DOWNLINK_GRACE_MS", "300");
+        // UDP echo target the inbound will dial via freedom.
+        let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        let echo_task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            loop {
+                let (len, peer) = echo.recv_from(&mut buf).await.unwrap();
+                echo.send_to(&buf[..len], peer).await.unwrap();
+            }
+        });
+
+        // VLESS inbound listener.
+        let inbound = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let inbound_addr = inbound.local_addr().unwrap();
+        let users = std::sync::Arc::new(VlessUserManager::new(
+            "test-in",
+            vec![VlessClient {
+                id: uuid::Uuid::from_bytes(USER_ID),
+                email: Some("user@example.com".to_string()),
+                flow: None,
+                level: None,
+                testseed: crate::vless::UPSTREAM_DEFAULT_TESTSEED,
+                reverse_tag: None,
+            }],
+        ));
+        let inbound_task = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = inbound.accept().await else {
+                    break;
+                };
+                let users = users.clone();
+                tokio::spawn(async move {
+                    let _ = crate::vless::handle_vless_tcp_inbound(
+                        socket,
+                        users.as_ref(),
+                        None,
+                        None,
+                        None,
+                    )
+                    .await;
+                });
+            }
+        });
+
+        let dial = super::VlessOutboundDialConfig {
+            address: "127.0.0.1".to_string(),
+            port: inbound_addr.port(),
+            user_id: uuid::Uuid::from_bytes(USER_ID),
+            flow: String::new(),
+            encryption: "none".to_string(),
+            reverse_tag: None,
+            security: crate::vless::outbound::VlessOutboundSecurity::Plain,
+        };
+        let association = super::VlessOutboundUdpAssociation::connect(
+            &dial,
+            &VlessDestination::Ip("127.0.0.1".parse().unwrap(), echo_addr.port()),
+            &OutboundConnectRuntime::shared(),
+        )
+        .await
+        .unwrap();
+
+        association.send(b"udp-over-vless-outbound").await.unwrap();
+        let payload = tokio::time::timeout(Duration::from_secs(5), association.recv())
+            .await
+            .expect("echo timeout")
+            .expect("recv")
+            .expect("payload");
+        assert_eq!(payload, b"udp-over-vless-outbound");
+
+        // Uplink EOF: server keeps downlink open only for the grace window.
+        association.shutdown_uplink().await.unwrap();
+        let closed = tokio::time::timeout(Duration::from_secs(5), association.recv()).await;
+        assert!(
+            matches!(closed, Ok(Err(_) | Ok(None))),
+            "association should drain then close"
+        );
+
+        inbound_task.abort();
+        echo_task.abort();
+    });
+}
+
+#[test]
+fn routed_dispatch_udp_returns_vless_association() {
+    block_on(async {
+        // Full loop: routed dispatch resolves the association against a live
+        // VLESS inbound without sending data.
+        let inbound = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let inbound_addr = inbound.local_addr().unwrap();
+        let users = std::sync::Arc::new(VlessUserManager::new(
+            "test-in",
+            vec![VlessClient {
+                id: uuid::Uuid::from_bytes(USER_ID),
+                email: Some("user@example.com".to_string()),
+                flow: None,
+                level: None,
+                testseed: crate::vless::UPSTREAM_DEFAULT_TESTSEED,
+                reverse_tag: None,
+            }],
+        ));
+        let inbound_task = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = inbound.accept().await else {
+                    break;
+                };
+                let users = users.clone();
+                tokio::spawn(async move {
+                    let _ = crate::vless::handle_vless_tcp_inbound(
+                        socket,
+                        users.as_ref(),
+                        None,
+                        None,
+                        None,
+                    )
+                    .await;
+                });
+            }
+        });
+
+        let outbound = serde_json::from_str::<crate::config::xray::raw::OutboundObject>(
+            &format!(
+                r#"{{"tag": "vless-udp", "protocol": "vless", "settings": {{"address": "127.0.0.1", "port": {}, "id": "00000000-0000-0000-0000-000000000001", "encryption": "none"}}}}"#,
+                inbound_addr.port()
+            ),
+        )
+        .unwrap();
+        let manager = crate::runtime::RuntimeOutboundManager::new();
+        manager.register_startup_outbound(&outbound).unwrap();
+
+        let association = tokio::time::timeout(
+            Duration::from_secs(5),
+            crate::routing::connect_routed_outbound(
+                "vless-udp",
+                &VlessDestination::Ip("127.0.0.1".parse().unwrap(), 5300),
+                &manager,
+                OutboundConnectRuntime::shared(),
+                crate::routing::NetworkKind::Udp,
+            ),
+        )
+        .await
+        .expect("dispatch timeout")
+        .expect("dispatch");
+
+        match association {
+            crate::routing::RoutedOutbound::UdpVless(assoc) => {
+                assert_eq!(
+                    assoc.destination(),
+                    &VlessDestination::Ip("127.0.0.1".parse().unwrap(), 5300)
+                );
+            }
+            _ => panic!("expected UdpVless association"),
+        }
+
+        inbound_task.abort();
+    });
+}

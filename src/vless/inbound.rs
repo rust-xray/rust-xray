@@ -36,6 +36,7 @@ use crate::vless::reverse::{
 };
 use crate::vless::udp_relay::{
     relay_vless_udp_bidirectional, relay_vless_udp_split_with_overflow_alert,
+    relay_vless_udp_split_with_vless, relay_vless_udp_vless_bidirectional,
 };
 use crate::vless::udp_session::VlessUdpRelayOptions;
 use crate::vless::user_manager::{user_id_hint, VlessAuthenticatedClient, VlessUserManager};
@@ -401,6 +402,7 @@ struct VlessUdpRelayPrepared<S> {
     stream: S,
     udp: Option<Arc<tokio::net::UdpSocket>>,
     target: Option<std::net::SocketAddr>,
+    udp_vless: Option<Arc<crate::vless::outbound::VlessOutboundUdpAssociation>>,
     blackhole: bool,
     initial_payload: Vec<u8>,
     auth: VlessAuthenticatedClient,
@@ -792,6 +794,7 @@ where
 
         let mut udp_socket = None;
         let mut udp_target = None;
+        let mut udp_vless: Option<Arc<crate::vless::outbound::VlessOutboundUdpAssociation>> = None;
         let mut blackhole = false;
 
         if let Some(router) = router {
@@ -849,12 +852,15 @@ where
                                 ),
                             ));
                         }
+                        Ok(crate::routing::RoutedOutbound::UdpVless(association)) => {
+                            udp_vless = Some(Arc::new(association));
+                        }
                         Ok(crate::routing::RoutedOutbound::Stream(_)) => {
                             return Err(stage_error(
                                 RealityAcceptedStage::Vless,
                                 std::io::Error::new(
-                                    std::io::ErrorKind::Unsupported,
-                                    "vless outbound native UDP is not implemented yet",
+                                    std::io::ErrorKind::InvalidInput,
+                                    "proxied TCP stream outbound selected for VLESS UDP request",
                                 ),
                             ));
                         }
@@ -908,6 +914,7 @@ where
                 stream,
                 udp: udp_socket,
                 target: udp_target,
+                udp_vless,
                 blackhole,
                 initial_payload,
                 auth,
@@ -1050,6 +1057,15 @@ where
                             std::io::Error::new(
                                 std::io::ErrorKind::InvalidInput,
                                 "freedom UDP outbound selected for VLESS TCP request",
+                            ),
+                        ));
+                    }
+                    Ok(crate::routing::RoutedOutbound::UdpVless(_)) => {
+                        return Err(stage_error(
+                            RealityAcceptedStage::Vless,
+                            std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                "vless outbound UDP association selected for VLESS TCP request",
                             ),
                         ));
                     }
@@ -1227,6 +1243,7 @@ where
         stream,
         udp,
         target,
+        udp_vless,
         blackhole,
         initial_payload,
         auth,
@@ -1234,16 +1251,27 @@ where
         command,
     } = prepared;
     let relay_started = Instant::now();
-    let relay_result = relay_vless_udp_bidirectional(
-        stream,
-        udp,
-        target,
-        blackhole,
-        initial_payload,
-        stats,
-        VlessUdpRelayOptions::from_env(),
-    )
-    .await;
+    let relay_result = if let Some(association) = udp_vless {
+        relay_vless_udp_vless_bidirectional(
+            stream,
+            association,
+            initial_payload,
+            stats,
+            VlessUdpRelayOptions::from_env(),
+        )
+        .await
+    } else {
+        relay_vless_udp_bidirectional(
+            stream,
+            udp,
+            target,
+            blackhole,
+            initial_payload,
+            stats,
+            VlessUdpRelayOptions::from_env(),
+        )
+        .await
+    };
     finish_vless_udp_relay(
         VlessUdpRelayFinished {
             auth,
@@ -1271,6 +1299,7 @@ where
         stream,
         udp,
         target,
+        udp_vless,
         blackhole,
         initial_payload,
         auth,
@@ -1279,17 +1308,29 @@ where
     } = prepared;
     let RealityTls13RelaySplit { reader, writer, .. } = stream.split_for_relay()?;
     let relay_started = Instant::now();
-    let relay_result = relay_vless_udp_split_with_overflow_alert(
-        reader,
-        writer,
-        udp,
-        target,
-        blackhole,
-        initial_payload,
-        stats,
-        VlessUdpRelayOptions::from_env(),
-    )
-    .await;
+    let relay_result = if let Some(association) = udp_vless {
+        relay_vless_udp_split_with_vless(
+            reader,
+            writer,
+            association,
+            initial_payload,
+            stats,
+            VlessUdpRelayOptions::from_env(),
+        )
+        .await
+    } else {
+        relay_vless_udp_split_with_overflow_alert(
+            reader,
+            writer,
+            udp,
+            target,
+            blackhole,
+            initial_payload,
+            stats,
+            VlessUdpRelayOptions::from_env(),
+        )
+        .await
+    };
     finish_vless_udp_relay(
         VlessUdpRelayFinished {
             auth,

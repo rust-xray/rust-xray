@@ -131,7 +131,7 @@ async fn measure_delay_tagged_unbounded(
 
     match routed {
         RoutedOutbound::Blackhole => Err("blackhole outbound cannot relay probe".to_string()),
-        RoutedOutbound::Udp { .. } => {
+        RoutedOutbound::Udp { .. } | RoutedOutbound::UdpVless(_) => {
             Err("UDP outbound cannot relay HTTP observatory probe".to_string())
         }
         RoutedOutbound::Tcp(stream) => {

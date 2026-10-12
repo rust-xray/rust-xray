@@ -193,9 +193,15 @@ in the proto config and decode on demand at dial time
 
 `connect_routed_outbound` (`src/routing/dispatch.rs`) dials VLESS outbounds
 into `RoutedOutbound::Stream` (a boxed `AsyncReadWrite` stream); freedom TCP
-remains `RoutedOutbound::Tcp`. Native UDP over VLESS outbound is an explicit
-unsupported error. Mux children routed to a VLESS outbound dial one child
-request per substream.
+remains `RoutedOutbound::Tcp`. Native VLESS UDP over an outbound opens a
+`command=Udp` association into `RoutedOutbound::UdpVless`
+(`src/vless/outbound.rs`): framed `[u16 length][payload]` uplink datagrams to
+the fixed request destination, a decoded downlink queue, and uplink-EOF
+shutdown with the server's bounded post-EOF downlink grace. The inbound native
+UDP path and generic Mux UDP/XUDP associations both consume the association
+through the shared relay (`src/vless/udp_relay.rs`). Per-packet destination
+overrides are not representable on a native association and fail fast. Mux
+children routed to a VLESS outbound dial one child request per substream.
 
 ### Vision and VLESS Encryption
 

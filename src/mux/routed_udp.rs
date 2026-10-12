@@ -27,6 +27,7 @@ pub(crate) enum RoutedUdpAssociation {
         runtime: Arc<OutboundConnectRuntime>,
         default_target: SocketAddr,
     },
+    Vless(Arc<crate::vless::outbound::VlessOutboundUdpAssociation>),
     Blackhole,
 }
 
@@ -72,6 +73,7 @@ impl RoutedUdpAssociation {
                     runtime,
                     default_target: target,
                 }),
+                RoutedOutbound::UdpVless(association) => Ok(Self::Vless(Arc::new(association))),
                 RoutedOutbound::Blackhole => Ok(Self::Blackhole),
                 RoutedOutbound::Stream(_) => Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
@@ -99,7 +101,7 @@ impl RoutedUdpAssociation {
     }
 
     pub(crate) fn has_downlink(&self) -> bool {
-        matches!(self, Self::Freedom { .. })
+        matches!(self, Self::Freedom { .. } | Self::Vless(_))
     }
 
     pub(crate) async fn send_to(
@@ -109,6 +111,19 @@ impl RoutedUdpAssociation {
     ) -> std::io::Result<()> {
         match self {
             Self::Blackhole => Ok(()),
+            Self::Vless(association) => {
+                // A native VLESS UDP association is fixed to its request
+                // destination; per-packet overrides are not representable.
+                if let Some(destination) = destination {
+                    if destination != association.destination() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "vless outbound UDP association is fixed to its request destination",
+                        ));
+                    }
+                }
+                association.send(payload).await
+            }
             Self::Freedom {
                 socket,
                 runtime,
@@ -145,6 +160,24 @@ impl RoutedUdpAssociation {
                 let (len, peer) = socket.recv_from(buf).await?;
                 Ok(Some((len, VlessDestination::Ip(peer.ip(), peer.port()))))
             }
+            Self::Vless(association) => match association.recv().await? {
+                Some(payload) => {
+                    if payload.len() > buf.len() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "vless outbound UDP datagram {} bytes exceeds read buffer {}",
+                                payload.len(),
+                                buf.len()
+                            ),
+                        ));
+                    }
+                    let len = payload.len();
+                    buf[..len].copy_from_slice(&payload);
+                    Ok(Some((len, association.destination().clone())))
+                }
+                None => Ok(None),
+            },
         }
     }
 }

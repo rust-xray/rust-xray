@@ -11,7 +11,7 @@ use crate::outbound::runtime::OutboundConnectRuntime;
 use crate::routing::context::{NetworkKind, RouteContext};
 use crate::routing::sniff::sniff_protocol_from_payload;
 use crate::runtime::{OutboundProtocol, RuntimeOutboundManager};
-use crate::vless::outbound::connect_vless_outbound_tcp;
+use crate::vless::outbound::{connect_vless_outbound_tcp, connect_vless_outbound_udp};
 use crate::vless::protocol::VlessDestination;
 use crate::vless::user_manager::VlessAuthenticatedClient;
 
@@ -25,6 +25,8 @@ pub enum RoutedOutbound {
         socket: UdpSocket,
         target: std::net::SocketAddr,
     },
+    /// Native VLESS UDP association over a VLESS outbound.
+    UdpVless(crate::vless::outbound::VlessOutboundUdpAssociation),
     Blackhole,
     Reverse,
 }
@@ -115,12 +117,6 @@ pub async fn connect_routed_outbound(
             }
         },
         OutboundProtocol::Vless => {
-            if network == NetworkKind::Udp {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::Unsupported,
-                    "vless outbound native UDP is not implemented yet",
-                ));
-            }
             let handler_config = outbound_manager
                 .outbound_handler_config(outbound_tag)
                 .ok_or_else(|| {
@@ -141,6 +137,11 @@ pub async fn connect_routed_outbound(
                          {reverse_tag}); it cannot serve routed traffic directly"
                     ),
                 ));
+            }
+            if network == NetworkKind::Udp {
+                let association =
+                    connect_vless_outbound_udp(&dial, destination, &connect_runtime).await?;
+                return Ok(RoutedOutbound::UdpVless(association));
             }
             let stream =
                 connect_vless_outbound_tcp(&dial, destination, &[], &connect_runtime).await?;

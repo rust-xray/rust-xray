@@ -187,10 +187,11 @@ client-harness limitations and deterministic-only rows are identified in
   "none"`, `flow: ""`, plain TCP dial, per-mux-child dialing, bridge-side
   reverse, and REALITY client transport (`security: "reality"`, X25519;
   deterministic auth round-trip plus a full in-process handshake mirror in
-  `tests/unit/reality/client.rs`) are working. Outbound VLESS Encryption,
-  Vision flow, TLS (non-REALITY) client transport, native UDP, and the
-  X25519MLKEM768 client share remain explicit fail-fast rejections; the
-  outbound ClientHello has no uTLS fingerprint parity.
+  `tests/unit/reality/client.rs`) and native UDP outbound (`command=Udp`
+  association; deterministic loopback in `tests/unit/vless/outbound.rs`) are
+  working. Outbound VLESS Encryption, Vision flow, TLS (non-REALITY) client
+  transport, and the X25519MLKEM768 client share remain explicit fail-fast
+  rejections; the outbound ClientHello has no uTLS fingerprint parity.
 - **PROTOCOL GAP:** remaining outbound protocol ecosystem, FakeDNS, DNS
   inbound/dokodemo hijack, and full Xray DNS behavior.
 - **PROTOCOL GAP:** full Vision splice/zero-copy parity; REALITY accepted-path

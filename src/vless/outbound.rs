@@ -219,6 +219,16 @@ pub async fn connect_vless_outbound_tcp(
     Ok(stream)
 }
 
+/// Dial the configured VLESS server and open a native UDP association
+/// (`command=Udp`) for `destination`.
+pub async fn connect_vless_outbound_udp(
+    dial: &VlessOutboundDialConfig,
+    destination: &VlessDestination,
+    connect_runtime: &Arc<OutboundConnectRuntime>,
+) -> std::io::Result<VlessOutboundUdpAssociation> {
+    VlessOutboundUdpAssociation::connect(dial, destination, connect_runtime).await
+}
+
 /// Read the bounded VLESS response header `[version, addons_len, addons...]`
 /// from the server (addons length is inherently bounded to 255).
 pub async fn read_vless_response_header<S>(stream: &mut S) -> std::io::Result<(u8, Vec<u8>)>
@@ -230,6 +240,166 @@ where
     let mut addons = vec![0u8; header[1] as usize];
     stream.read_exact(&mut addons).await?;
     Ok((header[0], addons))
+}
+
+/// Queue depth for datagrams decoded from the upstream server before a
+/// receiver drains them (bounded; mirrors the mux downlink sizing).
+const UDP_ASSOCIATION_DOWNLINK_QUEUE: usize = 64;
+
+/// Client-side native VLESS UDP association (`command=Udp`).
+///
+/// Mirrors the server-side relay contract: the request destination is the
+/// association's fixed target, uplink datagrams are framed
+/// `[u16 length][payload]`, and the association lives until the uplink closes
+/// (the server keeps draining downlink for a bounded grace period after EOF).
+pub struct VlessOutboundUdpAssociation {
+    destination: VlessDestination,
+    writer: Arc<tokio::sync::Mutex<tokio::io::WriteHalf<VlessOutboundStream>>>,
+    downlink: tokio::sync::Mutex<Option<tokio::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>>>,
+    reader_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for VlessOutboundUdpAssociation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VlessOutboundUdpAssociation")
+            .field("destination", &self.destination)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for VlessOutboundUdpAssociation {
+    fn drop(&mut self) {
+        if let Some(task) = self.reader_task.take() {
+            task.abort();
+        }
+    }
+}
+
+impl VlessOutboundUdpAssociation {
+    /// Open the association: dial, send the `command=Udp` request for
+    /// `destination`, consume the response header, and start the downlink
+    /// decoder.
+    pub async fn connect(
+        dial: &VlessOutboundDialConfig,
+        destination: &VlessDestination,
+        connect_runtime: &Arc<OutboundConnectRuntime>,
+    ) -> std::io::Result<Self> {
+        let mut stream = connect_vless_server_stream(dial, connect_runtime).await?;
+
+        let request = VlessRequest {
+            version: 0,
+            user_id: dial.user_id,
+            command: VlessCommand::Udp,
+            destination: destination.clone(),
+            additional_info: Vec::new(),
+        };
+        stream.write_all(&encode_vless_request(&request)?).await?;
+        let (version, _addons) = read_vless_response_header(&mut stream).await?;
+        if version != 0 {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                format!("vless outbound UDP: unsupported response version: {version}"),
+            ));
+        }
+
+        let (reader, writer) = tokio::io::split(stream);
+        let (downlink_tx, downlink_rx) =
+            tokio::sync::mpsc::channel::<std::io::Result<Vec<u8>>>(UDP_ASSOCIATION_DOWNLINK_QUEUE);
+        let reader_task = tokio::spawn(async move {
+            let mut reader = reader;
+            let mut decoder = crate::vless::udp_framing::VlessUdpPacketDecoder::new();
+            let mut buf = vec![0u8; 16 * 1024];
+            loop {
+                match reader.read(&mut buf).await {
+                    Ok(0) => {
+                        decoder.mark_eof();
+                        loop {
+                            match decoder.next_packet() {
+                                Ok(Some(payload)) => {
+                                    if downlink_tx.send(Ok(payload.to_vec())).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                Ok(None) => return,
+                                Err(err) => {
+                                    let _ = downlink_tx.send(Err(err.into())).await;
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    Ok(n) => {
+                        decoder.push(&buf[..n]);
+                        loop {
+                            match decoder.next_packet() {
+                                Ok(Some(payload)) => {
+                                    if downlink_tx.send(Ok(payload.to_vec())).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                Ok(None) => break,
+                                Err(err) => {
+                                    let _ = downlink_tx.send(Err(err.into())).await;
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let _ = downlink_tx.send(Err(err)).await;
+                        return;
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            destination: destination.clone(),
+            writer: Arc::new(tokio::sync::Mutex::new(writer)),
+            downlink: tokio::sync::Mutex::new(Some(downlink_rx)),
+            reader_task: Some(reader_task),
+        })
+    }
+
+    pub fn destination(&self) -> &VlessDestination {
+        &self.destination
+    }
+
+    /// Sends one datagram upstream (framed; empty payloads are skipped the
+    /// same way the server-side relay skips them).
+    pub async fn send(&self, payload: &[u8]) -> std::io::Result<()> {
+        let framed = crate::vless::udp_framing::encode_vless_udp_packet(payload)?;
+        if framed.is_empty() {
+            return Ok(());
+        }
+        let mut writer = self.writer.lock().await;
+        writer.write_all(&framed).await?;
+        writer.flush().await
+    }
+
+    /// Shuts the uplink (sending EOF upstream) while keeping the downlink
+    /// receiver alive for the server's bounded post-EOF grace window.
+    pub async fn shutdown_uplink(&self) -> std::io::Result<()> {
+        let mut writer = self.writer.lock().await;
+        writer.shutdown().await
+    }
+
+    /// Receives the next downlink datagram, or `None` when the association
+    /// closed.
+    pub async fn recv(&self) -> std::io::Result<Option<Vec<u8>>> {
+        let mut guard = self.downlink.lock().await;
+        match guard.as_mut() {
+            Some(receiver) => match receiver.recv().await {
+                Some(Ok(payload)) => Ok(Some(payload)),
+                Some(Err(err)) => Err(err),
+                None => {
+                    *guard = None;
+                    Ok(None)
+                }
+            },
+            None => Ok(None),
+        }
+    }
 }
 
 #[cfg(test)]

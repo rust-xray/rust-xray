@@ -39,7 +39,36 @@ where
         &mut writer,
         udp,
         target,
+        None,
         blackhole,
+        initial_payload,
+        stats,
+        options,
+    )
+    .await
+}
+
+/// Bidirectional relay whose downlink rides a client-side VLESS UDP
+/// association (native UDP over a VLESS outbound).
+pub async fn relay_vless_udp_split_with_vless<R, W>(
+    mut reader: R,
+    mut writer: W,
+    association: Arc<crate::vless::outbound::VlessOutboundUdpAssociation>,
+    initial_payload: Vec<u8>,
+    stats: Option<&StatsConnection>,
+    options: VlessUdpRelayOptions,
+) -> std::io::Result<(u64, u64)>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    relay_vless_udp_split_inner(
+        &mut reader,
+        &mut writer,
+        None,
+        None,
+        Some(association),
+        false,
         initial_payload,
         stats,
         options,
@@ -67,6 +96,7 @@ where
         &mut writer,
         udp,
         target,
+        None,
         blackhole,
         initial_payload,
         stats,
@@ -81,11 +111,13 @@ where
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn relay_vless_udp_split_inner<R, W>(
     reader: &mut R,
     writer: &mut W,
     udp: Option<Arc<UdpSocket>>,
     target: Option<SocketAddr>,
+    vless: Option<Arc<crate::vless::outbound::VlessOutboundUdpAssociation>>,
     blackhole: bool,
     initial_payload: Vec<u8>,
     stats: Option<&StatsConnection>,
@@ -106,11 +138,29 @@ where
     let mut read_buf = vec![0u8; UDP_RELAY_READ_BUF];
     let mut uplink_open = true;
     let mut uplink_eof = false;
-    let mut downlink_open = !blackhole && udp.is_some();
+    let mut downlink_open = !blackhole && (udp.is_some() || vless.is_some());
 
     let udp_for_recv = udp.clone();
+    let vless_for_recv = vless.clone();
     let recv_task = if downlink_open {
         Some(tokio::spawn(async move {
+            if let Some(association) = vless_for_recv {
+                loop {
+                    match association.recv().await {
+                        Ok(Some(payload)) => {
+                            if downlink_tx.send(Ok(Bytes::from(payload))).await.is_err() {
+                                break;
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(err) => {
+                            let _ = downlink_tx.send(Err(err)).await;
+                            break;
+                        }
+                    }
+                }
+                return;
+            }
             let socket = udp_for_recv.expect("udp socket");
             let mut buf = vec![0u8; VLESS_UDP_MAX_PACKET_LEN];
             loop {
@@ -157,9 +207,15 @@ where
                             uplink_open = false;
                             uplink_eof = true;
                             decoder.mark_eof();
+                            if let Some(association) = vless.as_ref() {
+                                association.shutdown_uplink().await?;
+                            }
                             while let Some(packet) = decoder.next_packet()? {
                                 if !blackhole {
-                                    if let (Some(socket), Some(addr)) = (udp.as_ref(), target) {
+                                    if let Some(association) = vless.as_ref() {
+                                        association.send(&packet).await?;
+                                        uplink_bytes += packet.len() as u64;
+                                    } else if let (Some(socket), Some(addr)) = (udp.as_ref(), target) {
                                         socket.send_to(&packet, addr).await?;
                                         uplink_bytes += packet.len() as u64;
                                     }
@@ -172,6 +228,11 @@ where
                             decoder.push(&read_buf[..n]);
                             while let Some(packet) = decoder.next_packet()? {
                                 if blackhole {
+                                    uplink_bytes += packet.len() as u64;
+                                    continue;
+                                }
+                                if let Some(association) = vless.as_ref() {
+                                    association.send(&packet).await?;
                                     uplink_bytes += packet.len() as u64;
                                     continue;
                                 }
@@ -257,6 +318,23 @@ where
         options,
     )
     .await
+}
+
+/// Bidirectional relay over a client-side VLESS UDP association (native UDP
+/// chained onto a VLESS outbound).
+pub async fn relay_vless_udp_vless_bidirectional<S>(
+    stream: S,
+    association: Arc<crate::vless::outbound::VlessOutboundUdpAssociation>,
+    initial_payload: Vec<u8>,
+    stats: Option<&StatsConnection>,
+    options: VlessUdpRelayOptions,
+) -> std::io::Result<(u64, u64)>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (reader, writer) = tokio::io::split(stream);
+    relay_vless_udp_split_with_vless(reader, writer, association, initial_payload, stats, options)
+        .await
 }
 
 #[cfg(test)]

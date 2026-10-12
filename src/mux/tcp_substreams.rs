@@ -220,6 +220,12 @@ pub(crate) async fn handle_mux_tcp_command(
                             "mux TCP substream cannot use freedom UDP outbound",
                         ));
                     }
+                    RoutedOutbound::UdpVless(_) => {
+                        return Err(Error::new(
+                            ErrorKind::InvalidInput,
+                            "mux TCP substream cannot use a VLESS UDP association",
+                        ));
+                    }
                     RoutedOutbound::Reverse => {
                         return Err(Error::new(
                             ErrorKind::InvalidInput,
