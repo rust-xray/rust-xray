@@ -275,6 +275,7 @@ async fn spawn_vless_stack(runtime: Arc<HandlerRuntime>) -> std::net::SocketAddr
             flow: None,
             level: None,
             testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
+            reverse_tag: None,
         }],
     ));
     spawn_vless_listener("vless-in", users, Arc::clone(&runtime.router)).await

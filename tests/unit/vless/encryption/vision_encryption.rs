@@ -67,6 +67,7 @@ async fn encrypted_vision_path_has_no_tls_direct_relay() {
         flow: Some("xtls-rprx-vision".to_string()),
         level: None,
         testseed: crate::vless::UPSTREAM_DEFAULT_TESTSEED,
+        reverse_tag: None,
     }];
     let auth = crate::runtime::VlessInboundAuthContext::from_single_manager(
         Arc::new(VlessUserManager::new("enc-in", clients)),

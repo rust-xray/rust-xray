@@ -43,6 +43,7 @@ fn test_auth() -> VlessAuthenticatedClient {
         level: None,
         testseed: crate::vless::UPSTREAM_DEFAULT_TESTSEED,
         inbound_tag: "vless-in".to_string(),
+        reverse_tag: None,
     }
 }
 

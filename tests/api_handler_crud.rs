@@ -27,6 +27,7 @@ fn reality_inbound_config(tag: &str, port: u16) -> rust_xray::config::VlessReali
             flow: None,
             level: None,
             testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
+            reverse_tag: None,
         }],
         transport: rust_xray::config::InboundTransportConfig::RawTcp,
         reality: rust_xray::config::RealityServerConfig {
@@ -307,11 +308,13 @@ async fn dynamic_inbound_supports_alter_inbound_add_user() {
     let inbound = reality_inbound_config("users-in", port);
     let users = vec![rust_xray::vless::user_manager::ManagedUser {
         id: uuid::Uuid::parse_str("44444444-4444-4444-4444-444444444444").unwrap(),
+        account_wire_id: uuid::Uuid::parse_str("44444444-4444-4444-4444-444444444444").unwrap(),
         email: "dynamic-inbound@example.test".to_string(),
         flow: None,
         level: None,
         testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
         expiry_secs: None,
+        reverse_tag: None,
     }];
     let handler_config = encode_inbound_handler_config(&inbound, &users).expect("encode");
     let mut client = HandlerServiceClient::new(

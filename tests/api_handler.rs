@@ -136,6 +136,7 @@ async fn alter_inbound_add_user_enables_vless_authentication() {
             flow: None,
             level: None,
             testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
+            reverse_tag: None,
         }],
     ));
     let registry = Arc::new(StatsRegistry::new());
@@ -165,12 +166,16 @@ async fn alter_inbound_remove_user_disables_authentication() {
     let manager = Arc::new(VlessUserManager::new(INBOUND_TAG, vec![]));
     manager
         .add_user(rust_xray::vless::user_manager::ManagedUser {
-            id: uuid::Uuid::parse_str(DYNAMIC_ID).unwrap(),
+            id: rust_xray::vless::uuid_lookup::vless_lookup_uuid(
+                &uuid::Uuid::parse_str(DYNAMIC_ID).unwrap(),
+            ),
+            account_wire_id: uuid::Uuid::parse_str(DYNAMIC_ID).unwrap(),
             email: "dynamic@example.test".to_string(),
             flow: None,
             level: None,
             testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
             expiry_secs: None,
+            reverse_tag: None,
         })
         .expect("seed user");
 
@@ -205,6 +210,7 @@ async fn alter_inbound_duplicate_user_is_rejected() {
             flow: None,
             level: None,
             testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
+            reverse_tag: None,
         }],
     ));
     let registry = Arc::new(StatsRegistry::new());
@@ -285,6 +291,7 @@ async fn list_inbounds_returns_registered_vless_inbound_tag() {
             flow: None,
             level: None,
             testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
+            reverse_tag: None,
         }],
     ));
     let registry = Arc::new(StatsRegistry::new());
@@ -320,16 +327,21 @@ async fn get_inbound_users_returns_static_and_dynamic_users() {
             flow: Some("xtls-rprx-vision".to_string()),
             level: Some(0),
             testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
+            reverse_tag: None,
         }],
     ));
     manager
         .add_user(rust_xray::vless::user_manager::ManagedUser {
-            id: uuid::Uuid::parse_str(DYNAMIC_ID).unwrap(),
+            id: rust_xray::vless::uuid_lookup::vless_lookup_uuid(
+                &uuid::Uuid::parse_str(DYNAMIC_ID).unwrap(),
+            ),
+            account_wire_id: uuid::Uuid::parse_str(DYNAMIC_ID).unwrap(),
             email: "dynamic@example.test".to_string(),
             flow: None,
             level: None,
             testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
             expiry_secs: None,
+            reverse_tag: None,
         })
         .expect("seed dynamic user");
 
@@ -374,6 +386,7 @@ async fn get_inbound_users_count_tracks_add_and_remove() {
             flow: None,
             level: None,
             testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
+            reverse_tag: None,
         }],
     ));
     let registry = Arc::new(StatsRegistry::new());
@@ -557,12 +570,16 @@ async fn remove_user_via_wire_disables_new_vless_tcp_auth() {
     let manager = Arc::new(VlessUserManager::new(INBOUND_TAG, vec![]));
     manager
         .add_user(rust_xray::vless::user_manager::ManagedUser {
-            id: uuid::Uuid::parse_str(DYNAMIC_ID).unwrap(),
+            id: rust_xray::vless::uuid_lookup::vless_lookup_uuid(
+                &uuid::Uuid::parse_str(DYNAMIC_ID).unwrap(),
+            ),
+            account_wire_id: uuid::Uuid::parse_str(DYNAMIC_ID).unwrap(),
             email: "dynamic@example.test".to_string(),
             flow: None,
             level: None,
             testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
             expiry_secs: None,
+            reverse_tag: None,
         })
         .expect("seed");
 
@@ -618,6 +635,7 @@ async fn alter_inbound_duplicate_uuid_is_rejected() {
             flow: None,
             level: None,
             testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
+            reverse_tag: None,
         }],
     ));
     let registry = Arc::new(StatsRegistry::new());
@@ -712,6 +730,7 @@ async fn remove_static_user_via_api() {
             flow: None,
             level: None,
             testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
+            reverse_tag: None,
         }],
     ));
     let registry = Arc::new(StatsRegistry::new());
@@ -756,6 +775,7 @@ async fn tag_isolation_remove_does_not_affect_other_inbound() {
             flow: None,
             level: None,
             testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
+            reverse_tag: None,
         }],
     ));
     let manager_b = Arc::new(VlessUserManager::new(
@@ -766,6 +786,7 @@ async fn tag_isolation_remove_does_not_affect_other_inbound() {
             flow: None,
             level: None,
             testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
+            reverse_tag: None,
         }],
     ));
     let registry = Arc::new(StatsRegistry::new());

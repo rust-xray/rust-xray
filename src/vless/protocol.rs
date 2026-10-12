@@ -15,8 +15,12 @@ pub enum VlessCommand {
     Tcp,
     Udp,
     Mux,
+    Rvs,
     Unknown(u8),
 }
+
+pub const RVS_MARKER_DOMAIN: &str = "v1.rvs.cool";
+pub const MUX_MARKER_DOMAIN: &str = "v1.mux.cool";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VlessDestination {
@@ -63,17 +67,23 @@ pub fn parse_vless_request(input: &[u8]) -> std::io::Result<(VlessRequest, usize
         0x01 => VlessCommand::Tcp,
         0x02 => VlessCommand::Udp,
         0x03 => VlessCommand::Mux,
+        0x04 => VlessCommand::Rvs,
         b => VlessCommand::Unknown(b),
     };
 
-    // Xray omits address/port on the wire for Mux (and Rvs) commands.
-    if command == VlessCommand::Mux {
+    // Xray omits address/port on the wire for Mux and Rvs commands.
+    if matches!(command, VlessCommand::Mux | VlessCommand::Rvs) {
+        let marker = match command {
+            VlessCommand::Mux => MUX_MARKER_DOMAIN,
+            VlessCommand::Rvs => RVS_MARKER_DOMAIN,
+            _ => unreachable!("filtered above"),
+        };
         return Ok((
             VlessRequest {
                 version,
                 user_id,
                 command,
-                destination: VlessDestination::Domain("v1.mux.cool".to_string(), 0),
+                destination: VlessDestination::Domain(marker.to_string(), 0),
                 additional_info,
             },
             offset,

@@ -220,6 +220,13 @@ pub struct VlessInboundSettings {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct VlessReverseClientConfig {
+    pub tag: String,
+    #[serde(default)]
+    pub sniffing: Option<Value>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct VlessClientObject {
     pub id: String,
     pub email: Option<String>,
@@ -228,6 +235,9 @@ pub struct VlessClientObject {
 
     #[serde(default)]
     pub testseed: Option<Vec<u32>>,
+
+    #[serde(default)]
+    pub reverse: Option<VlessReverseClientConfig>,
 
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,

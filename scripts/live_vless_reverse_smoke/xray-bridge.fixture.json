@@ -1,0 +1,45 @@
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [],
+  "outbounds": [
+    {
+      "protocol": "vless",
+      "tag": "portal",
+      "settings": {
+        "address": "127.0.0.1",
+        "port": 0,
+        "id": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+        "encryption": "none",
+        "reverse": {
+          "tag": "bridge-in"
+        }
+      },
+      "streamSettings": {
+        "network": "raw",
+        "security": "reality",
+        "realitySettings": {
+          "serverName": "www.microsoft.com",
+          "publicKey": "oU1MbEgszawWQJa0S_DxLsNt9G2zyE4rF-CrqvJjTmg",
+          "shortId": "0123456789abcdef",
+          "fingerprint": "chrome"
+        }
+      }
+    },
+    {
+      "protocol": "freedom",
+      "tag": "direct"
+    }
+  ],
+  "routing": {
+    "domainStrategy": "AsIs",
+    "rules": [
+      {
+        "type": "field",
+        "inboundTag": ["bridge-in"],
+        "outboundTag": "direct"
+      }
+    ]
+  }
+}

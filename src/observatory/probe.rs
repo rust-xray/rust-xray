@@ -141,6 +141,9 @@ async fn measure_delay_tagged_unbounded(
                 http_request(stream, path, options).await
             }
         }
+        RoutedOutbound::Reverse => {
+            Err("reverse outbound cannot relay observatory probe".to_string())
+        }
     }
 }
 

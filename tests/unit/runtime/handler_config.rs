@@ -55,11 +55,13 @@ fn encode_freedom_outbound_round_trip_tag() {
 fn managed_user_proto_preserves_email_and_flow() {
     let user = ManagedUser {
         id: uuid::Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap(),
+        account_wire_id: uuid::Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap(),
         email: "user@example.test".to_string(),
         flow: Some("xtls-rprx-vision".to_string()),
         level: Some(1),
         testseed: crate::vless::UPSTREAM_DEFAULT_TESTSEED,
         expiry_secs: None,
+        reverse_tag: None,
     };
     let inbound = crate::config::VlessRealityInbound {
         tag: Some("in".to_string()),

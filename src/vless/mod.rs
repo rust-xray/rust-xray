@@ -11,6 +11,7 @@ pub mod mux;
 pub mod policy;
 pub mod protocol;
 pub(crate) mod relay_debug;
+pub mod reverse;
 pub mod udp_framing;
 pub mod udp_relay;
 pub mod udp_session;

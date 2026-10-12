@@ -54,6 +54,7 @@ fn test_clients() -> Vec<VlessClient> {
         flow: None,
         level: None,
         testseed: crate::vless::UPSTREAM_DEFAULT_TESTSEED,
+        reverse_tag: None,
     }]
 }
 
@@ -123,6 +124,34 @@ fn build_vless_mux_request_bytes(user_id: &[u8; 16], initial_payload: &[u8]) -> 
     buf.push(0x03);
     buf.extend_from_slice(initial_payload);
     buf
+}
+
+fn build_vless_rvs_request_bytes(user_id: &[u8; 16], initial_payload: &[u8]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    buf.push(0);
+    buf.extend_from_slice(user_id);
+    buf.push(0);
+    buf.push(0x04);
+    buf.extend_from_slice(initial_payload);
+    buf
+}
+
+const REVERSE_ONLY_USER: [u8; 16] = [
+    0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb,
+];
+
+fn reverse_only_users() -> VlessUserManager {
+    VlessUserManager::new(
+        "test-in",
+        vec![VlessClient {
+            id: uuid::Uuid::from_bytes(REVERSE_ONLY_USER),
+            email: Some("reverse@portal".to_string()),
+            flow: None,
+            level: None,
+            testseed: crate::vless::UPSTREAM_DEFAULT_TESTSEED,
+            reverse_tag: Some("rvs-out".to_string()),
+        }],
+    )
 }
 
 #[test]
@@ -383,6 +412,7 @@ fn handle_vless_tcp_inbound_unpads_vision_initial_payload() {
                 flow: Some("xtls-rprx-vision".to_string()),
                 level: None,
                 testseed: crate::vless::UPSTREAM_DEFAULT_TESTSEED,
+                reverse_tag: None,
             }],
         );
 
@@ -510,4 +540,36 @@ fn handle_vless_tcp_inbound_forwards_initial_payload_once_after_response_header(
 
         handle.abort();
     });
+}
+
+#[test]
+fn handle_vless_tcp_inbound_reverse_only_user_rejects_tcp() {
+    let data = build_vless_request_bytes(&REVERSE_ONLY_USER, 0x01, 443);
+    let cursor = std::io::Cursor::new(data);
+    let err = block_on(handle_vless_tcp_inbound(
+        cursor,
+        &reverse_only_users(),
+        None,
+        None,
+        None,
+    ))
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+    assert!(err.to_string().contains("forward proxy"));
+}
+
+#[test]
+fn handle_vless_tcp_inbound_forward_user_rejects_rvs() {
+    let data = build_vless_rvs_request_bytes(&USER_ID, &[]);
+    let cursor = std::io::Cursor::new(data);
+    let err = block_on(handle_vless_tcp_inbound(
+        cursor,
+        &test_users(),
+        None,
+        None,
+        None,
+    ))
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+    assert!(err.to_string().contains("reverse-enabled"));
 }

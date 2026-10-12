@@ -3,6 +3,7 @@
 //! `docs/development/mux-xudp.md` describes the parent/child and cross-parent
 //! ownership rules that these modules enforce.
 
+mod client;
 mod encoder;
 mod frame;
 mod packet_udp;
@@ -17,6 +18,10 @@ mod tcp_substreams;
 mod udp_dns;
 mod xudp;
 
+pub use client::{
+    MuxClientStream, MuxClientWorker, DEFAULT_MUX_CLIENT_MAX_CONCURRENCY,
+    DEFAULT_MUX_CLIENT_MAX_CONNECTIONS,
+};
 pub use encoder::{
     encode_mux_end, encode_mux_keep_data, encode_mux_keep_udp, encode_mux_new_tcp,
     encode_mux_new_udp, encode_mux_new_udp_xudp, encode_mux_udp_packet,

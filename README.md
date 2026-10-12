@@ -17,6 +17,9 @@ routing boundary. Final parity closure remains pending.
 
 Supported core behavior includes:
 
+- VLESS Reverse portal: `RequestCommandRvs` (`0x04`), reverse-only inbound
+  users, dynamic reverse outbound registration, mux child TCP forwarding (bridge
+  side uses upstream Xray in live smoke).
 - REALITY raw/TCP pre-auth and accepted TLS 1.3 paths, with X25519 and
   X25519MLKEM768 hybrid key exchange, target-group mirroring, ML-DSA-65,
   position-6 camouflage, post-handshake record detection, CCS tolerance,
@@ -53,6 +56,7 @@ make live-smoke
 make live-smoke-reality
 make live-smoke-udp
 make live-smoke-vless-encryption
+make live-smoke-vless-reverse
 ```
 
 `SMOKE_SKIP_BUILD=1` reuses an explicitly available release binary;
@@ -67,7 +71,8 @@ coverage is never presented as a live smoke result.
 
 ## Known gaps
 
-Protocol gaps include Reverse / `RequestCommandRvs`, VLESS outbound, the full
+Protocol gaps include full VLESS outbound (bridge-side reverse still uses
+upstream Xray in live smoke), the full
 outbound ecosystem, FakeDNS/dokodemo DNS behavior, and full Xray-core parity.
 The Vision direct relay is functional but does not provide full splice/zero-copy
 parity. REALITY accepted-path session resumption and TLS 1.3 CCM suites remain
@@ -148,7 +153,6 @@ connection rather than falling back to `dest`.
 
 ## Roadmap
 
-1. VLESS-4F — Forward Inbound Final Parity Audit + Closure
-2. Reverse / `RequestCommandRvs`
-3. VLESS outbound foundation
-4. Remaining transport and observability parity as prioritized
+1. VLESS outbound foundation (including bridge-side reverse)
+2. Remaining reverse hardening (stats audit, REALITY reverse smoke, exhaustive encryption matrix)
+3. Remaining transport and observability parity as prioritized

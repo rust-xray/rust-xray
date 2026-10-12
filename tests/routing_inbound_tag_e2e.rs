@@ -48,6 +48,7 @@ fn plain_vless_inbound(
             flow: user.flow.clone(),
             level: user.level,
             testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
+            reverse_tag: None,
         }],
         transport: rust_xray::config::InboundTransportConfig::RawTcp,
         reality: rust_xray::config::RealityServerConfig {
@@ -87,6 +88,7 @@ fn reality_inbound_config(
             flow: user.flow.clone(),
             level: user.level,
             testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
+            reverse_tag: None,
         }],
         transport: rust_xray::config::InboundTransportConfig::RawTcp,
         reality: rust_xray::config::RealityServerConfig {
@@ -214,11 +216,13 @@ async fn dynamic_add_inbound_routing_e2e_without_restart() {
         port,
         ManagedUser {
             id: dynamic_user,
+            account_wire_id: dynamic_user,
             email: "dynamic-route@example.test".to_string(),
             flow: None,
             level: None,
             testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
             expiry_secs: None,
+            reverse_tag: None,
         },
     );
     handler
@@ -309,11 +313,13 @@ async fn dynamic_add_inbound_add_user_authenticates_on_data_plane() {
 
     let static_user = ManagedUser {
         id: Uuid::parse_str(STATIC_ID).expect("static uuid"),
+        account_wire_id: Uuid::parse_str(STATIC_ID).expect("static uuid"),
         email: "static@example.test".to_string(),
         flow: None,
         level: None,
         testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
         expiry_secs: None,
+        reverse_tag: None,
     };
     let runtime = setup_routing_runtime().await;
     let grpc_addr = spawn_routing_server(Arc::clone(&runtime)).await;
@@ -358,19 +364,23 @@ async fn merged_reality_logical_inbound_tag_routing_e2e() {
     let id_b = Uuid::from_bytes([0x0b; 16]);
     let user_a = ManagedUser {
         id: id_a,
+        account_wire_id: id_a,
         email: "user-a@example.test".to_string(),
         flow: None,
         level: None,
         testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
         expiry_secs: None,
+        reverse_tag: None,
     };
     let user_b = ManagedUser {
         id: id_b,
+        account_wire_id: id_b,
         email: "user-b@example.test".to_string(),
         flow: None,
         level: None,
         testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
         expiry_secs: None,
+        reverse_tag: None,
     };
 
     let runtime = setup_routing_runtime().await;
@@ -498,11 +508,13 @@ async fn independent_listeners_allow_same_vless_uuid() {
     let shared_id = Uuid::from_bytes([0x55; 16]);
     let user = ManagedUser {
         id: shared_id,
+        account_wire_id: shared_id,
         email: "shared-uuid@example.test".to_string(),
         flow: None,
         level: None,
         testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
         expiry_secs: None,
+        reverse_tag: None,
     };
 
     let runtime = setup_routing_runtime().await;
@@ -547,19 +559,23 @@ async fn merged_listener_rejects_duplicate_uuid_on_second_add_inbound() {
     let shared_id = Uuid::from_bytes([0x66; 16]);
     let user_a = ManagedUser {
         id: shared_id,
+        account_wire_id: shared_id,
         email: "dup-a@example.test".to_string(),
         flow: None,
         level: None,
         testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
         expiry_secs: None,
+        reverse_tag: None,
     };
     let user_b = ManagedUser {
         id: shared_id,
+        account_wire_id: shared_id,
         email: "dup-b@example.test".to_string(),
         flow: None,
         level: None,
         testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
         expiry_secs: None,
+        reverse_tag: None,
     };
 
     let runtime = setup_routing_runtime().await;
@@ -595,19 +611,23 @@ async fn merged_listener_add_user_duplicate_uuid_is_rejected() {
     let id_b = Uuid::from_bytes([0x78; 16]);
     let user_a = ManagedUser {
         id: id_a,
+        account_wire_id: id_a,
         email: "adduser-a@example.test".to_string(),
         flow: None,
         level: None,
         testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
         expiry_secs: None,
+        reverse_tag: None,
     };
     let user_b = ManagedUser {
         id: id_b,
+        account_wire_id: id_b,
         email: "adduser-b@example.test".to_string(),
         flow: None,
         level: None,
         testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
         expiry_secs: None,
+        reverse_tag: None,
     };
 
     let runtime = setup_routing_runtime().await;
@@ -660,19 +680,23 @@ async fn merged_reality_shared_auth_set_routes_by_logical_inbound_tag() {
     let id_b = Uuid::from_bytes([0x1b; 16]);
     let user_a = ManagedUser {
         id: id_a,
+        account_wire_id: id_a,
         email: "reality-a@example.test".to_string(),
         flow: None,
         level: None,
         testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
         expiry_secs: None,
+        reverse_tag: None,
     };
     let user_b = ManagedUser {
         id: id_b,
+        account_wire_id: id_b,
         email: "reality-b@example.test".to_string(),
         flow: None,
         level: None,
         testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
         expiry_secs: None,
+        reverse_tag: None,
     };
 
     let runtime = setup_routing_runtime().await;

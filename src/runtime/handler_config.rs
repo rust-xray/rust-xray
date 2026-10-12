@@ -374,6 +374,7 @@ fn vless_client_from_proto(user: &ProtoUser) -> Result<VlessClientObject, Handle
         } else {
             Some(vless.testseed.clone())
         },
+        reverse: None,
         extra: Default::default(),
     })
 }
@@ -729,6 +730,7 @@ pub enum OutboundProtocol {
     Freedom,
     Blackhole,
     Commander,
+    Reverse,
 }
 
 impl OutboundProtocol {
@@ -737,6 +739,7 @@ impl OutboundProtocol {
             Self::Freedom => "freedom",
             Self::Blackhole => "blackhole",
             Self::Commander => "commander",
+            Self::Reverse => "vless-reverse",
         }
     }
 }
@@ -782,7 +785,10 @@ pub fn encode_outbound_handler_config(
     tag: &str,
     protocol: OutboundProtocol,
 ) -> OutboundHandlerConfig {
-    if matches!(protocol, OutboundProtocol::Commander) {
+    if matches!(
+        protocol,
+        OutboundProtocol::Commander | OutboundProtocol::Reverse
+    ) {
         return encode_commander_outbound(tag);
     }
     let proxy = match protocol {
@@ -790,7 +796,7 @@ pub fn encode_outbound_handler_config(
         OutboundProtocol::Blackhole => {
             encode_typed(&BlackholeConfig::default(), BLACKHOLE_CONFIG_TYPE)
         }
-        OutboundProtocol::Commander => unreachable!("handled above"),
+        OutboundProtocol::Commander | OutboundProtocol::Reverse => unreachable!("handled above"),
     };
     OutboundHandlerConfig {
         tag: tag.to_string(),

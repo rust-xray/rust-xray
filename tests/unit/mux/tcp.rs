@@ -211,6 +211,7 @@ fn freedom_route_env() -> MuxRouteEnv {
             level: None,
             testseed: crate::vless::UPSTREAM_DEFAULT_TESTSEED,
             inbound_tag: "vless-in".to_string(),
+            reverse_tag: None,
         },
         socket_meta: RouteSocketMeta::default(),
         sniffing_enabled: false,

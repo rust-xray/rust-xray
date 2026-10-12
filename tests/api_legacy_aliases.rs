@@ -706,6 +706,7 @@ async fn legacy_alias_internal_commander() {
             flow: None,
             level: None,
             testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
+            reverse_tag: None,
         }],
     ));
     runtime.inbound.user_managers().register(Arc::clone(&users));

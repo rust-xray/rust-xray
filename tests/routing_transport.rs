@@ -206,6 +206,7 @@ async fn reality_accepted_raw_transport_routes_via_tonic_add_and_remove() {
             flow: None,
             level: None,
             testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
+            reverse_tag: None,
         }],
     ));
     let router = Arc::clone(&runtime.router);
@@ -338,6 +339,7 @@ async fn xhttp_stream_one_routes_via_tonic_domain_rule() {
             flow: None,
             level: None,
             testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
+            reverse_tag: None,
         }],
     ));
     let router = Arc::clone(&runtime.router);
@@ -440,6 +442,7 @@ async fn vision_flow_routes_before_relay_via_tonic_user_rule() {
             flow: Some("xtls-rprx-vision".to_string()),
             level: None,
             testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
+            reverse_tag: None,
         }],
     ));
     let router = Arc::clone(&runtime.router);
@@ -524,6 +527,7 @@ async fn mux_two_domains_route_independently_within_one_session() {
             flow: None,
             level: None,
             testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
+            reverse_tag: None,
         }],
     ));
     let router = Arc::clone(&runtime.router);
@@ -681,6 +685,7 @@ async fn dynamic_outbound_is_routable_from_xhttp_and_test_route() {
             flow: None,
             level: None,
             testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
+            reverse_tag: None,
         }],
     ));
     let router = Arc::clone(&runtime.router);
@@ -754,6 +759,7 @@ async fn blackhole_route_terminates_vless_connection_without_panic() {
             flow: None,
             level: None,
             testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
+            reverse_tag: None,
         }],
     ));
     runtime
@@ -786,6 +792,7 @@ async fn raw_vless_test_route_parity_matrix_covers_required_fields() {
             flow: None,
             level: None,
             testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
+            reverse_tag: None,
         }],
         true,
     ));
@@ -881,6 +888,7 @@ async fn xhttp_reality_transport_entry_uses_same_router_as_run_inbound_transport
             flow: None,
             level: None,
             testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
+            reverse_tag: None,
         }],
     ));
     let router = Arc::clone(&runtime.router);
@@ -951,6 +959,7 @@ async fn remove_dynamic_outbound_referenced_by_rule_fails_connection_safely() {
             flow: None,
             level: None,
             testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
+            reverse_tag: None,
         }],
     ));
     let router = Arc::clone(&runtime.router);

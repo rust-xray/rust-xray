@@ -214,6 +214,12 @@ pub(crate) async fn handle_mux_tcp_command(
                             "mux TCP substream cannot use freedom UDP outbound",
                         ));
                     }
+                    RoutedOutbound::Reverse => {
+                        return Err(Error::new(
+                            ErrorKind::InvalidInput,
+                            "mux TCP substream cannot use reverse outbound directly",
+                        ));
+                    }
                 }
             } else {
                 connect_tcp_destination(&destination.destination).await?

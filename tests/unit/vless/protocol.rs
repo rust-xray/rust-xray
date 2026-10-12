@@ -182,6 +182,44 @@ fn parse_vless_request_does_not_include_uuid_in_initial_payload() {
     assert_eq!(initial_payload, tls_client_hello);
 }
 
+/// Golden Rvs request from Xray-core @ 52a412d `EncodeRequestHeader` (no addons, command 0x04).
+const UPSTREAM_RVS_REQUEST_GOLDEN: [u8; 19] = [
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x01, 0x00, 0x04,
+];
+
+#[test]
+fn request_command_rvs_value_is_0x04() {
+    let input = UPSTREAM_RVS_REQUEST_GOLDEN.to_vec();
+    let (request, consumed) = parse_vless_request(&input).unwrap();
+    assert_eq!(consumed, 19);
+    assert_eq!(request.command, VlessCommand::Rvs);
+    assert_eq!(
+        request.destination,
+        VlessDestination::Domain(RVS_MARKER_DOMAIN.to_string(), 0)
+    );
+}
+
+#[test]
+fn parse_vless_request_rvs_matches_upstream_golden_vector() {
+    let (request, consumed) = parse_vless_request(&UPSTREAM_RVS_REQUEST_GOLDEN).unwrap();
+    assert_eq!(consumed, UPSTREAM_RVS_REQUEST_GOLDEN.len());
+    assert_eq!(request.version, 0);
+    assert_eq!(request.user_id, uuid::Uuid::from_bytes(USER_ID));
+    assert!(request.additional_info.is_empty());
+    assert_eq!(request.command, VlessCommand::Rvs);
+}
+
+#[test]
+fn parse_vless_request_rvs_coalesced_with_initial_mux_bytes() {
+    let mut input = UPSTREAM_RVS_REQUEST_GOLDEN.to_vec();
+    input.extend_from_slice(b"\x00\x00\x00\x01mux-tail");
+    let (request, consumed) = parse_vless_request(&input).unwrap();
+    assert_eq!(consumed, 19);
+    assert_eq!(request.command, VlessCommand::Rvs);
+    assert_eq!(&input[consumed..], b"\x00\x00\x00\x01mux-tail");
+}
+
 #[test]
 fn parse_vless_request_mux_command_has_no_address_on_wire() {
     let mut input = Vec::new();

@@ -8,6 +8,7 @@ fn client_object(id: &str, email: Option<&str>, flow: Option<&str>) -> VlessClie
         flow: flow.map(str::to_string),
         level: None,
         testseed: None,
+        reverse: None,
         extra: BTreeMap::new(),
     }
 }

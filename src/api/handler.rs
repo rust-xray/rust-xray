@@ -110,7 +110,7 @@ fn managed_user_to_proto(user: &ManagedUser) -> Result<User, Status> {
     }
 
     let account = Account {
-        id: user.id.to_string(),
+        id: user.account_wire_id.to_string(),
         flow: user.flow.clone().unwrap_or_default(),
         encryption: "none".to_string(),
         seconds: user.expiry_secs.unwrap_or(0),

@@ -166,6 +166,7 @@ is absent from the raw/REALITY transport.
 | `scripts/live_udp_smoke/run-live-udp-smoke.sh` | LIVE PASS | Native UDP, generic Mux UDP, XUDP, routing; Vision-native-UDP rejection |
 | `scripts/live_vless_encryption_smoke/run-live-vless-encryption-smoke.sh` | LIVE PASS | Encrypted 1RTT TCP, Vision, Mux, XUDP, UDP and modes |
 | `scripts/live_vless_encryption_smoke/run-live-vless-encryption-0rtt-smoke.sh` | LIVE PASS | Native 0RTT TCP resume after 1RTT ticket issuance |
+| `scripts/live_vless_reverse_smoke/run-live-vless-reverse-smoke.sh` | LIVE PASS | Upstream Xray bridge Rvs parent ↔ rust-xray portal child TCP echo |
 
 The scripts produce their own reports; this repository does not store a single
 current aggregate report, so no new test counts are invented here. Upstream
@@ -174,9 +175,13 @@ client-harness limitations and deterministic-only rows are identified in
 
 ## Missing and deferred
 
-- **PROTOCOL GAP:** Reverse / `RequestCommandRvs`, VLESS outbound (including
-  outbound VLESS Encryption), broad outbound protocol ecosystem, FakeDNS, DNS
-  inbound/dokodemo hijack, and full Xray DNS behavior.
+- **PARTIAL:** VLESS Reverse portal (`RequestCommandRvs` inbound, reverse-only
+  users, dynamic reverse outbound, mux child forwarding). Bridge/outbound reverse
+  is not implemented; live interop uses upstream Xray as bridge
+  (`scripts/live_vless_reverse_smoke/`).
+- **PROTOCOL GAP:** VLESS outbound (including outbound VLESS Encryption), broad
+  outbound protocol ecosystem, FakeDNS, DNS inbound/dokodemo hijack, and full
+  Xray DNS behavior.
 - **PROTOCOL GAP:** full Vision splice/zero-copy parity; REALITY accepted-path
   resumption; exact uTLS probe fingerprint/timing parity; complete remote
   process/attribute metadata extraction.
@@ -186,7 +191,6 @@ client-harness limitations and deterministic-only rows are identified in
 
 ## Current roadmap
 
-1. VLESS-4F — Forward Inbound Final Parity Audit + Closure
-2. Reverse / `RequestCommandRvs`
-3. VLESS outbound foundation
-4. Remaining transport and observability parity as prioritized
+1. VLESS outbound foundation (including bridge-side reverse parity)
+2. Remaining reverse hardening (stats audit, REALITY reverse smoke, exhaustive encryption matrix)
+3. Remaining transport and observability parity as prioritized

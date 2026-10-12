@@ -1968,6 +1968,7 @@ fn reality_inbound_runtime_debug_does_not_expose_secrets() {
             flow: None,
             level: None,
             testseed: None,
+            reverse: None,
             extra: BTreeMap::new(),
         }],
         vless_decryption: VlessDecryption::None,

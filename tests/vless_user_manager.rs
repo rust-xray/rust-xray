@@ -17,6 +17,7 @@ fn static_manager() -> VlessUserManager {
             flow: None,
             level: None,
             testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
+            reverse_tag: None,
         }],
     )
 }
@@ -37,11 +38,13 @@ fn add_user_preserves_vision_flow() {
     manager
         .add_user(ManagedUser {
             id: DYNAMIC_ID,
+            account_wire_id: DYNAMIC_ID,
             email: "vision@example.test".to_string(),
             flow: Some("xtls-rprx-vision".to_string()),
             level: None,
             testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
             expiry_secs: None,
+            reverse_tag: None,
         })
         .expect("add user");
 
@@ -67,11 +70,13 @@ fn add_user_enables_authentication() {
     manager
         .add_user(ManagedUser {
             id: DYNAMIC_ID,
+            account_wire_id: DYNAMIC_ID,
             email: "dynamic@example.test".to_string(),
             flow: None,
             level: None,
             testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
             expiry_secs: None,
+            reverse_tag: None,
         })
         .expect("add user");
 
@@ -87,11 +92,13 @@ fn remove_user_disables_future_authentication() {
     manager
         .add_user(ManagedUser {
             id: DYNAMIC_ID,
+            account_wire_id: DYNAMIC_ID,
             email: "dynamic@example.test".to_string(),
             flow: None,
             level: None,
             testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
             expiry_secs: None,
+            reverse_tag: None,
         })
         .expect("add user");
     manager
@@ -110,11 +117,13 @@ fn duplicate_uuid_is_rejected() {
     let err = manager
         .add_user(ManagedUser {
             id: STATIC_ID,
+            account_wire_id: STATIC_ID,
             email: "other@example.test".to_string(),
             flow: None,
             level: None,
             testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
             expiry_secs: None,
+            reverse_tag: None,
         })
         .unwrap_err();
     assert!(matches!(err, UserManagerError::DuplicateUuid { .. }));
@@ -126,11 +135,13 @@ fn add_user_updates_existing_user_flow() {
     manager
         .add_user(ManagedUser {
             id: STATIC_ID,
+            account_wire_id: STATIC_ID,
             email: "static@example.test".to_string(),
             flow: Some("xtls-rprx-vision".to_string()),
             level: None,
             testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
             expiry_secs: None,
+            reverse_tag: None,
         })
         .expect("upsert flow");
 
@@ -146,11 +157,13 @@ fn duplicate_email_is_rejected() {
     let err = manager
         .add_user(ManagedUser {
             id: DYNAMIC_ID,
+            account_wire_id: DYNAMIC_ID,
             email: "static@example.test".to_string(),
             flow: None,
             level: None,
             testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
             expiry_secs: None,
+            reverse_tag: None,
         })
         .unwrap_err();
     assert!(matches!(err, UserManagerError::DuplicateEmail { .. }));
@@ -162,11 +175,13 @@ fn list_managed_users_includes_static_and_dynamic_entries() {
     manager
         .add_user(ManagedUser {
             id: DYNAMIC_ID,
+            account_wire_id: DYNAMIC_ID,
             email: "dynamic@example.test".to_string(),
             flow: None,
             level: None,
             testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
             expiry_secs: None,
+            reverse_tag: None,
         })
         .expect("add user");
 
@@ -191,11 +206,13 @@ fn concurrent_duplicate_uuid_add_is_safe() {
         handles.push(thread::spawn(move || {
             manager.add_user(ManagedUser {
                 id: DYNAMIC_ID,
+                account_wire_id: DYNAMIC_ID,
                 email: format!("dup{index}@example.test"),
                 flow: None,
                 level: None,
                 testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
                 expiry_secs: None,
+                reverse_tag: None,
             })
         }));
     }

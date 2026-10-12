@@ -90,6 +90,7 @@ async fn encrypted_xudp_association_returns_response() {
         flow: None,
         level: None,
         testseed: crate::vless::UPSTREAM_DEFAULT_TESTSEED,
+        reverse_tag: None,
     }];
     let auth = VlessInboundAuthContext::from_single_manager(
         Arc::new(VlessUserManager::new("enc-in", clients)),
@@ -169,6 +170,7 @@ async fn encrypted_destinationless_xudp_keep_reuses_association() {
         flow: None,
         level: None,
         testseed: crate::vless::UPSTREAM_DEFAULT_TESTSEED,
+        reverse_tag: None,
     }];
     let auth = VlessInboundAuthContext::from_single_manager(
         Arc::new(VlessUserManager::new("enc-in", clients)),

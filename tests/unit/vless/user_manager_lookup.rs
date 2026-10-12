@@ -38,6 +38,7 @@ fn authenticate_matches_process_uuid_lookup_key() {
             flow: None,
             level: None,
             testseed: UPSTREAM_DEFAULT_TESTSEED,
+            reverse_tag: None,
         }],
     );
 
@@ -55,6 +56,7 @@ fn authenticate_rejects_unrelated_lookup_key() {
             flow: None,
             level: None,
             testseed: UPSTREAM_DEFAULT_TESTSEED,
+            reverse_tag: None,
         }],
     );
     let err = users
@@ -72,11 +74,13 @@ fn dynamic_add_user_uses_same_lookup_normalization() {
     manager
         .add_user(ManagedUser {
             id: vless_lookup_uuid(&wire),
+            account_wire_id: vless_lookup_uuid(&wire),
             email: "dynamic@example.test".to_string(),
             flow: None,
             level: None,
             testseed: UPSTREAM_DEFAULT_TESTSEED,
             expiry_secs: None,
+            reverse_tag: None,
         })
         .expect("add");
     manager.authenticate(&tcp_request(wire)).expect("auth");

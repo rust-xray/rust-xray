@@ -4,7 +4,9 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use crate::mux::{handle_mux_cool_inbound_with_env, MuxRouteEnv, MuxSessionTrace, XudpManager};
+use crate::mux::{
+    handle_mux_cool_inbound_with_env, MuxClientStream, MuxRouteEnv, MuxSessionTrace, XudpManager,
+};
 use crate::outbound::freedom::{
     connect_tcp_destination, connect_udp_destination_with_runtime, format_vless_destination,
     forward_tcp_initial_payload, relay_tcp_bidirectional,
@@ -27,6 +29,10 @@ use crate::vless::protocol::{
 use crate::vless::relay_debug::{
     log_outbound_stream_first_write, log_outbound_to_client_first_write,
     log_vless_request_diagnostics, log_vless_response_header_prefix,
+};
+use crate::vless::reverse::{
+    register_rvs_parent, reject_forward_command_for_reverse_user, reject_rvs_for_forward_user,
+    revalidate_reverse_user,
 };
 use crate::vless::udp_relay::{
     relay_vless_udp_bidirectional, relay_vless_udp_split_with_overflow_alert,
@@ -231,7 +237,9 @@ pub fn validate_vless_flow_for_command(
                 "account requires xtls-rprx-vision but client request flow is empty",
             ))
         }
-        (None, Some(FLOW_XTLS_RPRX_VISION)) if is_mux_and_not_xudp(command, initial_payload) => {
+        (None, Some(FLOW_XTLS_RPRX_VISION))
+            if command == VlessCommand::Rvs || is_mux_and_not_xudp(command, initial_payload) =>
+        {
             Err(std::io::Error::new(
                 ErrorKind::PermissionDenied,
                 "account requires xtls-rprx-vision but client request flow is empty",
@@ -255,6 +263,7 @@ fn unsupported_vless_command_error(
         }
         VlessCommand::Udp => "UDP unsupported".to_string(),
         VlessCommand::Mux => "Mux unsupported".to_string(),
+        VlessCommand::Rvs => "Rvs unsupported".to_string(),
         other => format!("unsupported vless command: {:?}", other),
     };
     std::io::Error::new(ErrorKind::Unsupported, message)
@@ -407,10 +416,29 @@ struct VlessMuxRelayPrepared<S> {
     version: u8,
 }
 
+struct VlessRvsRelayPrepared<S> {
+    stream: S,
+    vision: Option<(SharedTrafficState, [u8; 16])>,
+    auth: VlessAuthenticatedClient,
+    initial_payload: Vec<u8>,
+    reverse_tag: String,
+}
+
+struct VlessReverseTcpRelayPrepared<S> {
+    stream: S,
+    mux_outbound: MuxClientStream,
+    vision: Option<(SharedTrafficState, [u8; 16])>,
+    auth: VlessAuthenticatedClient,
+    destination: String,
+    command: VlessCommand,
+}
+
 enum VlessRelayPrepared<S> {
     Tcp(VlessTcpRelayPrepared<S>),
     Udp(VlessUdpRelayPrepared<S>),
     Mux(VlessMuxRelayPrepared<S>),
+    Rvs(VlessRvsRelayPrepared<S>),
+    ReverseTcp(VlessReverseTcpRelayPrepared<S>),
     Blackhole,
     Commander,
 }
@@ -689,6 +717,47 @@ where
         "VLESS client authenticated"
     );
 
+    let reverse_only = auth
+        .reverse_tag
+        .as_deref()
+        .is_some_and(|tag| !tag.is_empty());
+    reject_forward_command_for_reverse_user(reverse_only, inbound.request.command, &auth.id)
+        .map_err(|err| stage_error(RealityAcceptedStage::Vless, err))?;
+    reject_rvs_for_forward_user(reverse_only, inbound.request.command)
+        .map_err(|err| stage_error(RealityAcceptedStage::Vless, err))?;
+
+    if inbound.request.command == VlessCommand::Rvs {
+        let reverse_tag = auth.reverse_tag.clone().ok_or_else(|| {
+            stage_error(
+                RealityAcceptedStage::Vless,
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "RequestCommandRvs requires reverse-enabled account",
+                ),
+            )
+        })?;
+        revalidate_reverse_user(users_ref, &auth.id, &reverse_tag)
+            .map_err(|err| stage_error(RealityAcceptedStage::Vless, err))?;
+
+        on_ready_to_respond()
+            .await
+            .map_err(|err| stage_error(RealityAcceptedStage::Vless, err))?;
+        prepare_vless_tcp_response(&mut stream, inbound.request.version)
+            .await
+            .map_err(|err| stage_error(RealityAcceptedStage::Vless, err))?;
+
+        return Ok((
+            VlessRelayPrepared::Rvs(VlessRvsRelayPrepared {
+                stream,
+                vision,
+                auth,
+                initial_payload,
+                reverse_tag,
+            }),
+            stats,
+        ));
+    }
+
     if inbound.request.command == VlessCommand::Mux {
         on_ready_to_respond()
             .await
@@ -777,6 +846,15 @@ where
                                 std::io::Error::new(
                                     std::io::ErrorKind::InvalidInput,
                                     "freedom TCP outbound selected for VLESS UDP request",
+                                ),
+                            ));
+                        }
+                        Ok(crate::routing::RoutedOutbound::Reverse) => {
+                            return Err(stage_error(
+                                RealityAcceptedStage::Vless,
+                                std::io::Error::new(
+                                    std::io::ErrorKind::InvalidInput,
+                                    "reverse outbound cannot serve native VLESS UDP",
                                 ),
                             ));
                         }
@@ -908,7 +986,52 @@ where
                 )
                 .await
                 {
-                    Ok(crate::routing::RoutedOutbound::Tcp(stream)) => stream,
+                    Ok(crate::routing::RoutedOutbound::Tcp(outbound_stream)) => outbound_stream,
+                    Ok(crate::routing::RoutedOutbound::Reverse) => {
+                        let registry =
+                            router
+                                .outbound_manager()
+                                .reverse_registry()
+                                .ok_or_else(|| {
+                                    stage_error(
+                                        RealityAcceptedStage::Vless,
+                                        std::io::Error::new(
+                                            std::io::ErrorKind::NotFound,
+                                            "reverse registry unavailable",
+                                        ),
+                                    )
+                                })?;
+                        let mux_outbound = registry
+                            .dispatch_tcp(
+                                &decision.outbound_tag,
+                                &inbound.request.destination,
+                                &initial_payload,
+                            )
+                            .await
+                            .map_err(|err| stage_error(RealityAcceptedStage::Vless, err))?;
+                        if !initial_payload.is_empty() {
+                            if let Some(stats) = stats.as_ref() {
+                                stats.record_uplink(initial_payload.len() as u64);
+                            }
+                        }
+                        on_ready_to_respond()
+                            .await
+                            .map_err(|err| stage_error(RealityAcceptedStage::Vless, err))?;
+                        prepare_vless_tcp_response(&mut stream, inbound.request.version)
+                            .await
+                            .map_err(|err| stage_error(RealityAcceptedStage::Vless, err))?;
+                        return Ok((
+                            VlessRelayPrepared::ReverseTcp(VlessReverseTcpRelayPrepared {
+                                stream,
+                                mux_outbound,
+                                vision,
+                                auth,
+                                destination,
+                                command: inbound.request.command,
+                            }),
+                            stats,
+                        ));
+                    }
                     Ok(crate::routing::RoutedOutbound::Udp { .. }) => {
                         return Err(stage_error(
                             RealityAcceptedStage::Vless,
@@ -1209,6 +1332,12 @@ where
     let prepared = match prepared {
         VlessRelayPrepared::Blackhole => return Ok(()),
         VlessRelayPrepared::Commander => return Ok(()),
+        VlessRelayPrepared::Rvs(prepared) => {
+            return run_prepared_rvs_relay(prepared, router, stats.as_ref()).await;
+        }
+        VlessRelayPrepared::ReverseTcp(prepared) => {
+            return run_prepared_reverse_tcp_relay(prepared, stats.as_ref()).await;
+        }
         VlessRelayPrepared::Mux(prepared) => {
             let sniffing = auth_ctx
                 .auth_set()
@@ -1294,6 +1423,12 @@ where
     let prepared = match prepared {
         VlessRelayPrepared::Blackhole => return Ok(()),
         VlessRelayPrepared::Commander => return Ok(()),
+        VlessRelayPrepared::Rvs(prepared) => {
+            return run_prepared_rvs_relay(prepared, router, stats.as_ref()).await;
+        }
+        VlessRelayPrepared::ReverseTcp(prepared) => {
+            return run_prepared_reverse_tcp_relay(prepared, stats.as_ref()).await;
+        }
         VlessRelayPrepared::Mux(prepared) => {
             let route_env = mux_route_env(
                 router,
@@ -1411,6 +1546,12 @@ where
     let prepared = match prepared {
         VlessRelayPrepared::Blackhole => return Ok(()),
         VlessRelayPrepared::Commander => return Ok(()),
+        VlessRelayPrepared::Rvs(prepared) => {
+            return run_prepared_rvs_relay(prepared, router, stats.as_ref()).await;
+        }
+        VlessRelayPrepared::ReverseTcp(prepared) => {
+            return run_prepared_reverse_tcp_relay(prepared, stats.as_ref()).await;
+        }
         VlessRelayPrepared::Tcp(prepared) => prepared,
         VlessRelayPrepared::Mux(prepared) => {
             let route_env = mux_route_env(
@@ -1575,6 +1716,12 @@ where
     let prepared = match prepared {
         VlessRelayPrepared::Blackhole => return Ok(()),
         VlessRelayPrepared::Commander => return Ok(()),
+        VlessRelayPrepared::Rvs(prepared) => {
+            return run_prepared_rvs_relay(prepared, router, stats.as_ref()).await;
+        }
+        VlessRelayPrepared::ReverseTcp(prepared) => {
+            return run_prepared_reverse_tcp_relay(prepared, stats.as_ref()).await;
+        }
         VlessRelayPrepared::Tcp(prepared) => prepared,
         VlessRelayPrepared::Mux(prepared) => {
             let sniffing = if let Some(auth_ctx) = auth_ctx {
@@ -1795,6 +1942,115 @@ where
         "VLESS mux relay completed"
     );
 
+    Ok(())
+}
+
+async fn run_prepared_rvs_relay<S>(
+    prepared: VlessRvsRelayPrepared<S>,
+    router: Option<&Arc<RuntimeRouter>>,
+    _stats: Option<&StatsConnection>,
+) -> std::io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let router = router.ok_or_else(|| {
+        stage_error(
+            RealityAcceptedStage::Vless,
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "reverse registration requires routing runtime",
+            ),
+        )
+    })?;
+    let registry = router
+        .outbound_manager()
+        .reverse_registry()
+        .ok_or_else(|| {
+            stage_error(
+                RealityAcceptedStage::Vless,
+                std::io::Error::new(std::io::ErrorKind::NotFound, "reverse registry unavailable"),
+            )
+        })?;
+    let outbound_manager = Arc::clone(router.outbound_manager());
+
+    info!(
+        stage = stages::VLESS_RELAY_STARTED,
+        email = prepared.auth.email.as_deref(),
+        flow = prepared.auth.flow.as_deref(),
+        command = ?VlessCommand::Rvs,
+        reverse_tag = %prepared.reverse_tag,
+        "VLESS reverse parent registration started"
+    );
+
+    let registration = if let Some((traffic, user_uuid)) = prepared.vision {
+        let vision_direct = VisionDirectCapability::blocked_by_vless_encryption();
+        let parent = PrefixedStream::new(
+            VisionRelayStream::new(
+                prepared.stream,
+                traffic,
+                user_uuid,
+                vision_direct.direct_relay(),
+            ),
+            prepared.initial_payload,
+        );
+        register_rvs_parent(&registry, &outbound_manager, &prepared.reverse_tag, parent).await
+    } else {
+        let parent = PrefixedStream::new(prepared.stream, prepared.initial_payload);
+        register_rvs_parent(&registry, &outbound_manager, &prepared.reverse_tag, parent).await
+    }
+    .map_err(|err| stage_error(RealityAcceptedStage::Vless, err))?;
+    registration.wait_until_closed().await;
+
+    info!(
+        stage = stages::VLESS_RELAY_DONE,
+        email = prepared.auth.email.as_deref(),
+        reverse_tag = %prepared.reverse_tag,
+        "VLESS reverse parent registration closed"
+    );
+    Ok(())
+}
+
+async fn run_prepared_reverse_tcp_relay<S>(
+    prepared: VlessReverseTcpRelayPrepared<S>,
+    stats: Option<&StatsConnection>,
+) -> std::io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let relay_started = Instant::now();
+    let VlessReverseTcpRelayPrepared {
+        mut stream,
+        mut mux_outbound,
+        vision,
+        auth,
+        destination,
+        command,
+    } = prepared;
+
+    let relay_result = if let Some((traffic, user_uuid)) = vision {
+        let vision_direct = VisionDirectCapability::blocked_by_vless_encryption();
+        let mut vision_client =
+            VisionRelayStream::new(stream, traffic, user_uuid, vision_direct.direct_relay());
+        tokio::io::copy_bidirectional(&mut vision_client, &mut mux_outbound).await
+    } else {
+        tokio::io::copy_bidirectional(&mut stream, &mut mux_outbound).await
+    };
+
+    let (inbound_to_outbound, outbound_to_inbound) =
+        relay_result.map_err(|err| stage_error(RealityAcceptedStage::Vless, err))?;
+    if let Some(stats) = stats {
+        stats.record_relay(inbound_to_outbound, outbound_to_inbound);
+    }
+    debug!(
+        stage = stages::VLESS_RELAY_DONE,
+        email = auth.email.as_deref(),
+        command = ?command,
+        destination = %destination,
+        duration_ms = relay_started.elapsed().as_millis(),
+        inbound_to_outbound,
+        outbound_to_inbound,
+        "vless reverse tcp relay completed"
+    );
     Ok(())
 }
 

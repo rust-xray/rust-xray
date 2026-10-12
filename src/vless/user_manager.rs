@@ -22,6 +22,8 @@ pub struct VlessAuthenticatedClient {
     pub testseed: [u32; 4],
     /// Logical inbound tag that authenticated this session.
     pub inbound_tag: String,
+    /// When set, this account accepts only `RequestCommandRvs`.
+    pub reverse_tag: Option<String>,
 }
 
 fn is_supported_vless_flow(flow: Option<&str>) -> bool {
@@ -33,12 +35,16 @@ fn is_supported_vless_flow(flow: Option<&str>) -> bool {
 pub struct ManagedUser {
     /// Lookup UUID (`ProcessUUID` normalized key).
     pub id: Uuid,
+    /// Configured wire/account UUID for HandlerService round trip (`Account.id`).
+    pub account_wire_id: Uuid,
     pub email: String,
     pub flow: Option<String>,
     pub level: Option<u32>,
     pub testseed: [u32; 4],
     /// Optional account validity in seconds (from VLESS `Account.seconds` when set).
     pub expiry_secs: Option<u32>,
+    /// Reverse-only portal route tag (`user.reverse.tag`).
+    pub reverse_tag: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,11 +98,13 @@ impl VlessUserManager {
             if let Some(email) = client.email.as_deref().filter(|value| !value.is_empty()) {
                 let _ = manager.insert_user(ManagedUser {
                     id: lookup_id,
+                    account_wire_id: client.id,
                     email: email.to_string(),
                     flow: normalize_vless_flow(client.flow.as_deref()),
                     level: client.level,
                     testseed: client.testseed,
                     expiry_secs: None,
+                    reverse_tag: client.reverse_tag.clone(),
                 });
             } else {
                 let mut users = manager.users_by_id.write().expect("users lock");
@@ -104,11 +112,13 @@ impl VlessUserManager {
                     lookup_id,
                     ManagedUser {
                         id: lookup_id,
+                        account_wire_id: client.id,
                         email: String::new(),
                         flow: normalize_vless_flow(client.flow.as_deref()),
                         level: client.level,
                         testseed: client.testseed,
                         expiry_secs: None,
+                        reverse_tag: client.reverse_tag.clone(),
                     },
                 );
             }
@@ -181,6 +191,8 @@ impl VlessUserManager {
                     level: user.level,
                     testseed: user.testseed,
                     expiry_secs: user.expiry_secs,
+                    reverse_tag: user.reverse_tag,
+                    account_wire_id: user.account_wire_id,
                     ..existing
                 },
             );
@@ -253,7 +265,16 @@ impl VlessUserManager {
             level: client.level,
             testseed: client.testseed,
             inbound_tag: self.inbound_tag.clone(),
+            reverse_tag: client.reverse_tag.clone(),
         })
+    }
+
+    pub fn get_managed_user_by_id(&self, id: Uuid) -> Option<ManagedUser> {
+        self.users_by_id
+            .read()
+            .expect("users lock")
+            .get(&id)
+            .cloned()
     }
 
     pub fn user_ids(&self) -> HashSet<Uuid> {
@@ -311,6 +332,7 @@ impl VlessUserManager {
                 flow: user.flow.clone(),
                 level: user.level,
                 testseed: user.testseed,
+                reverse_tag: user.reverse_tag.clone(),
             })
             .collect()
     }
@@ -377,6 +399,7 @@ pub fn managed_user_from_vless_account(
 
     Ok(ManagedUser {
         id: lookup_id,
+        account_wire_id: wire_id,
         email,
         flow,
         level,
@@ -386,6 +409,7 @@ pub fn managed_user_from_vless_account(
         } else {
             Some(account_seconds)
         },
+        reverse_tag: None,
     })
 }
 

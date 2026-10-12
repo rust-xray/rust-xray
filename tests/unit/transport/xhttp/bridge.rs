@@ -14,6 +14,7 @@ fn test_clients() -> Vec<VlessClient> {
         flow: None,
         level: None,
         testseed: crate::vless::UPSTREAM_DEFAULT_TESTSEED,
+        reverse_tag: None,
     }]
 }
 

@@ -49,6 +49,7 @@ async fn geosite_tonic_add_and_remove_routes_real_vless_traffic() {
             flow: None,
             level: None,
             testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
+            reverse_tag: None,
         }],
     ));
     let router = Arc::clone(&runtime.router);
@@ -189,6 +190,7 @@ async fn geoip_ipv6_tonic_rule_matches_test_route_and_optional_data_plane() {
             flow: None,
             level: None,
             testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
+            reverse_tag: None,
         }],
     ));
     let loopback_file = NamedTempFile::new().expect("loopback geoip file");
@@ -301,6 +303,7 @@ async fn webhook_slow_endpoint_does_not_block_routing() {
             flow: None,
             level: None,
             testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
+            reverse_tag: None,
         }],
     ));
     let router = Arc::clone(&runtime.router);
@@ -352,6 +355,7 @@ async fn random_balancer_routes_only_to_candidate_outbounds() {
             flow: None,
             level: None,
             testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
+            reverse_tag: None,
         }],
     ));
     let router = Arc::clone(&runtime.router);
@@ -480,6 +484,7 @@ async fn round_robin_test_route_matches_live_sequence_with_override() {
             flow: None,
             level: None,
             testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
+            reverse_tag: None,
         }],
     ));
     let router = Arc::clone(&runtime.router);

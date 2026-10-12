@@ -77,6 +77,10 @@ impl RoutedUdpAssociation {
                     std::io::ErrorKind::InvalidInput,
                     "UDP association cannot use freedom TCP outbound",
                 )),
+                RoutedOutbound::Reverse => Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "UDP association cannot use reverse outbound",
+                )),
             };
         }
 

@@ -13,6 +13,7 @@ fn rejects_vision_flow_before_serving_xhttp() {
             flow: Some("xtls-rprx-vision".to_string()),
             level: None,
             testseed: crate::vless::UPSTREAM_DEFAULT_TESTSEED,
+            reverse_tag: None,
         }],
     );
     let err = ensure_xhttp_users_supported(&users).unwrap_err();

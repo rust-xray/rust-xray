@@ -8,6 +8,15 @@ use rust_xray::config::{
     validate_reality_transport_network, XrayConfig, DEFAULT_REALITY_MIN_CLIENT_VER,
 };
 use rust_xray::reality::{select_reality_certificate_patch_mode, RealityCertificatePatchMode};
+use rust_xray::vless::protocol::{
+    parse_vless_request, VlessCommand, VlessDestination, RVS_MARKER_DOMAIN,
+};
+
+/// From Xray-core @ 52a412d `proxy/vless/encoding/encoding.go` EncodeRequestHeader (Rvs, empty addons).
+const UPSTREAM_RVS_REQUEST_GOLDEN: [u8; 19] = [
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x01, 0x00, 0x04,
+];
 
 const TEST_REALITY_PRIVATE_KEY: &str = "CMZoLYnNxeaUoLn7LwK4RzBIdpzBXI5TOIlZ3tEfOn4";
 const TEST_MLDSA65_SEED: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
@@ -40,6 +49,18 @@ fn vless_reality_config_json(network: &str, mldsa65_seed: Option<&str>) -> Strin
             }}]
         }}"#
     )
+}
+
+#[test]
+fn upstream_rvs_request_golden_matches_pinned_xray_encoding() {
+    let (request, consumed) =
+        parse_vless_request(&UPSTREAM_RVS_REQUEST_GOLDEN).expect("parse rvs request");
+    assert_eq!(consumed, UPSTREAM_RVS_REQUEST_GOLDEN.len());
+    assert_eq!(request.command, VlessCommand::Rvs);
+    assert_eq!(
+        request.destination,
+        VlessDestination::Domain(RVS_MARKER_DOMAIN.to_string(), 0)
+    );
 }
 
 #[test]

@@ -51,6 +51,7 @@ fn test_auth_context() -> VlessInboundAuthContext {
         flow: None,
         level: None,
         testseed: crate::vless::UPSTREAM_DEFAULT_TESTSEED,
+        reverse_tag: None,
     }];
     VlessInboundAuthContext::from_single_manager(
         Arc::new(VlessUserManager::new("enc-in", clients)),
@@ -65,6 +66,7 @@ fn vision_auth_context() -> VlessInboundAuthContext {
         flow: Some("xtls-rprx-vision".to_string()),
         level: None,
         testseed: crate::vless::UPSTREAM_DEFAULT_TESTSEED,
+        reverse_tag: None,
     }];
     VlessInboundAuthContext::from_single_manager(
         Arc::new(VlessUserManager::new("enc-in", clients)),

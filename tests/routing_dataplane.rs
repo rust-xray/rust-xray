@@ -658,6 +658,7 @@ mod e2e {
                 flow: None,
                 level: None,
                 testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
+                reverse_tag: None,
             }],
         ));
         let router = Arc::clone(&runtime.router);
@@ -770,6 +771,7 @@ mod e2e {
                     flow: None,
                     level: None,
                     testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
+                    reverse_tag: None,
                 },
                 VlessClient {
                     id: outside_uuid,
@@ -777,6 +779,7 @@ mod e2e {
                     flow: None,
                     level: None,
                     testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
+                    reverse_tag: None,
                 },
             ],
         ));
@@ -905,6 +908,7 @@ mod e2e {
                 flow: None,
                 level: None,
                 testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
+                reverse_tag: None,
             }],
         ));
         runtime.inbound.user_managers().register(Arc::clone(&users));
@@ -1006,6 +1010,7 @@ mod e2e {
                 flow: None,
                 level: None,
                 testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
+                reverse_tag: None,
             }],
         ));
         let router = Arc::clone(&runtime.router);
@@ -1106,6 +1111,7 @@ mod e2e {
                 flow: None,
                 level: None,
                 testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
+                reverse_tag: None,
             }],
         ));
         let router = Arc::clone(&runtime.router);
@@ -1202,6 +1208,7 @@ mod e2e {
                     flow: None,
                     level: None,
                     testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
+                    reverse_tag: None,
                 }],
                 sniffing_enabled,
             ));
@@ -1324,6 +1331,7 @@ mod e2e {
                 flow: None,
                 level: None,
                 testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
+                reverse_tag: None,
             }],
         ));
         let router = Arc::clone(&runtime.router);
@@ -1446,6 +1454,7 @@ mod e2e {
                 flow: None,
                 level: None,
                 testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
+                reverse_tag: None,
             }],
         ));
         let router = Arc::clone(&runtime.router);
@@ -1552,6 +1561,7 @@ mod e2e {
                 flow: None,
                 level: None,
                 testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
+                reverse_tag: None,
             }],
         ));
         let router = Arc::clone(&runtime.router);

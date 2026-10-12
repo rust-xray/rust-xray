@@ -55,17 +55,20 @@ fn vless_route_dynamic_user_same_as_static() {
             flow: None,
             level: None,
             testseed: crate::vless::UPSTREAM_DEFAULT_TESTSEED,
+            reverse_tag: None,
         }],
     );
     let dynamic_id = Uuid::parse_str(DYNAMIC_ID).expect("dynamic uuid");
     manager
         .add_user(ManagedUser {
             id: dynamic_id,
+            account_wire_id: dynamic_id,
             email: "dynamic@example.test".to_string(),
             flow: None,
             level: None,
             testseed: crate::vless::UPSTREAM_DEFAULT_TESTSEED,
             expiry_secs: None,
+            reverse_tag: None,
         })
         .expect("add dynamic user");
 
@@ -76,6 +79,7 @@ fn vless_route_dynamic_user_same_as_static() {
         level: None,
         testseed: crate::vless::UPSTREAM_DEFAULT_TESTSEED,
         inbound_tag: "vless-in".to_string(),
+        reverse_tag: None,
     };
     let dynamic_auth = VlessAuthenticatedClient {
         id: dynamic_id,
@@ -84,6 +88,7 @@ fn vless_route_dynamic_user_same_as_static() {
         level: None,
         testseed: crate::vless::UPSTREAM_DEFAULT_TESTSEED,
         inbound_tag: "vless-in".to_string(),
+        reverse_tag: None,
     };
     let static_ctx = route_context_from_vless(
         "vless-in",
@@ -120,11 +125,13 @@ fn vless_route_custom_id_uses_effective_uuid() {
     manager
         .add_user(ManagedUser {
             id: lookup,
+            account_wire_id: lookup,
             email: "custom@example.test".to_string(),
             flow: None,
             level: None,
             testseed: crate::vless::UPSTREAM_DEFAULT_TESTSEED,
             expiry_secs: None,
+            reverse_tag: None,
         })
         .expect("add custom user");
 

@@ -37,12 +37,14 @@ use crate::observatory::{
 };
 use crate::outbound::runtime::OutboundConnectRuntime;
 use crate::stats::StatsRegistry;
+use crate::vless::reverse::{ReverseRegistry, ReverseRegistryConfig};
 
 /// Shared HandlerService runtime (inbound + outbound managers + routing).
 #[derive(Clone)]
 pub struct HandlerRuntime {
     pub inbound: Arc<RuntimeInboundManager>,
     pub outbound: Arc<RuntimeOutboundManager>,
+    pub reverse_registry: Arc<ReverseRegistry>,
     pub router: Arc<RuntimeRouter>,
     /// Active observatory feature for API lookup (standard wins when both configured).
     pub observatory: Option<ActiveObservatory>,
@@ -58,12 +60,15 @@ impl HandlerRuntime {
         enable_routing_stats: bool,
     ) -> Result<Self, crate::routing::RouteError> {
         let outbound = RuntimeOutboundManager::new();
+        let reverse_registry = ReverseRegistry::new(ReverseRegistryConfig::default());
+        outbound.attach_reverse_registry(Arc::clone(&reverse_registry));
         for ob in &xray.outbounds {
             let _ = outbound.register_startup_outbound(ob);
         }
         let observatories = build_observatories(&xray, Arc::clone(&outbound))?;
         assemble_handler_runtime(
             outbound,
+            reverse_registry,
             xray,
             stats_registry,
             api_dokodemo_tag,
@@ -97,6 +102,7 @@ impl HandlerRuntime {
         outbounds: Vec<crate::api::proto::core::OutboundHandlerConfig>,
     ) -> Arc<Self> {
         let outbound = RuntimeOutboundManager::new();
+        let reverse_registry = new_reverse_registry(&outbound);
         for config in outbounds {
             outbound
                 .add_outbound(config)
@@ -115,6 +121,7 @@ impl HandlerRuntime {
         Arc::new(
             assemble_handler_runtime(
                 outbound,
+                reverse_registry,
                 xray,
                 stats_registry,
                 None,
@@ -136,6 +143,7 @@ impl HandlerRuntime {
         outbounds: Vec<crate::api::proto::core::OutboundHandlerConfig>,
     ) -> Arc<Self> {
         let outbound = RuntimeOutboundManager::new();
+        let reverse_registry = new_reverse_registry(&outbound);
         for config in outbounds {
             outbound
                 .add_outbound(config)
@@ -154,6 +162,7 @@ impl HandlerRuntime {
         Arc::new(
             assemble_handler_runtime(
                 outbound,
+                reverse_registry,
                 xray,
                 stats_registry,
                 None,
@@ -175,6 +184,7 @@ impl HandlerRuntime {
         outbounds: Vec<crate::api::proto::core::OutboundHandlerConfig>,
     ) -> Arc<Self> {
         let outbound = RuntimeOutboundManager::new();
+        let reverse_registry = new_reverse_registry(&outbound);
         for config in outbounds {
             outbound
                 .add_outbound(config)
@@ -193,6 +203,7 @@ impl HandlerRuntime {
         Arc::new(
             assemble_handler_runtime(
                 outbound,
+                reverse_registry,
                 xray,
                 stats_registry,
                 None,
@@ -214,6 +225,7 @@ impl HandlerRuntime {
         outbounds: Vec<crate::api::proto::core::OutboundHandlerConfig>,
     ) -> Arc<Self> {
         let outbound = RuntimeOutboundManager::new();
+        let reverse_registry = new_reverse_registry(&outbound);
         for config in outbounds {
             outbound
                 .add_outbound(config)
@@ -232,6 +244,7 @@ impl HandlerRuntime {
         Arc::new(
             assemble_handler_runtime(
                 outbound,
+                reverse_registry,
                 xray,
                 stats_registry,
                 None,
@@ -254,6 +267,7 @@ impl HandlerRuntime {
         outbounds: Vec<crate::api::proto::core::OutboundHandlerConfig>,
     ) -> Arc<Self> {
         let outbound = RuntimeOutboundManager::new();
+        let reverse_registry = new_reverse_registry(&outbound);
         for config in outbounds {
             outbound
                 .add_outbound(config)
@@ -277,6 +291,7 @@ impl HandlerRuntime {
         Arc::new(
             assemble_handler_runtime(
                 outbound,
+                reverse_registry,
                 xray,
                 stats_registry,
                 None,
@@ -316,8 +331,15 @@ struct ObservatoryRuntimeParts {
     burst: Option<Arc<RuntimeBurstObservatory>>,
 }
 
+fn new_reverse_registry(outbound: &Arc<RuntimeOutboundManager>) -> Arc<ReverseRegistry> {
+    let reverse_registry = ReverseRegistry::new(ReverseRegistryConfig::default());
+    outbound.attach_reverse_registry(Arc::clone(&reverse_registry));
+    reverse_registry
+}
+
 fn assemble_handler_runtime(
     outbound: Arc<RuntimeOutboundManager>,
+    reverse_registry: Arc<ReverseRegistry>,
     xray: Arc<XrayConfig>,
     stats_registry: Arc<StatsRegistry>,
     api_dokodemo_tag: Option<String>,
@@ -344,6 +366,7 @@ fn assemble_handler_runtime(
     Ok(HandlerRuntime {
         inbound,
         outbound,
+        reverse_registry,
         router,
         observatory: observatories.active,
         standard_observatory: observatories.standard,

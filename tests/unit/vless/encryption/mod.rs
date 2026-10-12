@@ -14,6 +14,7 @@ mod malformed_handshake;
 mod malformed_traffic;
 mod mlkem_nfs;
 mod nonce_regression;
+mod reverse_encryption;
 mod runtime_integration;
 mod secret_lifetime;
 mod stats_semantics;

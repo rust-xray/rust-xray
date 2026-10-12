@@ -1,4 +1,4 @@
-.PHONY: test build build-debug build-musl build-linux-x86_64-gnu build-linux-x86_64-gnu-debug fixture-test fixture-decode fixture-decode-write capture-clienthello live-smoke live-smoke-reality live-smoke-udp live-smoke-vless-encryption
+.PHONY: test build build-debug build-musl build-linux-x86_64-gnu build-linux-x86_64-gnu-debug fixture-test fixture-decode fixture-decode-write capture-clienthello live-smoke live-smoke-reality live-smoke-udp live-smoke-vless-encryption live-smoke-vless-reverse
 CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
 CC_x86_64_unknown_linux_musl=musl-gcc
 
@@ -34,6 +34,9 @@ live-smoke-udp:
 
 live-smoke-vless-encryption:
 	bash scripts/live_smoke/run-live-smoke.sh vless-encryption
+
+live-smoke-vless-reverse:
+	bash scripts/live_vless_reverse_smoke/run-live-vless-reverse-smoke.sh
 
 fixture-test:
 	cargo test --test reality_fixture -- --nocapture

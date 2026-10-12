@@ -1,0 +1,59 @@
+{
+  "inbounds": [
+    {
+      "tag": "vless-portal",
+      "listen": "127.0.0.1",
+      "port": 0,
+      "protocol": "vless",
+      "settings": {
+        "clients": [
+          {
+            "id": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+            "email": "reverse@portal",
+            "flow": "",
+            "reverse": {
+              "tag": "rvs-out"
+            }
+          },
+          {
+            "id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+            "email": "forward@portal",
+            "flow": ""
+          }
+        ],
+        "decryption": "none"
+      },
+      "streamSettings": {
+        "network": "raw",
+        "security": "reality",
+        "realitySettings": {
+          "dest": "www.microsoft.com:443",
+          "serverNames": ["www.microsoft.com"],
+          "privateKey": "MKVGVTTvyEyI7hpl7vP7WKtRXLhH0JieCMHgFdn6A3s",
+          "shortIds": ["0123456789abcdef"],
+          "maxTimeDiff": 0
+        }
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "direct",
+      "protocol": "freedom"
+    },
+    {
+      "tag": "block",
+      "protocol": "blackhole"
+    }
+  ],
+  "routing": {
+    "domainStrategy": "AsIs",
+    "rules": [
+      {
+        "type": "field",
+        "ip": ["127.0.0.1/32"],
+        "outboundTag": "rvs-out"
+      }
+    ]
+  }
+}

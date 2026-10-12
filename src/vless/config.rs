@@ -49,6 +49,8 @@ pub struct VlessClient {
     pub flow: Option<String>,
     pub level: Option<u32>,
     pub testseed: [u32; 4],
+    /// Outbound tag exposed when this reverse-only user registers `RequestCommandRvs`.
+    pub reverse_tag: Option<String>,
 }
 
 impl Default for VlessClient {
@@ -59,8 +61,27 @@ impl Default for VlessClient {
             flow: None,
             level: None,
             testseed: UPSTREAM_DEFAULT_TESTSEED,
+            reverse_tag: None,
         }
     }
+}
+
+pub fn parse_vless_reverse_client(
+    reverse: &crate::config::xray::raw::VlessReverseClientConfig,
+) -> std::io::Result<String> {
+    if reverse.tag.trim().is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            r#"VLESS users: "tag" can't be empty for "reverse""#,
+        ));
+    }
+    if reverse.sniffing.is_some() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            r#"VLESS users: inbound's "reverse" can't have "sniffing""#,
+        ));
+    }
+    Ok(reverse.tag.trim().to_string())
 }
 
 /// Resolve effective per-user Vision test seed (upstream `proxy/proxy.go` default).
@@ -242,6 +263,12 @@ pub fn build_vless_clients_with_default(
             validate_vless_testseed(client.testseed.as_deref())?;
             let id = parse_vless_user_id(&client.id)?;
 
+            let reverse_tag = client
+                .reverse
+                .as_ref()
+                .map(parse_vless_reverse_client)
+                .transpose()?;
+
             Ok(VlessClient {
                 id,
                 email: client.email.clone(),
@@ -251,6 +278,7 @@ pub fn build_vless_clients_with_default(
                     client.testseed.as_deref(),
                     inbound_default_testseed,
                 ),
+                reverse_tag,
             })
         })
         .collect()

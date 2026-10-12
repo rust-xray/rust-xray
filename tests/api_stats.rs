@@ -514,6 +514,7 @@ async fn authenticated_vless_tcp_session_records_stats_and_online() {
             flow: None,
             level: Some(0),
             testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
+            reverse_tag: None,
         }],
     );
 
@@ -619,6 +620,7 @@ mod xhttp_stats {
                 flow: None,
                 level: Some(0),
                 testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
+                reverse_tag: None,
             }],
         ))
     }

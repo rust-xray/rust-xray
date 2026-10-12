@@ -17,6 +17,7 @@ fn vless_client(email: Option<&str>, flow: Option<&str>) -> VlessClient {
         flow: flow.map(str::to_string),
         level: None,
         testseed: crate::vless::UPSTREAM_DEFAULT_TESTSEED,
+        reverse_tag: None,
     }
 }
 
@@ -222,6 +223,7 @@ async fn mux_route_environment_keeps_authenticated_connection_stats() {
         level: None,
         testseed: crate::vless::UPSTREAM_DEFAULT_TESTSEED,
         inbound_tag: "test-in".to_string(),
+        reverse_tag: None,
     };
 
     let env = mux_route_env(
@@ -253,6 +255,7 @@ fn flow_matching_selects_user_by_uuid_not_first() {
             flow: None,
             level: None,
             testseed: crate::vless::UPSTREAM_DEFAULT_TESTSEED,
+            reverse_tag: None,
         },
         VlessClient {
             id: USER_B,
@@ -260,6 +263,7 @@ fn flow_matching_selects_user_by_uuid_not_first() {
             flow: Some("xtls-rprx-vision".to_string()),
             level: None,
             testseed: crate::vless::UPSTREAM_DEFAULT_TESTSEED,
+            reverse_tag: None,
         },
     ]);
 

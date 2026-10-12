@@ -81,6 +81,7 @@ async fn encrypted_native_vless_udp_reaches_echo() {
         flow: None,
         level: None,
         testseed: crate::vless::UPSTREAM_DEFAULT_TESTSEED,
+        reverse_tag: None,
     }];
     let auth = VlessInboundAuthContext::from_single_manager(
         Arc::new(VlessUserManager::new("enc-in", clients)),
@@ -155,6 +156,7 @@ async fn encrypted_generic_mux_udp_persistent_association() {
         flow: None,
         level: None,
         testseed: crate::vless::UPSTREAM_DEFAULT_TESTSEED,
+        reverse_tag: None,
     }];
     let auth = VlessInboundAuthContext::from_single_manager(
         Arc::new(VlessUserManager::new("enc-in", clients)),

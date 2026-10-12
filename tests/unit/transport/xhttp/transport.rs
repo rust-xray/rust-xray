@@ -112,6 +112,7 @@ async fn run_post_with_outbound_probe(
             flow: None,
             level: None,
             testseed: crate::vless::UPSTREAM_DEFAULT_TESTSEED,
+            reverse_tag: None,
         }],
     ));
     let (mut client, server) = tokio::io::duplex(64 * 1024);
@@ -553,6 +554,7 @@ async fn run_accepted_post(settings: XHttpSettings, request_target: &str, host: 
             flow: None,
             level: None,
             testseed: crate::vless::UPSTREAM_DEFAULT_TESTSEED,
+            reverse_tag: None,
         }],
     ));
     let (mut client, server) = tokio::io::duplex(64 * 1024);

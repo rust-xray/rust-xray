@@ -91,6 +91,7 @@ fn test_auth_context() -> VlessInboundAuthContext {
         flow: None,
         level: None,
         testseed: crate::vless::UPSTREAM_DEFAULT_TESTSEED,
+        reverse_tag: None,
     }];
     VlessInboundAuthContext::from_single_manager(
         Arc::new(VlessUserManager::new("enc-in", clients)),
@@ -105,6 +106,7 @@ fn vision_auth_context() -> VlessInboundAuthContext {
         flow: Some(FLOW_XTLS_RPRX_VISION.to_string()),
         level: None,
         testseed: crate::vless::UPSTREAM_DEFAULT_TESTSEED,
+        reverse_tag: None,
     }];
     VlessInboundAuthContext::from_single_manager(
         Arc::new(VlessUserManager::new("enc-in", clients)),
@@ -778,6 +780,7 @@ async fn zero_rtt_stats_count_logical_payload_not_handshake_overhead() {
         flow: None,
         level: None,
         testseed: crate::vless::UPSTREAM_DEFAULT_TESTSEED,
+        reverse_tag: None,
     }];
     let auth = VlessInboundAuthContext::from_single_manager(
         Arc::new(VlessUserManager::new("enc-in", clients)),

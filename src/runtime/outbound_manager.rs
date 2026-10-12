@@ -10,6 +10,7 @@ use crate::runtime::handler_config::{
     decode_outbound_handler_config, encode_commander_outbound, encode_outbound_from_startup,
     encode_outbound_handler_config, HandlerConfigError, OutboundProtocol,
 };
+use crate::vless::reverse::ReverseRegistry;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OutboundManagerError {
@@ -79,6 +80,7 @@ impl OutboundRegistry {
 pub struct RuntimeOutboundManager {
     registry: RwLock<OutboundRegistry>,
     commander_listener: RwLock<Option<Arc<CommanderOutboundListener>>>,
+    reverse_registry: RwLock<Option<Arc<ReverseRegistry>>>,
 }
 
 impl Default for RuntimeOutboundManager {
@@ -86,6 +88,7 @@ impl Default for RuntimeOutboundManager {
         Self {
             registry: RwLock::new(OutboundRegistry::default()),
             commander_listener: RwLock::new(None),
+            reverse_registry: RwLock::new(None),
         }
     }
 }
@@ -204,6 +207,56 @@ impl RuntimeOutboundManager {
             .expect("outbound registry lock")
             .entries
             .contains_key(tag)
+    }
+
+    pub fn attach_reverse_registry(&self, registry: Arc<ReverseRegistry>) {
+        *self
+            .reverse_registry
+            .write()
+            .expect("reverse registry lock") = Some(registry);
+    }
+
+    pub fn reverse_registry(&self) -> Option<Arc<ReverseRegistry>> {
+        self.reverse_registry
+            .read()
+            .expect("reverse registry lock")
+            .clone()
+    }
+
+    pub fn register_reverse_outbound(
+        self: &Arc<Self>,
+        tag: &str,
+    ) -> Result<(), OutboundManagerError> {
+        let tag = tag.trim();
+        if tag.is_empty() {
+            return Err(OutboundManagerError::InvalidConfig {
+                message: "reverse outbound tag is required".to_string(),
+            });
+        }
+        let config = encode_commander_outbound(tag);
+        let mut registry = self.registry.write().expect("outbound registry lock");
+        if registry.entries.contains_key(tag) {
+            let existing = registry.entries.get(tag).expect("outbound");
+            if existing.protocol != OutboundProtocol::Reverse {
+                return Err(OutboundManagerError::InvalidConfig {
+                    message: format!("reverse: outbound {tag} is not type Reverse"),
+                });
+            }
+            return Ok(());
+        }
+        registry.append_registration(tag.to_string());
+        registry.entries.insert(
+            tag.to_string(),
+            OutboundEntry {
+                tag: tag.to_string(),
+                protocol: OutboundProtocol::Reverse,
+                handler_config: config,
+            },
+        );
+        if registry.default_tag.is_none() {
+            registry.default_tag = Some(tag.to_string());
+        }
+        Ok(())
     }
 
     pub fn get_protocol(&self, tag: &str) -> Option<OutboundProtocol> {

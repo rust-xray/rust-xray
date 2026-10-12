@@ -120,6 +120,7 @@ async fn encrypted_vision_runtime_never_enables_tls_direct_relay() {
         flow: Some(FLOW_XTLS_RPRX_VISION.to_string()),
         level: None,
         testseed: crate::vless::UPSTREAM_DEFAULT_TESTSEED,
+        reverse_tag: None,
     }];
     let auth = crate::runtime::VlessInboundAuthContext::from_single_manager(
         Arc::new(VlessUserManager::new("enc-in", clients)),

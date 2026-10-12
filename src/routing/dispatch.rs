@@ -20,6 +20,7 @@ pub enum RoutedOutbound {
         target: std::net::SocketAddr,
     },
     Blackhole,
+    Reverse,
 }
 
 /// Socket metadata available on accepted TCP connections.
@@ -84,6 +85,17 @@ pub async fn connect_routed_outbound(
             std::io::ErrorKind::InvalidInput,
             "commander outbound receives the inbound stream directly",
         )),
+        OutboundProtocol::Reverse => {
+            let _ = (destination, network);
+            if outbound_manager.reverse_registry().is_some() {
+                Ok(RoutedOutbound::Reverse)
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("reverse outbound not active: {outbound_tag}"),
+                ))
+            }
+        }
         OutboundProtocol::Freedom => match network {
             NetworkKind::Udp => {
                 let (socket, target) =
