@@ -328,3 +328,116 @@ fn decode_vless_response_header_rejects_truncated_addons() {
     assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
     assert!(err.to_string().contains("truncated"));
 }
+
+#[test]
+fn encode_vless_request_tcp_ipv4_round_trip() {
+    let input = build_request(0, &[], 0x01, 443, &[0x01, 127, 0, 0, 1]);
+    let (request, _) = parse_vless_request(&input).unwrap();
+
+    let encoded = encode_vless_request(&request).unwrap();
+    assert_eq!(encoded, input);
+    let (reparsed, consumed) = parse_vless_request(&encoded).unwrap();
+    assert_eq!(consumed, encoded.len());
+    assert_eq!(reparsed, request);
+}
+
+#[test]
+fn encode_vless_request_tcp_domain_round_trip() {
+    let domain = b"example.com";
+    let mut address = vec![0x02, domain.len() as u8];
+    address.extend_from_slice(domain);
+    let input = build_request(0, &[], 0x01, 8443, &address);
+    let (request, _) = parse_vless_request(&input).unwrap();
+
+    assert_eq!(encode_vless_request(&request).unwrap(), input);
+}
+
+#[test]
+fn encode_vless_request_tcp_ipv6_round_trip() {
+    let ipv6 = [
+        0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01,
+    ];
+    let mut address = vec![0x03];
+    address.extend_from_slice(&ipv6);
+    let input = build_request(0, &[], 0x01, 8443, &address);
+    let (request, _) = parse_vless_request(&input).unwrap();
+
+    assert_eq!(encode_vless_request(&request).unwrap(), input);
+}
+
+#[test]
+fn encode_vless_request_rvs_matches_upstream_golden_vector() {
+    let request = VlessRequest {
+        version: 0,
+        user_id: uuid::Uuid::from_bytes(USER_ID),
+        command: VlessCommand::Rvs,
+        destination: VlessDestination::Domain(RVS_MARKER_DOMAIN.to_string(), 0),
+        additional_info: Vec::new(),
+    };
+
+    let encoded = encode_vless_request(&request).unwrap();
+    assert_eq!(encoded, UPSTREAM_RVS_REQUEST_GOLDEN.to_vec());
+}
+
+#[test]
+fn encode_vless_request_mux_omits_address_on_wire() {
+    let request = VlessRequest {
+        version: 0,
+        user_id: uuid::Uuid::from_bytes(USER_ID),
+        command: VlessCommand::Mux,
+        destination: VlessDestination::Domain(MUX_MARKER_DOMAIN.to_string(), 0),
+        additional_info: Vec::new(),
+    };
+
+    let encoded = encode_vless_request(&request).unwrap();
+    let (reparsed, consumed) = parse_vless_request(&encoded).unwrap();
+    assert_eq!(consumed, encoded.len());
+    assert_eq!(reparsed.command, VlessCommand::Mux);
+    assert_eq!(
+        reparsed.destination,
+        VlessDestination::Domain(MUX_MARKER_DOMAIN.to_string(), 0)
+    );
+}
+
+#[test]
+fn encode_vless_request_preserves_addons() {
+    let addons = encode_vision_flow_addons_protobuf();
+    let request = VlessRequest {
+        version: 0,
+        user_id: uuid::Uuid::from_bytes(USER_ID),
+        command: VlessCommand::Tcp,
+        destination: VlessDestination::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
+        additional_info: addons.clone(),
+    };
+
+    let (reparsed, _) = parse_vless_request(&encode_vless_request(&request).unwrap()).unwrap();
+    assert_eq!(reparsed.additional_info, addons);
+}
+
+#[test]
+fn encode_vless_request_rejects_overlong_addons() {
+    let request = VlessRequest {
+        version: 0,
+        user_id: uuid::Uuid::from_bytes(USER_ID),
+        command: VlessCommand::Tcp,
+        destination: VlessDestination::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
+        additional_info: vec![0u8; 256],
+    };
+
+    let err = encode_vless_request(&request).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+}
+
+#[test]
+fn encode_vless_request_rejects_overlong_domain() {
+    let request = VlessRequest {
+        version: 0,
+        user_id: uuid::Uuid::from_bytes(USER_ID),
+        command: VlessCommand::Tcp,
+        destination: VlessDestination::Domain("a".repeat(256), 443),
+        additional_info: Vec::new(),
+    };
+
+    let err = encode_vless_request(&request).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+}

@@ -22,7 +22,7 @@ pub use context::{
 };
 pub use dispatch::{
     connect_routed_outbound, route_context_from_tunnel, route_context_from_vless,
-    vless_route_from_uuid, RouteSocketMeta, RoutedOutbound,
+    vless_route_from_uuid, RouteSocketMeta, RoutedOutbound, RoutedProxyStream,
 };
 pub use health::{
     HealthPingObservation, NoOutboundHealthProvider, OutboundHealthObservation,

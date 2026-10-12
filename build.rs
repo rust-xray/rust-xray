@@ -19,6 +19,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "core/config.proto",
         "proxy/vless/account_minimal.proto",
         "proxy/vless/inbound/config.proto",
+        "proxy/vless/outbound/config.proto",
         "proxy/freedom/config.proto",
         "proxy/blackhole/config.proto",
         "transport/internet/config.proto",

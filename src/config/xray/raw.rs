@@ -244,6 +244,28 @@ pub struct VlessClientObject {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct VlessOutboundSettingsObject {
+    #[serde(default)]
+    pub address: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub encryption: Option<String>,
+    #[serde(default)]
+    pub flow: Option<String>,
+
+    #[serde(default)]
+    pub reverse: Option<VlessReverseClientConfig>,
+
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct StreamSettingsObject {
     pub network: Option<String>,
     pub security: Option<String>,

@@ -119,6 +119,60 @@ Full bridge/outbound parity is **not** in scope for this stage. Live smoke uses
 upstream Xray as the bridge (`settings.reverse.tag` on simplified VLESS
 outbound). See `scripts/live_vless_reverse_smoke/`.
 
+## VLESS outbound (increment 1: foundation)
+
+The outbound side exists with explicit, narrow scope: simplified settings only,
+`encryption: "none"`, `flow: ""`, plain TCP dial (`streamSettings` absent or
+`security: "none"`). Everything else fails fast at startup with an explicit
+unsupported error.
+
+### Wire
+
+The client request is the byte-exact inverse of the inbound parser:
+`encode_vless_request` in `src/vless/protocol.rs` (round-trip and golden
+vector tests in `tests/unit/vless/protocol.rs`, including the upstream Rvs
+request `000000000000000000000000000000010004`). The response header is
+consumed by `read_vless_response_header` (bounded; addons length is inherently
+`u8`-capped). For `flow: ""` the addons field is empty — no protobuf Addons
+message on the wire.
+
+### Config
+
+Simplified outbound JSON only:
+
+```json
+{
+  "protocol": "vless",
+  "tag": "portal-out",
+  "settings": {
+    "address": "portal.example.com",
+    "port": 443,
+    "id": "00000000-0000-0000-0000-000000000001",
+    "encryption": "none"
+  }
+}
+```
+
+- `settings.vnext` (legacy full form) is rejected explicitly.
+- Non-`none` `encryption`, any non-empty `flow`, and `settings.reverse.tag`
+  (bridge-side reverse) are explicit fail-fast rejections at startup for now.
+- `streamSettings` with a non-none security (TLS/REALITY client) is not
+  implemented yet; see the compatibility matrix.
+
+The typed API form is `xray.proxy.vless.outbound.Config`
+(`proto/proxy/vless/outbound/config.proto`): exactly one receiver with one
+user is supported. `OutboundProtocol::Vless` entries store the dial parameters
+in the proto config and decode on demand at dial time
+(`vless_outbound_dial_from_handler_config`).
+
+### Runtime
+
+`connect_routed_outbound` (`src/routing/dispatch.rs`) dials VLESS outbounds
+into `RoutedOutbound::Stream` (a boxed `AsyncReadWrite` stream); freedom TCP
+remains `RoutedOutbound::Tcp`. Native UDP over VLESS outbound is an explicit
+unsupported error. Mux children routed to a VLESS outbound dial one child
+request per substream.
+
 ### Vision and VLESS Encryption
 
 Pinned upstream includes `RequestCommandRvs` in the Vision (`xtls-rprx-vision`)

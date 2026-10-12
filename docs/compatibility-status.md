@@ -114,6 +114,7 @@ deferred. REALITY accepted-path session resumption is not implemented.
 | Feature | Status | Verification | Notes |
 | ------- | ------ | ------------ | ----- |
 | `RuntimeRouter` | Working | unit + API + data plane | Static and dynamic rules |
+| VLESS outbound routing | Working, scoped | unit | `RoutedOutbound::Stream`; `encryption:"none"`, `flow:""`, plain TCP only |
 | Default outbound | Working | unit | First registered; reassigned after removal |
 | Domain/IP rules and `DomainStrategy` | Working | unit + integration | `AsIs`, `IpOnDemand`, `IpIfNonMatch` |
 | DNS integration | Working | unit | In-process DNS engine for supported paths |
@@ -179,9 +180,13 @@ client-harness limitations and deterministic-only rows are identified in
   users, dynamic reverse outbound, mux child forwarding). Bridge/outbound reverse
   is not implemented; live interop uses upstream Xray as bridge
   (`scripts/live_vless_reverse_smoke/`).
-- **PROTOCOL GAP:** VLESS outbound (including outbound VLESS Encryption), broad
-  outbound protocol ecosystem, FakeDNS, DNS inbound/dokodemo hijack, and full
-  Xray DNS behavior.
+- **PARTIAL:** VLESS outbound foundation: simplified settings, `encryption:
+  "none"`, `flow: ""`, plain TCP dial, and per-mux-child dialing are working
+  (deterministic loopback coverage in `tests/unit/vless/outbound.rs`). Outbound
+  VLESS Encryption, Vision flow, REALITY/TLS client transport, native UDP, and
+  bridge-side reverse remain explicit fail-fast rejections.
+- **PROTOCOL GAP:** remaining outbound protocol ecosystem, FakeDNS, DNS
+  inbound/dokodemo hijack, and full Xray DNS behavior.
 - **PROTOCOL GAP:** full Vision splice/zero-copy parity; REALITY accepted-path
   resumption; exact uTLS probe fingerprint/timing parity; complete remote
   process/attribute metadata extraction.

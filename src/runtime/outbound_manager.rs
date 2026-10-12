@@ -268,6 +268,16 @@ impl RuntimeOutboundManager {
             .map(|entry| entry.protocol.clone())
     }
 
+    /// Stored proto config for a registered outbound (dial-time decoding).
+    pub fn outbound_handler_config(&self, tag: &str) -> Option<OutboundHandlerConfig> {
+        self.registry
+            .read()
+            .expect("outbound registry lock")
+            .entries
+            .get(tag)
+            .map(|entry| entry.handler_config.clone())
+    }
+
     pub fn default_tag(&self) -> Option<String> {
         self.registry
             .read()

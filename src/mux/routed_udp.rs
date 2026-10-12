@@ -73,6 +73,10 @@ impl RoutedUdpAssociation {
                     default_target: target,
                 }),
                 RoutedOutbound::Blackhole => Ok(Self::Blackhole),
+                RoutedOutbound::Stream(_) => Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "UDP association cannot use proxied stream outbound",
+                )),
                 RoutedOutbound::Tcp(_) => Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     "UDP association cannot use freedom TCP outbound",

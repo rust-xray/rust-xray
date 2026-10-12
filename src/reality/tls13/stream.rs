@@ -1676,26 +1676,28 @@ where
 /// The writer remains the sole owner of outbound TLS encrypt state. When the reader side
 /// returns a useless-record overflow error, this function emits one fatal alert via the writer
 /// before propagating the original overflow error.
-pub async fn relay_tls13_split_bidirectional<S>(
+pub async fn relay_tls13_split_bidirectional<S, T>(
     reader: RealityTls13ClientReader<ReadHalf<S>>,
     writer: RealityTls13ClientWriter<WriteHalf<S>>,
-    outbound: tokio::net::TcpStream,
+    outbound: T,
 ) -> io::Result<(u64, u64)>
 where
     S: AsyncRead + AsyncWrite + Unpin,
+    T: AsyncRead + AsyncWrite + Unpin,
 {
     relay_split_bidirectional_with_overflow_alert(reader, writer, outbound).await
 }
 
 /// Split reader/writer relay with useless-record overflow alert emission on the alert writer.
-pub async fn relay_split_bidirectional_with_overflow_alert<R, W>(
+pub async fn relay_split_bidirectional_with_overflow_alert<R, W, T>(
     mut reader: R,
     mut writer: W,
-    outbound: tokio::net::TcpStream,
+    outbound: T,
 ) -> io::Result<(u64, u64)>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin + Tls13OverflowAlertWriter,
+    T: AsyncRead + AsyncWrite + Unpin,
 {
     let (mut outbound_reader, mut outbound_writer) = tokio::io::split(outbound);
 

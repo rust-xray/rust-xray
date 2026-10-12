@@ -3,7 +3,7 @@ use std::io::{Error, ErrorKind};
 
 use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
@@ -33,7 +33,7 @@ pub enum TcpDownlinkEvent {
 /// still arrive. The generation makes those events unambiguously stale instead
 /// of letting generation N affect a replacement at generation N+1.
 struct MuxTcpEntry {
-    writer: OwnedWriteHalf,
+    writer: tokio::io::WriteHalf<crate::routing::RoutedProxyStream>,
     generation: u64,
     reader_task: JoinHandle<()>,
 }
@@ -106,12 +106,15 @@ impl Drop for MuxTcpSubstreams {
     }
 }
 
-fn spawn_tcp_downlink_reader(
+fn spawn_tcp_downlink_reader<R>(
     mux_id: u16,
     generation: u64,
-    mut reader: OwnedReadHalf,
+    mut reader: R,
     downlink_tx: mpsc::Sender<(u16, u64, TcpDownlinkEvent)>,
-) -> JoinHandle<()> {
+) -> JoinHandle<()>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
     tokio::spawn(async move {
         let mut buf = BytesMut::with_capacity(8192);
         loop {
@@ -199,7 +202,10 @@ pub(crate) async fn handle_mux_tcp_command(
                 )
                 .await?
                 {
-                    RoutedOutbound::Tcp(stream) => stream,
+                    RoutedOutbound::Tcp(stream) => {
+                        Box::new(stream) as crate::routing::RoutedProxyStream
+                    }
+                    RoutedOutbound::Stream(stream) => stream,
                     RoutedOutbound::Blackhole => {
                         debug!(
                             mux_id = id,
@@ -222,9 +228,10 @@ pub(crate) async fn handle_mux_tcp_command(
                     }
                 }
             } else {
-                connect_tcp_destination(&destination.destination).await?
+                Box::new(connect_tcp_destination(&destination.destination).await?)
+                    as crate::routing::RoutedProxyStream
             };
-            let (reader, mut writer) = outbound.into_split();
+            let (reader, mut writer) = tokio::io::split(outbound);
             if !initial_payload.is_empty() {
                 writer.write_all(&initial_payload).await?;
             }

@@ -179,6 +179,91 @@ pub(crate) fn build_vless_domain_address(domain: &str) -> Vec<u8> {
     address
 }
 
+/// Encodes a VLESS outbound request header (client side).
+///
+/// Byte-exact inverse of [`parse_vless_request`]: `[version, UUID, addons_len,
+/// addons..., command]` plus port/address for TCP and UDP, omitted for Mux and
+/// Rvs (upstream marker semantics).
+pub fn encode_vless_request(request: &VlessRequest) -> std::io::Result<Vec<u8>> {
+    if request.additional_info.len() > u8::MAX as usize {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "vless request addons too long: {} bytes",
+                request.additional_info.len()
+            ),
+        ));
+    }
+
+    let address = encoded_destination_address(&request.command, &request.destination)?;
+    let mut buf = Vec::with_capacity(3 + 16 + request.additional_info.len() + address.len());
+    buf.push(request.version);
+    buf.extend_from_slice(request.user_id.as_bytes());
+    buf.push(request.additional_info.len() as u8);
+    buf.extend_from_slice(&request.additional_info);
+    buf.push(command_byte(&request.command));
+    buf.extend_from_slice(&address);
+    Ok(buf)
+}
+
+fn command_byte(command: &VlessCommand) -> u8 {
+    match command {
+        VlessCommand::Tcp => 0x01,
+        VlessCommand::Udp => 0x02,
+        VlessCommand::Mux => 0x03,
+        VlessCommand::Rvs => 0x04,
+        VlessCommand::Unknown(byte) => *byte,
+    }
+}
+
+fn encoded_destination_address(
+    command: &VlessCommand,
+    destination: &VlessDestination,
+) -> Result<Vec<u8>, Error> {
+    // Xray omits address/port on the wire for Mux and Rvs commands.
+    if matches!(command, VlessCommand::Mux | VlessCommand::Rvs) {
+        return Ok(Vec::new());
+    }
+
+    // Wire order is port first, then the typed address (mirrors the parser).
+    let mut address = Vec::with_capacity(2 + 1 + 16);
+    match destination {
+        VlessDestination::Ip(ip, port) => {
+            address.extend_from_slice(&port.to_be_bytes());
+            match ip {
+                IpAddr::V4(v4) => {
+                    address.push(0x01);
+                    address.extend_from_slice(&v4.octets());
+                }
+                IpAddr::V6(v6) => {
+                    address.push(0x03);
+                    address.extend_from_slice(&v6.octets());
+                }
+            }
+        }
+        VlessDestination::Domain(domain, port) => {
+            let domain_bytes = domain.as_bytes();
+            if domain_bytes.is_empty() {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "vless request domain destination is empty",
+                ));
+            }
+            if domain_bytes.len() > u8::MAX as usize {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("vless request domain destination too long: {domain}"),
+                ));
+            }
+            address.extend_from_slice(&port.to_be_bytes());
+            address.push(0x02);
+            address.push(domain_bytes.len() as u8);
+            address.extend_from_slice(domain_bytes);
+        }
+    }
+    Ok(address)
+}
+
 /// Encodes a VLESS inbound response header.
 ///
 /// Xray/VLESS clients expect this header on the TLS application stream **before**
@@ -206,8 +291,10 @@ pub fn encode_vless_response_header(version: u8, addons: Option<&[u8]>) -> Vec<u
     header
 }
 
-#[cfg(test)]
-pub(crate) fn decode_vless_response_header(input: &[u8]) -> std::io::Result<(u8, Vec<u8>)> {
+/// Parses a VLESS response header (client side): `[version, addons_len, addons...]`.
+/// Returns the response version, addons bytes, and nothing about the body that
+/// follows (callers relay the remaining stream bytes).
+pub fn decode_vless_response_header(input: &[u8]) -> std::io::Result<(u8, Vec<u8>)> {
     if input.len() < 2 {
         return Err(Error::new(
             ErrorKind::UnexpectedEof,

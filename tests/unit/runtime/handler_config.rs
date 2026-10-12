@@ -95,3 +95,99 @@ fn managed_user_proto_preserves_email_and_flow() {
     assert_eq!(vless.users.len(), 1);
     assert_eq!(vless.users[0].email, "user@example.test");
 }
+
+#[test]
+fn vless_outbound_startup_settings_encode_and_decode_round_trip() {
+    let outbound = outbound_object_with_settings(
+        r#"{"address":"portal.example.com","port":443,"id":"00000000-0000-0000-0000-000000000001","encryption":"none"}"#,
+    );
+    let config = crate::runtime::encode_outbound_from_startup(&outbound).expect("encode startup");
+    assert_eq!(config.tag, "vless-out");
+    let (protocol, _) = crate::runtime::decode_outbound_handler_config(&config).expect("decode");
+    assert_eq!(protocol, OutboundProtocol::Vless);
+
+    let dial = crate::runtime::vless_outbound_dial_from_handler_config(&config).expect("dial");
+    assert_eq!(dial.address, "portal.example.com");
+    assert_eq!(dial.port, 443);
+    assert_eq!(
+        dial.user_id,
+        uuid::Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap()
+    );
+    assert_eq!(dial.encryption, "none");
+    assert_eq!(dial.flow, "");
+}
+
+#[test]
+fn vless_outbound_startup_requires_settings() {
+    let outbound = crate::config::xray::raw::OutboundObject {
+        tag: Some("vless-out".to_string()),
+        protocol: Some("vless".to_string()),
+        extra: Default::default(),
+    };
+    let err = crate::runtime::encode_outbound_from_startup(&outbound).unwrap_err();
+    assert!(err.to_string().contains("settings are required"));
+}
+
+#[test]
+fn vless_outbound_startup_rejects_unsupported_encryption() {
+    let outbound = outbound_object_with_settings(
+        r#"{"address":"portal.example.com","port":443,"id":"00000000-0000-0000-0000-000000000001","encryption":"mlkem768x25519plus.native.60s.padding:key"}"#,
+    );
+    let err = crate::runtime::encode_outbound_from_startup(&outbound).unwrap_err();
+    assert!(err.to_string().contains("not implemented"));
+}
+
+#[test]
+fn vless_outbound_startup_rejects_vision_flow() {
+    let outbound = outbound_object_with_settings(
+        r#"{"address":"portal.example.com","port":443,"id":"00000000-0000-0000-0000-000000000001","flow":"xtls-rprx-vision"}"#,
+    );
+    let err = crate::runtime::encode_outbound_from_startup(&outbound).unwrap_err();
+    assert!(err.to_string().contains("not implemented"));
+}
+
+#[test]
+fn vless_outbound_startup_rejects_legacy_vnext_form() {
+    let outbound = outbound_object_with_settings(
+        r#"{"vnext":[{"address":"portal.example.com","port":443,"users":[{"id":"00000000-0000-0000-0000-000000000001"}]}]}"#,
+    );
+    let err = crate::runtime::encode_outbound_from_startup(&outbound).unwrap_err();
+    assert!(err.to_string().contains("vnext"));
+}
+
+#[test]
+fn vless_outbound_startup_rejects_reverse_tag_until_bridge_implemented() {
+    let outbound = outbound_object_with_settings(
+        r#"{"address":"portal.example.com","port":443,"id":"00000000-0000-0000-0000-000000000001","reverse":{"tag":"bridge-in"}}"#,
+    );
+    let err = crate::runtime::encode_outbound_from_startup(&outbound).unwrap_err();
+    assert!(err.to_string().contains("bridge-side reverse"));
+}
+
+#[test]
+fn vless_outbound_proto_encode_decode_round_trip() {
+    let dial = crate::vless::outbound::VlessOutboundDialConfig {
+        address: "portal.example.com".to_string(),
+        port: 8443,
+        user_id: uuid::Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap(),
+        flow: String::new(),
+        encryption: "none".to_string(),
+        reverse_tag: None,
+    };
+    let config = crate::runtime::encode_vless_outbound_handler_config("encoded-out", &dial);
+    let decoded = crate::runtime::vless_outbound_dial_from_handler_config(&config).expect("dial");
+    assert_eq!(decoded, dial);
+}
+
+fn outbound_object_with_settings(settings_json: &str) -> crate::config::xray::raw::OutboundObject {
+    crate::config::xray::raw::OutboundObject {
+        tag: Some("vless-out".to_string()),
+        protocol: Some("vless".to_string()),
+        extra: [(
+            "settings".to_string(),
+            serde_json::from_str(settings_json).expect("settings json"),
+        )]
+        .into_iter()
+        .collect(),
+    }
+}

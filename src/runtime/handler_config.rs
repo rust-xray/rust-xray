@@ -13,21 +13,26 @@ use crate::api::proto::core::{InboundHandlerConfig, OutboundHandlerConfig};
 use crate::api::proto::proxy::blackhole::Config as BlackholeConfig;
 use crate::api::proto::proxy::freedom::Config as FreedomConfig;
 use crate::api::proto::proxy::vless::inbound::Config as VlessInboundConfig;
+use crate::api::proto::proxy::vless::outbound::{
+    Config as VlessOutboundProtoConfig, Receiver as VlessOutboundReceiver,
+};
 use crate::api::proto::proxy::vless::Account;
 use crate::api::proto::transport::internet::reality::Config as RealityConfig;
 use crate::api::proto::transport::internet::splithttp::Config as SplitHttpConfig;
 use crate::api::proto::transport::internet::StreamConfig;
 use crate::config::xray::raw::{
     InboundObject, InboundPortValue, OutboundObject, RealitySettingsObject, StreamSettingsObject,
-    VlessClientObject, VlessInboundSettings, XHttpSettings,
+    VlessClientObject, VlessInboundSettings, VlessOutboundSettingsObject, XHttpSettings,
 };
 use crate::config::{normalize_vless_reality_inbound, VlessRealityInbound};
+use crate::vless::outbound::VlessOutboundDialConfig;
 use crate::vless::user_manager::ManagedUser;
 
 pub const RECEIVER_CONFIG_TYPE: &str = "xray.app.proxyman.ReceiverConfig";
 #[allow(dead_code)]
 pub const SENDER_CONFIG_TYPE: &str = "xray.app.proxyman.SenderConfig";
 pub const VLESS_INBOUND_CONFIG_TYPE: &str = "xray.proxy.vless.inbound.Config";
+pub const VLESS_OUTBOUND_CONFIG_TYPE: &str = "xray.proxy.vless.outbound.Config";
 pub const FREEDOM_CONFIG_TYPE: &str = "xray.proxy.freedom.Config";
 pub const BLACKHOLE_CONFIG_TYPE: &str = "xray.proxy.blackhole.Config";
 pub const REALITY_CONFIG_TYPE: &str = "xray.transport.internet.reality.Config";
@@ -731,6 +736,7 @@ pub enum OutboundProtocol {
     Blackhole,
     Commander,
     Reverse,
+    Vless,
 }
 
 impl OutboundProtocol {
@@ -740,6 +746,7 @@ impl OutboundProtocol {
             Self::Blackhole => "blackhole",
             Self::Commander => "commander",
             Self::Reverse => "vless-reverse",
+            Self::Vless => "vless",
         }
     }
 }
@@ -764,6 +771,12 @@ pub fn decode_outbound_handler_config(
             let _ = decode_typed::<BlackholeConfig>(proxy, BLACKHOLE_CONFIG_TYPE)?;
             OutboundProtocol::Blackhole
         }
+        VLESS_OUTBOUND_CONFIG_TYPE => {
+            let config =
+                decode_typed::<VlessOutboundProtoConfig>(proxy, VLESS_OUTBOUND_CONFIG_TYPE)?;
+            vless_outbound_dial_from_proto(&config)?;
+            OutboundProtocol::Vless
+        }
         other => {
             return Err(HandlerConfigError::unsupported(format!(
                 "unsupported outbound protocol: {other}"
@@ -772,6 +785,159 @@ pub fn decode_outbound_handler_config(
     };
 
     Ok((protocol, config.clone()))
+}
+
+/// Dialable address form of an `IpOrDomain` (no IPv6 brackets; suitable for
+/// `VlessDestination` parsing).
+fn ip_or_domain_to_address(value: &IpOrDomain) -> Result<String, HandlerConfigError> {
+    match value.address.as_ref() {
+        Some(ip_or_domain::Address::Ip(bytes)) if bytes.len() == 4 => {
+            let octets: [u8; 4] = bytes.as_slice().try_into().map_err(|_| {
+                HandlerConfigError::invalid("outbound IPv4 address must be 4 bytes")
+            })?;
+            Ok(Ipv4Addr::from(octets).to_string())
+        }
+        Some(ip_or_domain::Address::Ip(bytes)) if bytes.len() == 16 => {
+            let octets: [u8; 16] = bytes.as_slice().try_into().map_err(|_| {
+                HandlerConfigError::invalid("outbound IPv6 address must be 16 bytes")
+            })?;
+            Ok(Ipv6Addr::from(octets).to_string())
+        }
+        Some(ip_or_domain::Address::Domain(domain)) => Ok(domain.clone()),
+        _ => Err(HandlerConfigError::invalid(
+            "vless outbound receiver address is required",
+        )),
+    }
+}
+
+fn handler_error_from_io(err: std::io::Error) -> HandlerConfigError {
+    if err.kind() == std::io::ErrorKind::Unsupported {
+        HandlerConfigError::unsupported(err.to_string())
+    } else {
+        HandlerConfigError::invalid(err.to_string())
+    }
+}
+
+/// Decode and validate a typed VLESS outbound config into dial parameters.
+pub fn vless_outbound_dial_from_proto(
+    config: &VlessOutboundProtoConfig,
+) -> Result<VlessOutboundDialConfig, HandlerConfigError> {
+    let receiver = config.receivers.first().ok_or_else(|| {
+        HandlerConfigError::invalid("vless outbound: at least one receiver is required")
+    })?;
+    if config.receivers.len() > 1 {
+        return Err(HandlerConfigError::unsupported(
+            "vless outbound: multiple receivers are not supported",
+        ));
+    }
+    let address = ip_or_domain_to_address(receiver.address.as_ref().ok_or_else(|| {
+        HandlerConfigError::invalid("vless outbound: receiver address is required")
+    })?)?;
+    let port_range = receiver
+        .port
+        .as_ref()
+        .ok_or_else(|| HandlerConfigError::invalid("vless outbound: receiver port is required"))?;
+    if port_range.from != port_range.to {
+        return Err(HandlerConfigError::invalid(
+            "vless outbound: receiver requires a single port (From == To)",
+        ));
+    }
+    let port = u16::try_from(port_range.from).map_err(|_| {
+        HandlerConfigError::invalid(format!("invalid vless outbound port: {}", port_range.from))
+    })?;
+    if port == 0 {
+        return Err(HandlerConfigError::invalid(
+            "vless outbound: receiver port must be greater than zero",
+        ));
+    }
+    let user = receiver.users.first().ok_or_else(|| {
+        HandlerConfigError::invalid("vless outbound: at least one user is required")
+    })?;
+    if receiver.users.len() > 1 {
+        return Err(HandlerConfigError::unsupported(
+            "vless outbound: multiple users are not supported",
+        ));
+    }
+    let account_typed = user
+        .account
+        .as_ref()
+        .ok_or_else(|| HandlerConfigError::invalid("vless outbound: user account is required"))?;
+    if account_typed.r#type.trim() != "xray.proxy.vless.Account" {
+        return Err(HandlerConfigError::unsupported(format!(
+            "unsupported vless outbound account type: {}",
+            account_typed.r#type
+        )));
+    }
+    let account = Account::decode(account_typed.value.as_slice()).map_err(|err| {
+        HandlerConfigError::invalid(format!("failed to decode vless outbound account: {err}"))
+    })?;
+
+    let settings = VlessOutboundSettingsObject {
+        address: Some(address),
+        port: Some(port),
+        id: Some(account.id),
+        email: None,
+        encryption: if account.encryption.is_empty() {
+            None
+        } else {
+            Some(account.encryption)
+        },
+        flow: if account.flow.is_empty() {
+            None
+        } else {
+            Some(account.flow)
+        },
+        reverse: None,
+        extra: Default::default(),
+    };
+    VlessOutboundDialConfig::from_simplified_settings(&settings).map_err(handler_error_from_io)
+}
+
+/// Decode a stored VLESS outbound handler config into dial parameters.
+pub fn vless_outbound_dial_from_handler_config(
+    config: &OutboundHandlerConfig,
+) -> Result<VlessOutboundDialConfig, HandlerConfigError> {
+    let proxy = config
+        .proxy_settings
+        .as_ref()
+        .ok_or_else(|| HandlerConfigError::invalid("proxy_settings is required"))?;
+    let typed = decode_typed::<VlessOutboundProtoConfig>(proxy, VLESS_OUTBOUND_CONFIG_TYPE)?;
+    vless_outbound_dial_from_proto(&typed)
+}
+
+/// Encode a validated VLESS outbound dial config as an `OutboundHandlerConfig`.
+pub fn encode_vless_outbound_handler_config(
+    tag: &str,
+    dial: &VlessOutboundDialConfig,
+) -> OutboundHandlerConfig {
+    let account = Account {
+        id: dial.user_id.to_string(),
+        flow: dial.flow.clone(),
+        encryption: dial.encryption.clone(),
+        ..Default::default()
+    };
+    let user = ProtoUser {
+        level: 0,
+        email: String::new(),
+        account: Some(encode_typed(&account, "xray.proxy.vless.Account")),
+    };
+    let receiver = VlessOutboundReceiver {
+        address: Some(listen_to_ip_or_domain(&dial.address)),
+        port: Some(PortRange {
+            from: u32::from(dial.port),
+            to: u32::from(dial.port),
+        }),
+        users: vec![user],
+    };
+    let config = VlessOutboundProtoConfig {
+        receivers: vec![receiver],
+    };
+    OutboundHandlerConfig {
+        tag: tag.trim().to_string(),
+        sender_settings: None,
+        proxy_settings: Some(encode_typed(&config, VLESS_OUTBOUND_CONFIG_TYPE)),
+        ..Default::default()
+    }
 }
 
 pub fn encode_commander_outbound(tag: &str) -> OutboundHandlerConfig {
@@ -796,6 +962,9 @@ pub fn encode_outbound_handler_config(
         OutboundProtocol::Blackhole => {
             encode_typed(&BlackholeConfig::default(), BLACKHOLE_CONFIG_TYPE)
         }
+        OutboundProtocol::Vless => unreachable!(
+            "vless outbound requires per-instance settings; use encode_vless_outbound_handler_config"
+        ),
         OutboundProtocol::Commander | OutboundProtocol::Reverse => unreachable!("handled above"),
     };
     OutboundHandlerConfig {
@@ -816,6 +985,7 @@ pub fn outbound_protocol_from_object(
     match protocol.to_ascii_lowercase().as_str() {
         "freedom" | "direct" => Ok(OutboundProtocol::Freedom),
         "blackhole" | "block" => Ok(OutboundProtocol::Blackhole),
+        "vless" => Ok(OutboundProtocol::Vless),
         other => Err(HandlerConfigError::unsupported(format!(
             "unsupported outbound protocol: {other}"
         ))),
@@ -831,7 +1001,38 @@ pub fn encode_outbound_from_startup(
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "direct".to_string());
     let protocol = outbound_protocol_from_object(outbound)?;
+    if protocol == OutboundProtocol::Vless {
+        let dial = vless_outbound_dial_from_startup_object(outbound)?;
+        return Ok(encode_vless_outbound_handler_config(&tag, &dial));
+    }
     Ok(encode_outbound_handler_config(&tag, protocol))
+}
+
+/// Parse and validate simplified VLESS outbound `settings` from startup JSON.
+fn vless_outbound_dial_from_startup_object(
+    outbound: &OutboundObject,
+) -> Result<VlessOutboundDialConfig, HandlerConfigError> {
+    let settings = outbound
+        .extra
+        .get("settings")
+        .ok_or_else(|| HandlerConfigError::invalid("vless outbound: settings are required"))?;
+    if settings.get("vnext").is_some() {
+        return Err(HandlerConfigError::unsupported(
+            "vless outbound: legacy settings.vnext form is not supported; use simplified settings (address/port/id)",
+        ));
+    }
+    let parsed: VlessOutboundSettingsObject =
+        serde_json::from_value(settings.clone()).map_err(|err| {
+            HandlerConfigError::invalid(format!("invalid vless outbound settings: {err}"))
+        })?;
+    let dial = VlessOutboundDialConfig::from_simplified_settings(&parsed)
+        .map_err(handler_error_from_io)?;
+    if dial.reverse_tag.is_some() {
+        return Err(HandlerConfigError::unsupported(
+            "vless outbound: bridge-side reverse is not implemented yet",
+        ));
+    }
+    Ok(dial)
 }
 
 #[cfg(test)]

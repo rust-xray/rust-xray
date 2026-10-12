@@ -6,7 +6,7 @@ use crate::outbound::domain_strategy::OutboundDomainStrategy;
 use crate::outbound::resolver::{dns_error_to_io, OutboundDnsResolver};
 use crate::outbound::runtime::OutboundConnectRuntime;
 use crate::vless::protocol::VlessDestination;
-use tokio::io::{copy_bidirectional, AsyncWriteExt};
+use tokio::io::{copy_bidirectional, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tracing::{debug, trace};
 
@@ -178,10 +178,13 @@ pub async fn connect_udp_destination(
     connect_udp_destination_with_runtime(destination, OutboundConnectRuntime::shared()).await
 }
 
-pub async fn forward_tcp_initial_payload(
-    outbound: &mut TcpStream,
+pub async fn forward_tcp_initial_payload<T>(
+    outbound: &mut T,
     initial_payload: &[u8],
-) -> std::io::Result<()> {
+) -> std::io::Result<()>
+where
+    T: AsyncWrite + Unpin + ?Sized,
+{
     if initial_payload.is_empty() {
         return Ok(());
     }
@@ -189,13 +192,14 @@ pub async fn forward_tcp_initial_payload(
     outbound.write_all(initial_payload).await
 }
 
-pub async fn relay_tcp_bidirectional<S>(
+pub async fn relay_tcp_bidirectional<S, T>(
     mut inbound: S,
-    outbound: &mut TcpStream,
+    outbound: &mut T,
     stats: Option<&crate::stats::StatsSession>,
 ) -> std::io::Result<(u64, u64)>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
 {
     let (inbound_to_outbound, outbound_to_inbound) =
         copy_bidirectional(&mut inbound, outbound).await?;

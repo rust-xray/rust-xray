@@ -352,7 +352,7 @@ where
 
 async fn relay_vless_tcp_bidirectional<S>(
     client_stream: S,
-    outbound: &mut tokio::net::TcpStream,
+    outbound: &mut crate::routing::RoutedProxyStream,
     vision: Option<(SharedTrafficState, [u8; 16])>,
     vision_direct: VisionDirectCapability,
     _stats: Option<&StatsConnection>,
@@ -390,7 +390,7 @@ pub async fn write_vless_response_header<W: AsyncWrite + Unpin>(
 
 struct VlessTcpRelayPrepared<S> {
     stream: S,
-    outbound: tokio::net::TcpStream,
+    outbound: crate::routing::RoutedProxyStream,
     vision: Option<(SharedTrafficState, [u8; 16])>,
     auth: VlessAuthenticatedClient,
     destination: String,
@@ -849,6 +849,15 @@ where
                                 ),
                             ));
                         }
+                        Ok(crate::routing::RoutedOutbound::Stream(_)) => {
+                            return Err(stage_error(
+                                RealityAcceptedStage::Vless,
+                                std::io::Error::new(
+                                    std::io::ErrorKind::Unsupported,
+                                    "vless outbound native UDP is not implemented yet",
+                                ),
+                            ));
+                        }
                         Ok(crate::routing::RoutedOutbound::Reverse) => {
                             return Err(stage_error(
                                 RealityAcceptedStage::Vless,
@@ -986,7 +995,10 @@ where
                 )
                 .await
                 {
-                    Ok(crate::routing::RoutedOutbound::Tcp(outbound_stream)) => outbound_stream,
+                    Ok(crate::routing::RoutedOutbound::Tcp(outbound_stream)) => {
+                        Box::new(outbound_stream) as crate::routing::RoutedProxyStream
+                    }
+                    Ok(crate::routing::RoutedOutbound::Stream(stream)) => stream,
                     Ok(crate::routing::RoutedOutbound::Reverse) => {
                         let registry =
                             router
@@ -1061,9 +1073,11 @@ where
             }
         }
     } else {
-        connect_tcp_destination(&inbound.request.destination)
-            .await
-            .map_err(|err| stage_error(RealityAcceptedStage::Vless, err))?
+        Box::new(
+            connect_tcp_destination(&inbound.request.destination)
+                .await
+                .map_err(|err| stage_error(RealityAcceptedStage::Vless, err))?,
+        ) as crate::routing::RoutedProxyStream
     };
 
     debug!(

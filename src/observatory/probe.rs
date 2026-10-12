@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use http::{Method, Uri};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+
 use tokio::time::timeout;
 
 use std::io::{Read, Write};
@@ -141,6 +141,13 @@ async fn measure_delay_tagged_unbounded(
                 http_request(stream, path, options).await
             }
         }
+        RoutedOutbound::Stream(stream) => {
+            if uri.scheme_str() == Some("https") {
+                https_request(stream, host, path, options).await
+            } else {
+                http_request(stream, path, options).await
+            }
+        }
         RoutedOutbound::Reverse => {
             Err("reverse outbound cannot relay observatory probe".to_string())
         }
@@ -221,11 +228,14 @@ fn vless_destination_from_host(host: &str, port: u16) -> VlessDestination {
     }
 }
 
-async fn http_request(
-    mut stream: TcpStream,
+async fn http_request<S>(
+    mut stream: S,
     path: &str,
     options: &HttpProbeOptions,
-) -> Result<Duration, String> {
+) -> Result<Duration, String>
+where
+    S: crate::dns::AsyncReadWrite + Unpin,
+{
     let started = Instant::now();
     let request = format!(
         "{} {path} HTTP/1.1\r\nHost: probe\r\nUser-Agent: rust-xray-observatory\r\nConnection: close\r\n\r\n",
@@ -239,12 +249,15 @@ async fn http_request(
     Ok(started.elapsed())
 }
 
-async fn https_request(
-    stream: TcpStream,
+async fn https_request<S>(
+    stream: S,
     host: &str,
     path: &str,
     options: &HttpProbeOptions,
-) -> Result<Duration, String> {
+) -> Result<Duration, String>
+where
+    S: crate::dns::AsyncReadWrite + Unpin,
+{
     use rustls::pki_types::ServerName;
     use rustls::{ClientConfig, RootCertStore};
 
@@ -294,10 +307,10 @@ async fn https_request(
     Ok(started.elapsed())
 }
 
-async fn read_http_response(
-    stream: &mut TcpStream,
-    options: &HttpProbeOptions,
-) -> Result<(), String> {
+async fn read_http_response<S>(stream: &mut S, options: &HttpProbeOptions) -> Result<(), String>
+where
+    S: crate::dns::AsyncReadWrite + Unpin,
+{
     let mut buf = [0_u8; 1024];
     let n = stream.read(&mut buf).await.map_err(|err| err.to_string())?;
     if n == 0 {
@@ -325,20 +338,26 @@ fn validate_status_line(response: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-async fn drive_tls_handshake(
+async fn drive_tls_handshake<S>(
     connection: &mut rustls::ClientConnection,
-    stream: &mut TcpStream,
-) -> Result<(), String> {
+    stream: &mut S,
+) -> Result<(), String>
+where
+    S: crate::dns::AsyncReadWrite + Unpin,
+{
     while connection.is_handshaking() {
         drive_tls_io(connection, stream).await?;
     }
     Ok(())
 }
 
-async fn drive_tls_io(
+async fn drive_tls_io<S>(
     connection: &mut rustls::ClientConnection,
-    stream: &mut TcpStream,
-) -> Result<(), String> {
+    stream: &mut S,
+) -> Result<(), String>
+where
+    S: crate::dns::AsyncReadWrite + Unpin,
+{
     while connection.wants_write() {
         let mut tls_out = Vec::new();
         connection

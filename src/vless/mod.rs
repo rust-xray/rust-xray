@@ -8,6 +8,7 @@ pub mod encryption;
 pub mod fallback;
 pub mod inbound;
 pub mod mux;
+pub mod outbound;
 pub mod policy;
 pub mod protocol;
 pub(crate) mod relay_debug;
