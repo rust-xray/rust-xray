@@ -606,25 +606,14 @@ async fn handle_plain_vless_client(
     _conn_started: Instant,
 ) -> std::io::Result<()> {
     let socket_meta = crate::routing::RouteSocketMeta::from_tcp_stream(&stream);
-    if let Some(server) = config.encryption_server.as_ref() {
-        let encrypted = crate::vless::encryption::handshake_and_wrap(server.as_ref(), stream)
-            .await
-            .map_err(crate::vless::encryption::map_handshake_error)?;
-        return crate::vless::handle_vless_tcp_inbound_with_auth_context(
-            encrypted,
-            &config.auth,
-            &socket_meta,
-            config.router.as_ref(),
-        )
-        .await;
-    }
-    crate::vless::handle_vless_tcp_inbound_with_auth_context(
-        stream,
-        &config.auth,
-        &socket_meta,
-        config.router.as_ref(),
-    )
-    .await
+    let handler = crate::transport::VlessHandler::new_with_auth_context(
+        config.auth.clone(),
+        None,
+        socket_meta,
+        config.router.clone(),
+        config.encryption_server.clone(),
+    );
+    crate::transport::run_plain_raw_transport(stream, &handler).await
 }
 
 pub fn validate_reality_runtime_feature_gates(

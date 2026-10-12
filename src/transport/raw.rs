@@ -10,6 +10,34 @@ use crate::vless::handle_vless_tcp_inbound_with_auth_context;
 
 use super::VlessHandler;
 
+/// Plain (non-REALITY) listener raw transport: an optional VLESS Encryption
+/// handshake, then the shared VLESS auth-context relay.
+pub async fn run_plain_raw_transport<S>(stream: S, handler: &VlessHandler) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    if let Some(server) = handler.encryption_server() {
+        let encrypted = handshake_and_wrap(server.as_ref(), stream)
+            .await
+            .map_err(map_handshake_error)?;
+        return handle_vless_tcp_inbound_with_auth_context(
+            encrypted,
+            handler.auth_context(),
+            handler.socket_meta(),
+            handler.router(),
+        )
+        .await;
+    }
+
+    handle_vless_tcp_inbound_with_auth_context(
+        stream,
+        handler.auth_context(),
+        handler.socket_meta(),
+        handler.router(),
+    )
+    .await
+}
+
 pub async fn run_raw_transport<S>(
     stream: RealityTls13ApplicationStream<S>,
     handler: &VlessHandler,

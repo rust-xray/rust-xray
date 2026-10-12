@@ -33,7 +33,7 @@ use crate::stats::StatsState;
 use crate::vless::encryption::SharedVlessEncryptionServer;
 use crate::vless::VlessUserManager;
 
-pub use raw::run_raw_transport;
+pub use raw::{run_plain_raw_transport, run_raw_transport};
 pub use xhttp::run_xhttp_transport;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
