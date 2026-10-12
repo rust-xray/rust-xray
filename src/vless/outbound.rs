@@ -10,7 +10,6 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 
 use crate::config::xray::raw::VlessOutboundSettingsObject;
 use crate::dns::AsyncReadWrite;
@@ -19,6 +18,13 @@ use crate::outbound::runtime::OutboundConnectRuntime;
 use crate::vless::protocol::{encode_vless_request, VlessCommand, VlessDestination, VlessRequest};
 
 pub type VlessOutboundStream = Box<dyn AsyncReadWrite + Send + Unpin>;
+
+/// Transport security for a VLESS outbound dial.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VlessOutboundSecurity {
+    Plain,
+    Reality(crate::reality::client::RealityClientConfig),
+}
 
 /// Validated dial parameters for one VLESS outbound server.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +35,7 @@ pub struct VlessOutboundDialConfig {
     pub flow: String,
     pub encryption: String,
     pub reverse_tag: Option<String>,
+    pub security: VlessOutboundSecurity,
 }
 
 impl VlessOutboundDialConfig {
@@ -93,7 +100,17 @@ impl VlessOutboundDialConfig {
             flow,
             encryption,
             reverse_tag,
+            security: VlessOutboundSecurity::Plain,
         })
+    }
+
+    /// Apply the outbound `streamSettings` security selection.
+    pub fn with_stream_settings_security(
+        mut self,
+        stream_settings: Option<&serde_json::Value>,
+    ) -> Result<Self, Error> {
+        self.security = parse_outbound_security(stream_settings)?;
+        Ok(self)
     }
 
     pub fn server_destination(&self) -> VlessDestination {
@@ -112,6 +129,61 @@ fn unsupported(message: impl Into<String>) -> Error {
     Error::new(ErrorKind::Unsupported, message.into())
 }
 
+/// Resolves the outbound transport security from a raw `streamSettings` JSON
+/// value. Absent/`"none"` stays plain TCP; `"reality"` builds the client
+/// config; anything else (including `"tls"`) fails fast.
+pub fn parse_outbound_security(
+    stream_settings: Option<&serde_json::Value>,
+) -> Result<VlessOutboundSecurity, Error> {
+    let Some(stream_settings) = stream_settings else {
+        return Ok(VlessOutboundSecurity::Plain);
+    };
+    let security = stream_settings
+        .get("security")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    match security {
+        "" | "none" => Ok(VlessOutboundSecurity::Plain),
+        "reality" => {
+            let raw = stream_settings.get("realitySettings").ok_or_else(|| {
+                invalid("vless outbound: security=reality requires realitySettings")
+            })?;
+            let settings: crate::config::xray::raw::RealityOutboundClientSettingsObject =
+                serde_json::from_value(raw.clone()).map_err(|err| {
+                    invalid(format!("vless outbound: invalid realitySettings: {err}"))
+                })?;
+            let config =
+                crate::reality::client::RealityClientConfig::from_outbound_settings(&settings)
+                    .map_err(|err| invalid(err.to_string()))?;
+            Ok(VlessOutboundSecurity::Reality(config))
+        }
+        other => Err(unsupported(format!(
+            "vless outbound: streamSettings security {other:?} is not implemented (none or reality)"
+        ))),
+    }
+}
+
+/// Dial the configured VLESS server transport: plain TCP, or REALITY client
+/// handshake over TCP when `security` is configured.
+pub async fn connect_vless_server_stream(
+    dial: &VlessOutboundDialConfig,
+    connect_runtime: &Arc<OutboundConnectRuntime>,
+) -> std::io::Result<VlessOutboundStream> {
+    let tcp = connect_tcp_destination_with_runtime(
+        &dial.server_destination(),
+        Arc::clone(connect_runtime),
+    )
+    .await?;
+    match &dial.security {
+        VlessOutboundSecurity::Plain => Ok(Box::new(tcp)),
+        VlessOutboundSecurity::Reality(config) => {
+            let stream = crate::reality::client::connect_reality_client(tcp, config).await?;
+            Ok(Box::new(stream))
+        }
+    }
+}
+
 /// Dial the configured VLESS server and open one TCP child request for
 /// `destination`. Writes the coalesced request header plus any initial
 /// payload, then consumes the response header before returning the relay
@@ -122,11 +194,7 @@ pub async fn connect_vless_outbound_tcp(
     initial_payload: &[u8],
     connect_runtime: &Arc<OutboundConnectRuntime>,
 ) -> std::io::Result<VlessOutboundStream> {
-    let mut stream: TcpStream = connect_tcp_destination_with_runtime(
-        &dial.server_destination(),
-        Arc::clone(connect_runtime),
-    )
-    .await?;
+    let mut stream = connect_vless_server_stream(dial, connect_runtime).await?;
 
     let request = VlessRequest {
         version: 0,
@@ -148,7 +216,7 @@ pub async fn connect_vless_outbound_tcp(
         ));
     }
 
-    Ok(Box::new(stream))
+    Ok(stream)
 }
 
 /// Read the bounded VLESS response header `[version, addons_len, addons...]`

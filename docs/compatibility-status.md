@@ -184,11 +184,13 @@ client-harness limitations and deterministic-only rows are identified in
   Xray as the bridge (`scripts/live_vless_reverse_smoke/`); a REALITY-reverse
   live smoke is pending.
 - **PARTIAL:** VLESS outbound foundation: simplified settings, `encryption:
-  "none"`, `flow: ""`, plain TCP dial, per-mux-child dialing, and bridge-side
-  reverse are working (deterministic loopback coverage in
-  `tests/unit/vless/outbound.rs`). Outbound VLESS Encryption, Vision flow,
-  REALITY/TLS client transport, and native UDP remain explicit fail-fast
-  rejections.
+  "none"`, `flow: ""`, plain TCP dial, per-mux-child dialing, bridge-side
+  reverse, and REALITY client transport (`security: "reality"`, X25519;
+  deterministic auth round-trip plus a full in-process handshake mirror in
+  `tests/unit/reality/client.rs`) are working. Outbound VLESS Encryption,
+  Vision flow, TLS (non-REALITY) client transport, native UDP, and the
+  X25519MLKEM768 client share remain explicit fail-fast rejections; the
+  outbound ClientHello has no uTLS fingerprint parity.
 - **PROTOCOL GAP:** remaining outbound protocol ecosystem, FakeDNS, DNS
   inbound/dokodemo hijack, and full Xray DNS behavior.
 - **PROTOCOL GAP:** full Vision splice/zero-copy parity; REALITY accepted-path

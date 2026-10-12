@@ -6,6 +6,7 @@
 
 mod auth;
 mod certificate;
+pub mod client;
 mod decision;
 pub mod dest_dial;
 mod fixture;

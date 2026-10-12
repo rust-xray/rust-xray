@@ -11,12 +11,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::AsyncWriteExt;
-use tokio::net::TcpStream;
 use tracing::{debug, info, warn};
 
 use crate::dns::DnsEngine;
 use crate::mux::{handle_mux_cool_inbound_with_env, MuxRouteEnv, XudpManager};
-use crate::outbound::freedom::connect_tcp_destination_with_runtime;
 use crate::outbound::runtime::OutboundConnectRuntime;
 use crate::routing::{RouteSocketMeta, RuntimeRouter};
 use crate::vless::outbound::{read_vless_response_header, VlessOutboundDialConfig};
@@ -41,21 +39,18 @@ pub async fn run_reverse_bridge_parent(
         .as_deref()
         .ok_or_else(|| invalid("reverse bridge: dial config is missing reverse tag"))?;
 
-    let mut stream: TcpStream = connect_tcp_destination_with_runtime(
-        &dial.server_destination(),
-        Arc::clone(connect_runtime),
-    )
-    .await
-    .map_err(|err| {
-        Error::new(
-            err.kind(),
-            format!(
-                "reverse bridge portal dial {:?}: {err}",
-                dial.server_destination()
-            ),
-        )
-    })?;
-    let socket_meta = RouteSocketMeta::from_tcp_stream(&stream);
+    let mut stream = crate::vless::outbound::connect_vless_server_stream(dial, connect_runtime)
+        .await
+        .map_err(|err| {
+            Error::new(
+                err.kind(),
+                format!(
+                    "reverse bridge portal dial {:?}: {err}",
+                    dial.server_destination()
+                ),
+            )
+        })?;
+    let socket_meta = RouteSocketMeta::default();
 
     let request = VlessRequest {
         version: 0,

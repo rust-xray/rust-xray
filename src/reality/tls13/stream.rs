@@ -525,7 +525,7 @@ fn parse_tls_record_content_type(byte: u8) -> TlsRecordContentType {
 }
 
 /// Reads one complete TLS record from an async byte stream.
-pub(crate) async fn read_tls_record_from_stream<S>(stream: &mut S) -> io::Result<TlsRecord>
+pub async fn read_tls_record_from_stream<S>(stream: &mut S) -> io::Result<TlsRecord>
 where
     S: AsyncRead + Unpin,
 {

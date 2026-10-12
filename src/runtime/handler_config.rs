@@ -897,7 +897,37 @@ pub fn vless_outbound_dial_from_proto(
         },
         extra: Default::default(),
     };
-    VlessOutboundDialConfig::from_simplified_settings(&settings).map_err(handler_error_from_io)
+    let dial = VlessOutboundDialConfig::from_simplified_settings(&settings)
+        .map_err(handler_error_from_io)?;
+    let security = match config.reality.as_ref() {
+        None => crate::vless::outbound::VlessOutboundSecurity::Plain,
+        Some(reality) => crate::vless::outbound::VlessOutboundSecurity::Reality(
+            crate::reality::client::RealityClientConfig {
+                server_name: reality.server_name.clone(),
+                server_public_key: reality.public_key.clone().try_into().map_err(
+                    |bytes: Vec<u8>| {
+                        HandlerConfigError::invalid(format!(
+                            "vless outbound reality: publicKey must be 32 bytes, got {}",
+                            bytes.len()
+                        ))
+                    },
+                )?,
+                short_id: {
+                    let mut short_id = [0u8; 8];
+                    let bytes = reality.short_id.as_slice();
+                    if bytes.len() > 8 {
+                        return Err(HandlerConfigError::invalid(
+                            "vless outbound reality: shortId must be at most 8 bytes",
+                        ));
+                    }
+                    short_id[..bytes.len()].copy_from_slice(bytes);
+                    short_id
+                },
+                client_version: crate::reality::client::DEFAULT_REALITY_CLIENT_VERSION,
+            },
+        ),
+    };
+    Ok(crate::vless::outbound::VlessOutboundDialConfig { security, ..dial })
 }
 
 /// Decode a stored VLESS outbound handler config into dial parameters.
@@ -936,9 +966,20 @@ pub fn encode_vless_outbound_handler_config(
         }),
         users: vec![user],
     };
+    let reality = match &dial.security {
+        crate::vless::outbound::VlessOutboundSecurity::Plain => None,
+        crate::vless::outbound::VlessOutboundSecurity::Reality(config) => Some(
+            crate::api::proto::proxy::vless::outbound::RealityClientSettings {
+                server_name: config.server_name.clone(),
+                public_key: config.server_public_key.to_vec(),
+                short_id: config.short_id.to_vec(),
+            },
+        ),
+    };
     let config = VlessOutboundProtoConfig {
         receivers: vec![receiver],
         reverse_tag: dial.reverse_tag.clone().unwrap_or_default(),
+        reality,
     };
     OutboundHandlerConfig {
         tag: tag.trim().to_string(),
@@ -1034,6 +1075,8 @@ pub fn vless_outbound_dial_from_startup_object(
             HandlerConfigError::invalid(format!("invalid vless outbound settings: {err}"))
         })?;
     let dial = VlessOutboundDialConfig::from_simplified_settings(&parsed)
+        .map_err(handler_error_from_io)?
+        .with_stream_settings_security(outbound.extra.get("streamSettings"))
         .map_err(handler_error_from_io)?;
     Ok(dial)
 }

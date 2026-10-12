@@ -265,6 +265,22 @@ pub struct VlessOutboundSettingsObject {
     pub extra: BTreeMap<String, Value>,
 }
 
+/// Client-side REALITY settings on an outbound `streamSettings` object.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RealityOutboundClientSettingsObject {
+    #[serde(rename = "serverName")]
+    pub server_name: Option<String>,
+    #[serde(rename = "publicKey")]
+    pub public_key: Option<String>,
+    #[serde(rename = "shortId", default)]
+    pub short_id: Option<String>,
+    /// Accepted but ignored (no uTLS fingerprint parity).
+    #[serde(default)]
+    pub fingerprint: Option<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct StreamSettingsObject {
     pub network: Option<String>,

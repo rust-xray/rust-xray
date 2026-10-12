@@ -183,6 +183,7 @@ fn vless_outbound_proto_encode_decode_round_trip() {
         flow: String::new(),
         encryption: "none".to_string(),
         reverse_tag: None,
+        security: crate::vless::outbound::VlessOutboundSecurity::Plain,
     };
     let config = crate::runtime::encode_vless_outbound_handler_config("encoded-out", &dial);
     let decoded = crate::runtime::vless_outbound_dial_from_handler_config(&config).expect("dial");
@@ -200,4 +201,83 @@ fn outbound_object_with_settings(settings_json: &str) -> crate::config::xray::ra
         .into_iter()
         .collect(),
     }
+}
+
+use base64::Engine as _;
+
+#[test]
+fn vless_outbound_startup_reality_security_round_trip() {
+    let server_public = x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::random());
+    let public_b64 =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(server_public.as_bytes());
+    let outbound = crate::config::xray::raw::OutboundObject {
+        tag: Some("portal-out".to_string()),
+        protocol: Some("vless".to_string()),
+        extra: [
+            (
+                "settings".to_string(),
+                serde_json::json!({
+                    "address": "portal.example.com",
+                    "port": 443,
+                    "id": "00000000-0000-0000-0000-000000000001",
+                    "encryption": "none"
+                }),
+            ),
+            (
+                "streamSettings".to_string(),
+                serde_json::json!({
+                    "network": "raw",
+                    "security": "reality",
+                    "realitySettings": {
+                        "serverName": "www.example.com",
+                        "publicKey": public_b64,
+                        "shortId": "0123456789abcdef",
+                        "fingerprint": "chrome"
+                    }
+                }),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+    };
+    let config = crate::runtime::encode_outbound_from_startup(&outbound).expect("encode startup");
+    let dial = crate::runtime::vless_outbound_dial_from_handler_config(&config).expect("dial");
+    match dial.security {
+        crate::vless::outbound::VlessOutboundSecurity::Reality(reality) => {
+            assert_eq!(reality.server_name, "www.example.com");
+            assert_eq!(reality.server_public_key, *server_public.as_bytes());
+            assert_eq!(
+                reality.short_id,
+                [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef]
+            );
+        }
+        other => panic!("expected reality security, got {other:?}"),
+    }
+}
+
+#[test]
+fn vless_outbound_startup_rejects_unsupported_security() {
+    let outbound = crate::config::xray::raw::OutboundObject {
+        tag: Some("portal-out".to_string()),
+        protocol: Some("vless".to_string()),
+        extra: [
+            (
+                "settings".to_string(),
+                serde_json::json!({
+                    "address": "portal.example.com",
+                    "port": 443,
+                    "id": "00000000-0000-0000-0000-000000000001",
+                    "encryption": "none"
+                }),
+            ),
+            (
+                "streamSettings".to_string(),
+                serde_json::json!({"security": "tls"}),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+    };
+    let err = crate::runtime::encode_outbound_from_startup(&outbound).unwrap_err();
+    assert!(err.to_string().contains("not implemented"));
 }

@@ -174,8 +174,14 @@ Simplified outbound JSON only:
 - Non-`none` `encryption` and any non-empty `flow` are explicit fail-fast
   rejections at startup for now; `settings.reverse.tag` runs the bridge
   supervisor described below.
-- `streamSettings` with a non-none security (TLS/REALITY client) is not
-  implemented yet; see the compatibility matrix.
+- `streamSettings.security: "reality"` is supported: `src/reality/client.rs`
+  builds the auth ClientHello (X25519 share doubles as the TLS key share;
+  session_id carries the AES-256-GCM auth block) and completes the TLS 1.3
+  handshake against the shared `tls13` machinery. Scope: X25519 only (an
+  X25519MLKEM768-mirroring portal fails fast with `Unsupported`); ClientHello
+  fingerprint parity with uTLS is not implemented (same divergence class as
+  the rustls-based post-handshake probes). `"tls"` and other securities are
+  explicit fail-fast rejections.
 
 The typed API form is `xray.proxy.vless.outbound.Config`
 (`proto/proxy/vless/outbound/config.proto`): exactly one receiver with one

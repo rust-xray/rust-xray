@@ -232,6 +232,7 @@ fn connect_writes_request_and_relay_works_against_vless_inbound() {
             flow: String::new(),
             encryption: "none".to_string(),
             reverse_tag: None,
+            security: crate::vless::outbound::VlessOutboundSecurity::Plain,
         };
         let target = VlessDestination::Ip("127.0.0.1".parse().unwrap(), echo_addr.port());
         let mut stream = connect_vless_outbound_tcp(
@@ -280,6 +281,7 @@ fn connect_rejects_nonzero_response_version() {
             flow: String::new(),
             encryption: "none".to_string(),
             reverse_tag: None,
+            security: crate::vless::outbound::VlessOutboundSecurity::Plain,
         };
         let err = match connect_vless_outbound_tcp(
             &dial,

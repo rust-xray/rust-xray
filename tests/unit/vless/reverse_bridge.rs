@@ -132,6 +132,7 @@ async fn bridge_parent_registers_and_serves_portal_children() {
         flow: String::new(),
         encryption: "none".to_string(),
         reverse_tag: Some("bridge-in".to_string()),
+        security: crate::vless::outbound::VlessOutboundSecurity::Plain,
     };
     let bridge_task = tokio::spawn(async move {
         run_reverse_bridge_parent(
