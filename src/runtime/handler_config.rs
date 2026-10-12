@@ -887,7 +887,14 @@ pub fn vless_outbound_dial_from_proto(
         } else {
             Some(account.flow)
         },
-        reverse: None,
+        reverse: if config.reverse_tag.is_empty() {
+            None
+        } else {
+            Some(crate::config::xray::raw::VlessReverseClientConfig {
+                tag: config.reverse_tag.clone(),
+                sniffing: None,
+            })
+        },
         extra: Default::default(),
     };
     VlessOutboundDialConfig::from_simplified_settings(&settings).map_err(handler_error_from_io)
@@ -931,6 +938,7 @@ pub fn encode_vless_outbound_handler_config(
     };
     let config = VlessOutboundProtoConfig {
         receivers: vec![receiver],
+        reverse_tag: dial.reverse_tag.clone().unwrap_or_default(),
     };
     OutboundHandlerConfig {
         tag: tag.trim().to_string(),
@@ -1009,7 +1017,7 @@ pub fn encode_outbound_from_startup(
 }
 
 /// Parse and validate simplified VLESS outbound `settings` from startup JSON.
-fn vless_outbound_dial_from_startup_object(
+pub fn vless_outbound_dial_from_startup_object(
     outbound: &OutboundObject,
 ) -> Result<VlessOutboundDialConfig, HandlerConfigError> {
     let settings = outbound
@@ -1027,11 +1035,6 @@ fn vless_outbound_dial_from_startup_object(
         })?;
     let dial = VlessOutboundDialConfig::from_simplified_settings(&parsed)
         .map_err(handler_error_from_io)?;
-    if dial.reverse_tag.is_some() {
-        return Err(HandlerConfigError::unsupported(
-            "vless outbound: bridge-side reverse is not implemented yet",
-        ));
-    }
     Ok(dial)
 }
 

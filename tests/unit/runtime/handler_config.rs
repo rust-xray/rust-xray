@@ -156,12 +156,22 @@ fn vless_outbound_startup_rejects_legacy_vnext_form() {
 }
 
 #[test]
-fn vless_outbound_startup_rejects_reverse_tag_until_bridge_implemented() {
+fn vless_outbound_startup_accepts_reverse_tag() {
     let outbound = outbound_object_with_settings(
-        r#"{"address":"portal.example.com","port":443,"id":"00000000-0000-0000-0000-000000000001","reverse":{"tag":"bridge-in"}}"#,
+        r#"{"address":"portal.example.com","port":443,"id":"00000000-0000-0000-0000-000000000001","encryption":"none","reverse":{"tag":"bridge-in"}}"#,
+    );
+    let config = crate::runtime::encode_outbound_from_startup(&outbound).expect("encode startup");
+    let dial = crate::runtime::vless_outbound_dial_from_handler_config(&config).expect("dial");
+    assert_eq!(dial.reverse_tag.as_deref(), Some("bridge-in"));
+}
+
+#[test]
+fn vless_outbound_startup_rejects_reverse_sniffing() {
+    let outbound = outbound_object_with_settings(
+        r#"{"address":"portal.example.com","port":443,"id":"00000000-0000-0000-0000-000000000001","reverse":{"tag":"bridge-in","sniffing":{"enabled":true}}}"#,
     );
     let err = crate::runtime::encode_outbound_from_startup(&outbound).unwrap_err();
-    assert!(err.to_string().contains("bridge-side reverse"));
+    assert!(err.to_string().contains("reverse.sniffing"));
 }
 
 #[test]

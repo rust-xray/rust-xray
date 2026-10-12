@@ -3,10 +3,12 @@
 //! Portal-side reverse exposes a dynamically registered outbound tag. Routed TCP
 //! traffic opens mux child streams on registered parent workers (Xray bridge peers).
 
+mod bridge;
 mod control;
 mod portal;
 mod registry;
 
+pub use bridge::{run_reverse_bridge_parent, spawn_reverse_bridge, BRIDGE_RECONNECT_DELAY};
 pub use control::{encode_reverse_control_active, REVERSE_INTERNAL_DOMAIN};
 pub use portal::{PortalWorker, REVERSE_MARKER_DOMAIN};
 pub use registry::{

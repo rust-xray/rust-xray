@@ -133,6 +133,15 @@ pub async fn connect_routed_outbound(
                 .map_err(|err| {
                     std::io::Error::new(std::io::ErrorKind::InvalidInput, err.to_string())
                 })?;
+            if let Some(reverse_tag) = dial.reverse_tag.as_deref() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "vless outbound {outbound_tag} is a reverse bridge (reverse tag \
+                         {reverse_tag}); it cannot serve routed traffic directly"
+                    ),
+                ));
+            }
             let stream =
                 connect_vless_outbound_tcp(&dial, destination, &[], &connect_runtime).await?;
             Ok(RoutedOutbound::Stream(stream))

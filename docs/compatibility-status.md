@@ -177,14 +177,18 @@ client-harness limitations and deterministic-only rows are identified in
 ## Missing and deferred
 
 - **PARTIAL:** VLESS Reverse portal (`RequestCommandRvs` inbound, reverse-only
-  users, dynamic reverse outbound, mux child forwarding). Bridge/outbound reverse
-  is not implemented; live interop uses upstream Xray as bridge
-  (`scripts/live_vless_reverse_smoke/`).
+  users, dynamic reverse outbound, mux child forwarding) and rust-xray bridge
+  side (reverse-tagged VLESS outbound, mux child serving, control-channel
+  consumption; deterministic rust-xray↔rust-xray loopback in
+  `tests/unit/vless/reverse_bridge.rs`). Live interop smoke still uses upstream
+  Xray as the bridge (`scripts/live_vless_reverse_smoke/`); a REALITY-reverse
+  live smoke is pending.
 - **PARTIAL:** VLESS outbound foundation: simplified settings, `encryption:
-  "none"`, `flow: ""`, plain TCP dial, and per-mux-child dialing are working
-  (deterministic loopback coverage in `tests/unit/vless/outbound.rs`). Outbound
-  VLESS Encryption, Vision flow, REALITY/TLS client transport, native UDP, and
-  bridge-side reverse remain explicit fail-fast rejections.
+  "none"`, `flow: ""`, plain TCP dial, per-mux-child dialing, and bridge-side
+  reverse are working (deterministic loopback coverage in
+  `tests/unit/vless/outbound.rs`). Outbound VLESS Encryption, Vision flow,
+  REALITY/TLS client transport, and native UDP remain explicit fail-fast
+  rejections.
 - **PROTOCOL GAP:** remaining outbound protocol ecosystem, FakeDNS, DNS
   inbound/dokodemo hijack, and full Xray DNS behavior.
 - **PROTOCOL GAP:** full Vision splice/zero-copy parity; REALITY accepted-path

@@ -72,9 +72,9 @@ coverage is never presented as a live smoke result.
 ## Known gaps
 
 Protocol gaps include the remaining VLESS outbound surface (the plain-TCP
-`encryption:"none"` foundation with `flow:""` is implemented; outbound VLESS
-Encryption, Vision flow, REALITY/TLS client transport, native UDP, and
-bridge-side reverse still fail fast), the full
+`encryption:"none"` foundation with `flow:""` and bridge-side reverse are
+implemented with deterministic coverage; outbound VLESS Encryption, Vision
+flow, REALITY/TLS client transport, and native UDP still fail fast), the full
 outbound ecosystem, FakeDNS/dokodemo DNS behavior, and full Xray-core parity.
 The Vision direct relay is functional but does not provide full splice/zero-copy
 parity. REALITY accepted-path session resumption and TLS 1.3 CCM suites remain

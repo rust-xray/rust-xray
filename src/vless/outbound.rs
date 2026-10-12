@@ -77,9 +77,14 @@ impl VlessOutboundDialConfig {
         let reverse_tag = settings
             .reverse
             .as_ref()
-            .map(|reverse| reverse.tag.trim())
-            .filter(|tag| !tag.is_empty())
-            .map(str::to_string);
+            .map(|reverse| {
+                if reverse.sniffing.is_some() {
+                    return Err(invalid("vless outbound: reverse.sniffing is not supported"));
+                }
+                Ok(reverse.tag.trim().to_string())
+            })
+            .transpose()?
+            .filter(|tag| !tag.is_empty());
 
         Ok(Self {
             address,

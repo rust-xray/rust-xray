@@ -183,6 +183,23 @@ async fn handle_client_frame(
     } = context;
     let id = frame.mux_id;
 
+    // Reverse control channel: the portal opens a TCP child to the reserved
+    // internal domain instead of a routed destination. Consume it here (and
+    // drop its Keep payloads via the unknown-substream path below) instead of
+    // trying to dial it.
+    if frame.status == MuxStatus::New {
+        if let MuxCommand::Tcp { destination, .. } = &frame.command {
+            if let crate::vless::protocol::VlessDestination::Domain(domain, _) =
+                &destination.destination
+            {
+                if domain == crate::vless::reverse::REVERSE_INTERNAL_DOMAIN {
+                    debug!(mux_id = id, "reverse control child accepted (not routed)");
+                    return Ok(mux_actions(Vec::new()));
+                }
+            }
+        }
+    }
+
     if frame.status == MuxStatus::Keep {
         if let MuxCommand::Data { payload } = frame.command {
             if let Some(global_id) = xudp_sessions.global_id(id).await {

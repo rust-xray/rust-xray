@@ -113,11 +113,28 @@ Worker selection: rust-xray uses least-active among non-closed, non-full workers
 (same broad policy as upstream `StaticMuxPicker.PickAvailable`); this is not
 externally observable on the wire.
 
-### Bridge side (interop only)
+### Bridge side (rust-xray)
 
-Full bridge/outbound parity is **not** in scope for this stage. Live smoke uses
-upstream Xray as the bridge (`settings.reverse.tag` on simplified VLESS
-outbound). See `scripts/live_vless_reverse_smoke/`.
+A simplified VLESS outbound with `settings.reverse.tag` runs a bridge
+supervisor at startup (`src/vless/reverse/bridge.rs`): dial the portal, send
+the `Rvs` request, consume the response header, then serve portal-opened mux
+children through the shared inbound mux machinery. Children route through the
+runtime router with the reverse tag as their inbound tag, so rules can match
+`inboundTag: ["bridge-in"]` exactly like the upstream bridge fixture.
+
+The portal's control child (TCP `New` to the reserved internal domain
+`reverse`) is consumed by the mux session and never routed; heartbeat `Keep`
+payloads for it are dropped through the unknown-substream path. The supervisor
+reconnects after parent loss (bounded delay, one parent per outbound).
+
+Routed dispatch to a reverse-tagged VLESS outbound is an explicit
+`InvalidInput` error: a bridge outbound is not a forward proxy target.
+
+Live interop smoke still uses upstream Xray as the bridge
+(`scripts/live_vless_reverse_smoke/`); rust-xray↔rust-xray reverse is covered
+deterministically in `tests/unit/vless/reverse_bridge.rs` (plain TCP portal,
+`encryption: "none"`). REALITY client transport for the bridge is not
+implemented yet.
 
 ## VLESS outbound (increment 1: foundation)
 
@@ -154,8 +171,9 @@ Simplified outbound JSON only:
 ```
 
 - `settings.vnext` (legacy full form) is rejected explicitly.
-- Non-`none` `encryption`, any non-empty `flow`, and `settings.reverse.tag`
-  (bridge-side reverse) are explicit fail-fast rejections at startup for now.
+- Non-`none` `encryption` and any non-empty `flow` are explicit fail-fast
+  rejections at startup for now; `settings.reverse.tag` runs the bridge
+  supervisor described below.
 - `streamSettings` with a non-none security (TLS/REALITY client) is not
   implemented yet; see the compatibility matrix.
 

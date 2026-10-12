@@ -19,4 +19,8 @@ message Receiver {
 
 message Config {
   repeated Receiver receivers = 1;
+  // rust-xray extension: bridge-side reverse inbound tag (simplified
+  // outbound `settings.reverse.tag`). Children arriving from the portal are
+  // routed with this inbound tag.
+  string reverseTag = 2;
 }

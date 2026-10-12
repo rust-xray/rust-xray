@@ -1186,6 +1186,35 @@ async fn run_server(opts: RunOptions) -> std::io::Result<()> {
             })?;
     }
 
+    // Reverse-tagged VLESS outbounds run bridge supervisors: one parent
+    // registration per outbound, reconnecting on parent loss.
+    for outbound in &xray.outbounds {
+        if crate::runtime::outbound_protocol_from_object(outbound)
+            .map(|protocol| protocol == crate::runtime::OutboundProtocol::Vless)
+            .unwrap_or(false)
+        {
+            match crate::runtime::vless_outbound_dial_from_startup_object(outbound) {
+                Ok(dial) if dial.reverse_tag.is_some() => {
+                    let tag = outbound
+                        .tag
+                        .clone()
+                        .filter(|value| !value.is_empty())
+                        .unwrap_or_else(|| "vless-out".to_string());
+                    crate::vless::reverse::spawn_reverse_bridge(
+                        tag,
+                        dial,
+                        Arc::clone(&handler_runtime.router),
+                        crate::outbound::OutboundConnectRuntime::shared(),
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    warn!("skipping reverse bridge spawn: {err}");
+                }
+            }
+        }
+    }
+
     if handler_runtime.outbound.registered_outbound_count() == 0 {
         warn!(
             "routing active with zero registered outbounds; routed traffic will fail until an outbound is added"
