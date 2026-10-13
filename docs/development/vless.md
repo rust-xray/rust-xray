@@ -171,9 +171,14 @@ Simplified outbound JSON only:
 ```
 
 - `settings.vnext` (legacy full form) is rejected explicitly.
-- Non-`none` `encryption` and any non-empty `flow` are explicit fail-fast
-  rejections at startup for now; `settings.reverse.tag` runs the bridge
-  supervisor described below.
+- `encryption: "mlkem768x25519plus.native.1rtt.<pub-keys>"` runs the client
+  1-RTT VLESS Encryption handshake beneath the VLESS protocol layer
+  (`build_native_client_hello` + `client_1rtt_handshake` in
+  `src/vless/encryption/client_session.rs`): OS-random hello, self-describing
+  server padding (sealed length record), and a CommonConn traffic stream.
+  `xorpub`/`random` appearance modes and `0rtt` handshakes are explicit
+  fail-fast rejections; any non-empty `flow` is rejected.
+- `settings.reverse.tag` runs the bridge supervisor described below.
 - `streamSettings.security: "reality"` is supported: `src/reality/client.rs`
   builds the auth ClientHello (X25519 share doubles as the TLS key share;
   session_id carries the AES-256-GCM auth block) and completes the TLS 1.3

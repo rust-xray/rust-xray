@@ -167,7 +167,6 @@ impl EncryptedReader {
 
     /// Reader for client-side post-1RTT traffic when cipher choice is known and
     /// the directional AEAD may already have advanced (e.g. after ticket open).
-    #[cfg(test)]
     pub(crate) fn new_post_handshake(
         keys: TrafficDirectionKeys,
         united_key: [u8; UNITED_KEY_LEN],
@@ -397,7 +396,6 @@ pub(crate) struct XorTrafficWriter {
 }
 
 impl XorTrafficReader {
-    #[cfg(test)]
     pub(crate) fn new_client_download_with_skip(
         united: &[u8; UNITED_KEY_LEN],
         ticket: &[u8; 16],
@@ -412,7 +410,6 @@ impl XorTrafficReader {
 }
 
 impl XorTrafficWriter {
-    #[cfg(test)]
     pub(crate) fn new_client_upload(united: &[u8; UNITED_KEY_LEN], client_iv: &[u8; 16]) -> Self {
         Self {
             ctr: CtrStream::new(united, client_iv),

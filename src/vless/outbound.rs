@@ -33,7 +33,10 @@ pub struct VlessOutboundDialConfig {
     pub port: u16,
     pub user_id: uuid::Uuid,
     pub flow: String,
-    pub encryption: String,
+    /// Typed traffic-layer encryption (`None` = plain VLESS).
+    pub encryption: crate::vless::encryption::VlessEncryption,
+    /// Raw encryption config string (proto round-trip; public key material).
+    pub encryption_raw: String,
     pub reverse_tag: Option<String>,
     pub security: VlessOutboundSecurity,
 }
@@ -64,15 +67,37 @@ impl VlessOutboundDialConfig {
         let user_id = crate::vless::config::parse_vless_user_id(id)
             .map_err(|err| invalid(format!("vless outbound: invalid settings.id: {err}")))?;
 
-        let encryption = match settings.encryption.as_deref().map(str::trim) {
-            None | Some("") => "none".to_string(),
-            Some(value) if value.eq_ignore_ascii_case("none") => "none".to_string(),
-            Some(value) => {
-                return Err(unsupported(format!(
-                    "vless outbound: encryption {value:?} is not implemented (only \"none\")"
-                )))
+        let encryption_raw = settings.encryption.as_deref().map(str::trim).unwrap_or("");
+        let encryption = if encryption_raw.is_empty() || encryption_raw.eq_ignore_ascii_case("none")
+        {
+            crate::vless::encryption::VlessEncryption::None
+        } else {
+            let parsed = crate::vless::encryption::parse_outbound_encryption(encryption_raw)
+                .map_err(|err| {
+                    invalid(format!(
+                        "vless outbound: invalid settings.encryption: {err}"
+                    ))
+                })?;
+            if let crate::vless::encryption::VlessEncryption::Mlkem768X25519Plus(config) = &parsed {
+                if config.xor_mode != crate::vless::encryption::XorMode::Native {
+                    return Err(unsupported(
+                        "vless outbound: encryption xorpub/random appearance modes are not implemented (native only)",
+                    ));
+                }
+                if config.handshake_mode != crate::vless::encryption::ClientHandshakeMode::OneRtt {
+                    return Err(unsupported(
+                        "vless outbound: encryption 0rtt handshakes are not implemented (1rtt only)",
+                    ));
+                }
             }
+            parsed
         };
+        let encryption_raw =
+            if matches!(encryption, crate::vless::encryption::VlessEncryption::None) {
+                "none".to_string()
+            } else {
+                encryption_raw.to_string()
+            };
         let flow = match settings.flow.as_deref().map(str::trim) {
             None | Some("") => String::new(),
             Some(value) => {
@@ -99,6 +124,7 @@ impl VlessOutboundDialConfig {
             user_id,
             flow,
             encryption,
+            encryption_raw,
             reverse_tag,
             security: VlessOutboundSecurity::Plain,
         })
@@ -175,10 +201,18 @@ pub async fn connect_vless_server_stream(
         Arc::clone(connect_runtime),
     )
     .await?;
-    match &dial.security {
-        VlessOutboundSecurity::Plain => Ok(Box::new(tcp)),
+    let transport: VlessOutboundStream = match &dial.security {
+        VlessOutboundSecurity::Plain => Box::new(tcp),
         VlessOutboundSecurity::Reality(config) => {
             let stream = crate::reality::client::connect_reality_client(tcp, config).await?;
+            Box::new(stream)
+        }
+    };
+    // VLESS Encryption wraps the transport beneath the VLESS protocol layer.
+    match &dial.encryption {
+        crate::vless::encryption::VlessEncryption::None => Ok(transport),
+        crate::vless::encryption::VlessEncryption::Mlkem768X25519Plus(config) => {
+            let stream = crate::vless::encryption::client_1rtt_handshake(transport, config).await?;
             Ok(Box::new(stream))
         }
     }

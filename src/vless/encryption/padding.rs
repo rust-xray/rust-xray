@@ -114,6 +114,8 @@ pub fn create_padding_lengths<R: RngDraw>(
     (total, lens, gaps)
 }
 
+use rand::RngCore as _;
+
 pub trait RngDraw {
     fn draw_percent(&mut self) -> u32;
     fn draw_between(&mut self, min: i32, max: i32) -> u32;
@@ -132,6 +134,23 @@ impl SeededRng {
     fn next(&mut self) -> u32 {
         self.state = self.state.wrapping_mul(6364136223846793005).wrapping_add(1);
         (self.state >> 32) as u32
+    }
+}
+
+/// OS CSPRNG adapter for padding draws (production client hello).
+pub struct OsDrawRng;
+
+impl RngDraw for OsDrawRng {
+    fn draw_percent(&mut self) -> u32 {
+        rand::rngs::OsRng.next_u32() % 101
+    }
+
+    fn draw_between(&mut self, min: i32, max: i32) -> u32 {
+        if max <= min {
+            return min.max(0) as u32;
+        }
+        let span = (max - min).saturating_add(1) as u32;
+        min.max(0) as u32 + (rand::rngs::OsRng.next_u32() % span)
     }
 }
 

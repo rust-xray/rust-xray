@@ -4,7 +4,6 @@
 //! wire-compatible AEAD stream. See `docs/development/vless-encryption.md`.
 
 mod aead;
-#[cfg(test)]
 mod client_session;
 mod config;
 mod handshake;
@@ -26,6 +25,10 @@ mod x25519;
 mod xor;
 
 pub use aead::{TrafficAead, TrafficAeadKind};
+pub use client_session::{
+    build_native_client_hello, client_1rtt_handshake, ClientEncryptedStream, ClientHelloMaterial,
+    ClientSessionMaterial,
+};
 pub use config::{
     parse_inbound_decryption, parse_outbound_encryption,
     validate_inbound_decryption_with_fallbacks, ClientHandshakeMode, Mlkem768X25519PlusConfig,

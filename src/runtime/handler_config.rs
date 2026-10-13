@@ -950,7 +950,7 @@ pub fn encode_vless_outbound_handler_config(
     let account = Account {
         id: dial.user_id.to_string(),
         flow: dial.flow.clone(),
-        encryption: dial.encryption.clone(),
+        encryption: dial.encryption_raw.clone(),
         ..Default::default()
     };
     let user = ProtoUser {

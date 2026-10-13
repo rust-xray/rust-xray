@@ -113,7 +113,10 @@ fn vless_outbound_startup_settings_encode_and_decode_round_trip() {
         dial.user_id,
         uuid::Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap()
     );
-    assert_eq!(dial.encryption, "none");
+    assert!(matches!(
+        dial.encryption,
+        crate::vless::encryption::VlessEncryption::None
+    ));
     assert_eq!(dial.flow, "");
 }
 
@@ -129,12 +132,21 @@ fn vless_outbound_startup_requires_settings() {
 }
 
 #[test]
-fn vless_outbound_startup_rejects_unsupported_encryption() {
+fn vless_outbound_startup_rejects_unknown_encryption_scheme() {
     let outbound = outbound_object_with_settings(
-        r#"{"address":"portal.example.com","port":443,"id":"00000000-0000-0000-0000-000000000001","encryption":"mlkem768x25519plus.native.60s.padding:key"}"#,
+        r#"{"address":"portal.example.com","port":443,"id":"00000000-0000-0000-0000-000000000001","encryption":"tls-aes128-gcm"}"#,
     );
     let err = crate::runtime::encode_outbound_from_startup(&outbound).unwrap_err();
-    assert!(err.to_string().contains("not implemented"));
+    assert!(err.to_string().contains("invalid settings.encryption"));
+}
+
+#[test]
+fn vless_outbound_startup_rejects_xorpub_encryption() {
+    let outbound = outbound_object_with_settings(
+        r#"{"address":"portal.example.com","port":443,"id":"00000000-0000-0000-0000-000000000001","encryption":"mlkem768x25519plus.random.1rtt.q6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6s"}"#,
+    );
+    let err = crate::runtime::encode_outbound_from_startup(&outbound).unwrap_err();
+    assert!(err.to_string().contains("native only"));
 }
 
 #[test]
@@ -181,7 +193,8 @@ fn vless_outbound_proto_encode_decode_round_trip() {
         port: 8443,
         user_id: uuid::Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap(),
         flow: String::new(),
-        encryption: "none".to_string(),
+        encryption: crate::vless::encryption::VlessEncryption::None,
+        encryption_raw: "none".to_string(),
         reverse_tag: None,
         security: crate::vless::outbound::VlessOutboundSecurity::Plain,
     };

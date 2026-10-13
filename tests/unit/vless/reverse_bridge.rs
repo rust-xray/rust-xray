@@ -130,7 +130,8 @@ async fn bridge_parent_registers_and_serves_portal_children() {
         port: portal_addr.port(),
         user_id: uuid::Uuid::from_bytes(REVERSE_USER),
         flow: String::new(),
-        encryption: "none".to_string(),
+        encryption: crate::vless::encryption::VlessEncryption::None,
+        encryption_raw: "none".to_string(),
         reverse_tag: Some("bridge-in".to_string()),
         security: crate::vless::outbound::VlessOutboundSecurity::Plain,
     };

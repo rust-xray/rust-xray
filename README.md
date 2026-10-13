@@ -73,9 +73,10 @@ coverage is never presented as a live smoke result.
 
 Protocol gaps include the remaining VLESS outbound surface (the plain-TCP
 `encryption:"none"` foundation with `flow:""`, bridge-side reverse, and the
-REALITY client transport, and native UDP outbound are implemented with
-deterministic coverage; outbound VLESS Encryption, Vision flow, and TLS client
-transport still fail fast), the full
+REALITY client transport, native UDP outbound, and outbound VLESS Encryption
+(`mlkem768x25519plus.native.1rtt`) are implemented with deterministic
+coverage; Vision flow, TLS client transport, and `xorpub`/`random`/`0rtt`
+outbound forms still fail fast), the full
 outbound ecosystem, FakeDNS/dokodemo DNS behavior, and full Xray-core parity.
 The Vision direct relay is functional but does not provide full splice/zero-copy
 parity. REALITY accepted-path session resumption and TLS 1.3 CCM suites remain

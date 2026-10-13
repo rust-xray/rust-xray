@@ -64,7 +64,10 @@ fn dial_config_accepts_minimal_simplified_settings() {
     assert_eq!(dial.address, "example.com");
     assert_eq!(dial.port, 443);
     assert_eq!(dial.user_id, uuid::Uuid::from_bytes(USER_ID));
-    assert_eq!(dial.encryption, "none");
+    assert!(matches!(
+        dial.encryption,
+        crate::vless::encryption::VlessEncryption::None
+    ));
     assert_eq!(dial.flow, "");
     assert_eq!(dial.reverse_tag, None);
     assert_eq!(
@@ -114,17 +117,69 @@ fn dial_config_requires_address_port_and_id() {
 }
 
 #[test]
-fn dial_config_rejects_encryption_unsupported() {
+fn dial_config_rejects_unknown_encryption_scheme() {
     let err = super::VlessOutboundDialConfig::from_simplified_settings(&settings(
         Some("example.com"),
         Some(443),
         Some("00000000-0000-0000-0000-000000000001"),
-        Some("mlkem768x25519plus.native.60s.padding:keys"),
+        Some("tls-aes128-gcm-sha256"),
+        None,
+    ))
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    assert!(err.to_string().contains("invalid settings.encryption"));
+}
+
+#[test]
+fn dial_config_accepts_mlkem_encryption_native_1rtt() {
+    use base64::Engine as _;
+    let server_public = x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::random());
+    let pub_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(server_public.as_bytes());
+    let dial = super::VlessOutboundDialConfig::from_simplified_settings(&settings(
+        Some("example.com"),
+        Some(443),
+        Some("00000000-0000-0000-0000-000000000001"),
+        Some(&format!("mlkem768x25519plus.native.1rtt.{pub_b64}")),
+        None,
+    ))
+    .unwrap();
+    assert!(matches!(
+        dial.encryption,
+        crate::vless::encryption::VlessEncryption::Mlkem768X25519Plus(_)
+    ));
+    assert_eq!(
+        dial.encryption_raw,
+        format!("mlkem768x25519plus.native.1rtt.{pub_b64}")
+    );
+}
+
+#[test]
+fn dial_config_rejects_xorpub_and_zero_rtt_outbound() {
+    use base64::Engine as _;
+    let server_public = x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::random());
+    let pub_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(server_public.as_bytes());
+    for mode in ["xorpub", "random"] {
+        let err = super::VlessOutboundDialConfig::from_simplified_settings(&settings(
+            Some("example.com"),
+            Some(443),
+            Some("00000000-0000-0000-0000-000000000001"),
+            Some(&format!("mlkem768x25519plus.{mode}.1rtt.{pub_b64}")),
+            None,
+        ))
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unsupported, "{mode}");
+        assert!(err.to_string().contains("native only"), "{mode}");
+    }
+    let err = super::VlessOutboundDialConfig::from_simplified_settings(&settings(
+        Some("example.com"),
+        Some(443),
+        Some("00000000-0000-0000-0000-000000000001"),
+        Some(&format!("mlkem768x25519plus.native.0rtt.{pub_b64}")),
         None,
     ))
     .unwrap_err();
     assert_eq!(err.kind(), ErrorKind::Unsupported);
-    assert!(err.to_string().contains("not implemented"));
+    assert!(err.to_string().contains("1rtt only"));
 }
 
 #[test]
@@ -230,7 +285,8 @@ fn connect_writes_request_and_relay_works_against_vless_inbound() {
             port: inbound_addr.port(),
             user_id: uuid::Uuid::from_bytes(USER_ID),
             flow: String::new(),
-            encryption: "none".to_string(),
+            encryption: crate::vless::encryption::VlessEncryption::None,
+            encryption_raw: "none".to_string(),
             reverse_tag: None,
             security: crate::vless::outbound::VlessOutboundSecurity::Plain,
         };
@@ -279,7 +335,8 @@ fn connect_rejects_nonzero_response_version() {
             port: addr.port(),
             user_id: uuid::Uuid::from_bytes(USER_ID),
             flow: String::new(),
-            encryption: "none".to_string(),
+            encryption: crate::vless::encryption::VlessEncryption::None,
+            encryption_raw: "none".to_string(),
             reverse_tag: None,
             security: crate::vless::outbound::VlessOutboundSecurity::Plain,
         };
@@ -352,7 +409,8 @@ fn udp_association_loopback_through_vless_inbound() {
             port: inbound_addr.port(),
             user_id: uuid::Uuid::from_bytes(USER_ID),
             flow: String::new(),
-            encryption: "none".to_string(),
+            encryption: crate::vless::encryption::VlessEncryption::None,
+            encryption_raw: "none".to_string(),
             reverse_tag: None,
             security: crate::vless::outbound::VlessOutboundSecurity::Plain,
         };
@@ -457,5 +515,137 @@ fn routed_dispatch_udp_returns_vless_association() {
         }
 
         inbound_task.abort();
+    });
+}
+
+#[test]
+fn encrypted_outbound_1rtt_loopback_through_encrypted_inbound() {
+    use crate::vless::encryption::{
+        build_encryption_server, parse_inbound_decryption, parse_outbound_encryption,
+        VlessDecryption,
+    };
+    use base64::Engine as _;
+
+    block_on(async {
+        // TCP echo target for the inbound's freedom relay.
+        let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        let echo_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = echo.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    loop {
+                        match socket.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if socket.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        // Encryption key pair: X25519 static secret on the inbound, public
+        // form on the outbound config string.
+        let server_secret =
+            crate::vless::encryption::X25519SecretKey::from_bytes(core::array::from_fn(|i| {
+                (i + 7) as u8
+            }));
+        let server_public = crate::vless::encryption::x25519_public_key(&server_secret);
+        let pub_b64 =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(server_public.as_bytes());
+        let secret_b64 =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(server_secret.as_bytes());
+
+        let decryption_str = format!("mlkem768x25519plus.native.600s.{secret_b64}");
+        let decryption = match parse_inbound_decryption(&decryption_str).unwrap() {
+            VlessDecryption::Mlkem768X25519Plus { config, .. } => config,
+            _ => panic!("expected mlkem decryption"),
+        };
+        let encryption =
+            match parse_outbound_encryption(&format!("mlkem768x25519plus.native.1rtt.{pub_b64}"))
+                .unwrap()
+            {
+                crate::vless::encryption::VlessEncryption::Mlkem768X25519Plus(config) => config,
+                _ => panic!("expected mlkem encryption"),
+            };
+
+        // Encrypted VLESS inbound listener.
+        let server = build_encryption_server(&decryption).unwrap();
+        let inbound = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let inbound_addr = inbound.local_addr().unwrap();
+        let users = std::sync::Arc::new(VlessUserManager::new(
+            "enc-in",
+            vec![VlessClient {
+                id: uuid::Uuid::from_bytes(USER_ID),
+                email: Some("user@example.com".to_string()),
+                flow: None,
+                level: None,
+                testseed: crate::vless::UPSTREAM_DEFAULT_TESTSEED,
+                reverse_tag: None,
+            }],
+        ));
+        let inbound_task = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = inbound.accept().await else {
+                    break;
+                };
+                let server = server.clone();
+                let users = users.clone();
+                tokio::spawn(async move {
+                    let encrypted =
+                        crate::vless::encryption::handshake_and_wrap(server.as_ref(), socket).await;
+                    let Ok(encrypted) = encrypted else {
+                        return;
+                    };
+                    let _ = crate::vless::handle_vless_tcp_inbound(
+                        encrypted,
+                        users.as_ref(),
+                        None,
+                        None,
+                        None,
+                    )
+                    .await;
+                });
+            }
+        });
+
+        // Encrypted outbound dial: handshake, then VLESS TCP relay.
+        let dial = super::VlessOutboundDialConfig {
+            address: "127.0.0.1".to_string(),
+            port: inbound_addr.port(),
+            user_id: uuid::Uuid::from_bytes(USER_ID),
+            flow: String::new(),
+            encryption: crate::vless::encryption::VlessEncryption::Mlkem768X25519Plus(encryption),
+            encryption_raw: "encrypted".to_string(),
+            reverse_tag: None,
+            security: crate::vless::outbound::VlessOutboundSecurity::Plain,
+        };
+        let target = VlessDestination::Ip("127.0.0.1".parse().unwrap(), echo_addr.port());
+        let mut stream = super::connect_vless_outbound_tcp(
+            &dial,
+            &target,
+            b"hello-encrypted",
+            &OutboundConnectRuntime::shared(),
+        )
+        .await
+        .expect("encrypted outbound connect");
+
+        let mut response = vec![0u8; b"hello-encrypted".len()];
+        tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut response))
+            .await
+            .expect("echo timeout")
+            .expect("echo read");
+        assert_eq!(response, b"hello-encrypted");
+
+        drop(stream);
+        inbound_task.abort();
+        echo_task.abort();
     });
 }
