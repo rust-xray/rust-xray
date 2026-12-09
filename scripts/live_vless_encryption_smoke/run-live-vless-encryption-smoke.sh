@@ -7,7 +7,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 # shellcheck source=scripts/live_reality_smoke/smoke-lib.sh
 source "${REPO_ROOT}/scripts/live_reality_smoke/smoke-lib.sh"
 
-XRAY_COMPAT_BASELINE="${XRAY_COMPAT_BASELINE:-cd4ce973e9f6ef3a7acf9a7030927b4143f9ea47}"
+XRAY_COMPAT_BASELINE="${XRAY_COMPAT_BASELINE:-52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120}"
 TEST_PUBLIC_KEY="${TEST_PUBLIC_KEY:-oU1MbEgszawWQJa0S_DxLsNt9G2zyE4rF-CrqvJjTmg}"
 
 SMOKE_SERVER_PORT="${SMOKE_ENC_SERVER_PORT:-${SMOKE_SERVER_PORT:-25443}}"
@@ -75,10 +75,12 @@ write_encrypted_client_config() {
   local output="$2"
   local mux_enabled="${3:-0}"
   local packet_encoding="${4:-}"
+  local encryption_mode="${5:-native}"
   SMOKE_TEMPLATE="${template}" \
     SMOKE_OUTPUT="${output}" \
     SMOKE_MUX_ENABLED="${mux_enabled}" \
     SMOKE_PACKET_ENCODING="${packet_encoding}" \
+    SMOKE_ENCRYPTION_MODE="${encryption_mode}" \
     SMOKE_PUBLIC_KEY="${TEST_PUBLIC_KEY}" \
     SMOKE_SERVER_PORT="${SMOKE_SERVER_PORT}" \
     SMOKE_SOCKS_PORT="${SMOKE_SOCKS_PORT}" \
@@ -89,6 +91,11 @@ from pathlib import Path
 
 cfg = json.loads(Path(os.environ["SMOKE_TEMPLATE"]).read_text())
 user = cfg["outbounds"][0]["settings"]["vnext"][0]["users"][0]
+user["encryption"] = user["encryption"].replace(
+    "mlkem768x25519plus.native.",
+    "mlkem768x25519plus." + os.environ["SMOKE_ENCRYPTION_MODE"] + ".",
+    1,
+)
 packet_encoding = os.environ.get("SMOKE_PACKET_ENCODING", "")
 if packet_encoding:
     user["packetEncoding"] = packet_encoding
@@ -105,10 +112,44 @@ Path(os.environ["SMOKE_OUTPUT"]).write_text(json.dumps(cfg, indent=2) + "\n")
 PY
 }
 
+set_server_encryption_mode() {
+  local config_path="$1"
+  local mode="$2"
+  SERVER_MODE_CONFIG="${config_path}" SERVER_MODE="${mode}" python3 - <<'PY'
+import json
+import os
+from pathlib import Path
+
+path = Path(os.environ["SERVER_MODE_CONFIG"])
+config = json.loads(path.read_text())
+inbound = config["inbounds"][0]
+inbound["settings"]["decryption"] = inbound["settings"]["decryption"].replace(
+    "mlkem768x25519plus.native.",
+    "mlkem768x25519plus." + os.environ["SERVER_MODE"] + ".",
+    1,
+)
+path.write_text(json.dumps(config, indent=2) + "\n")
+PY
+}
+
 server_log_contains() {
   local log_file="$1"
   local pattern="$2"
   grep -Eq "${pattern}" "${log_file}"
+}
+
+wait_for_server_log() {
+  local log_file="$1"
+  local pattern="$2"
+  local attempts=0
+  while (( attempts < 30 )); do
+    if server_log_contains "${log_file}" "${pattern}"; then
+      return 0
+    fi
+    sleep 0.1
+    attempts=$((attempts + 1))
+  done
+  return 1
 }
 
 run_encrypted_case() {
@@ -315,32 +356,113 @@ run_encrypted_native_udp_attempt() {
   SMOKE_SERVER_PID="${server_pid}"
   smoke_wait_port 127.0.0.1 "${SMOKE_SERVER_PORT}" "encrypted native udp server" 40
 
-  "${SMOKE_XRAY_BIN}" run -config "${client_cfg}" >"${client_log}" 2>&1 &
+  # Xray's cone rewrite turns non-53/443 UDP into Mux/XUDP. Disable it for
+  # this case so the official client emits RequestCommandUDP as intended.
+  XRAY_CONE_DISABLED=true "${SMOKE_XRAY_BIN}" run -config "${client_cfg}" \
+    >"${client_log}" 2>&1 &
   client_pid=$!
   SMOKE_CLIENT_PID="${client_pid}"
   smoke_wait_port 127.0.0.1 "${SMOKE_SOCKS_PORT}" "encrypted native udp client" 40
 
   local probe_ok=0
   if python3 "${REPO_ROOT}/scripts/live_udp_smoke/udp-probes.py" \
-    echo "${SMOKE_SOCKS_PORT}" "127.0.0.1" "${SMOKE_UDP_ECHO_PORT}" 1 \
+    echo "${SMOKE_SOCKS_PORT}" "127.0.0.1" "${SMOKE_UDP_ECHO_PORT}" 3 \
     >"${SMOKE_WORK_DIR}/udp-${label}.txt" 2>&1; then
     probe_ok=1
   fi
 
   smoke_stop_process "${client_pid}"
+  if [[ "${probe_ok}" -eq 1 ]]; then
+    wait_for_server_log "${server_log}" "VLESS UDP relay completed" || true
+  fi
   smoke_stop_process "${server_pid}"
   SMOKE_CLIENT_PID=""
   SMOKE_SERVER_PID=""
   smoke_free_ports "${SMOKE_SERVER_PORT}" "${SMOKE_SOCKS_PORT}"
 
   if [[ "${probe_ok}" -eq 1 ]] &&
-    server_log_contains "${server_log}" "VLESS UDP route selected"; then
+    server_log_contains "${server_log}" "VLESS UDP route selected" &&
+    server_log_contains "${server_log}" "VLESS UDP relay completed"; then
     echo "PASS encrypted live native VLESS UDP"
-    matrix_row "native 1RTT native VLESS UDP" "LIVE PASS" "PASS" "RequestCommandUDP"
+    matrix_row "native 1RTT native VLESS UDP" "LIVE PASS" "PASS" \
+      "RequestCommandUDP relay-completed; three exact echo datagrams"
   else
-    echo "LIVE CLIENT LIMITATION: Xray 26.x with mux-capable SOCKS UDP typically selects Mux/XUDP; native RequestCommandUDP not reliably forced"
-    matrix_row "native 1RTT native VLESS UDP" "NOT REACHABLE WITH CURRENT CLIENT" "SKIP" \
-      "deterministic encrypted_udp.rs covers native UDP path"
+    echo "FAIL encrypted live native VLESS UDP: required command/relay evidence missing" >&2
+    tail -n 40 "${server_log}" >&2 || true
+    cat "${SMOKE_WORK_DIR}/udp-${label}.txt" >&2 || true
+    matrix_row "native 1RTT native VLESS UDP" "LIVE PASS" "FAIL" \
+      "RequestCommandUDP evidence or exact echo failed"
+    FAILED=1
+  fi
+}
+
+run_encrypted_generic_mux_udp_case() {
+  local label="native-generic-mux-udp"
+  local client_cfg="${SMOKE_WORK_DIR}/client-${label}.json"
+  local server_log="${SMOKE_WORK_DIR}/server-${label}.log"
+  local client_log="${SMOKE_WORK_DIR}/client-${label}.log"
+  local server_pid=""
+  local client_pid=""
+
+  write_encrypted_client_config \
+    "${SCRIPT_DIR}/xray-client-encryption.fixture.json" \
+    "${client_cfg}" \
+    1
+
+  echo "--- case: native 1RTT encrypted generic Mux UDP ---"
+  RUST_LOG="${SMOKE_RUST_LOG:-debug}" \
+    "${SMOKE_RUST_XRAY_BIN}" "${SERVER_ENC_CFG}" \
+    >"${server_log}" 2>&1 &
+  server_pid=$!
+  SMOKE_SERVER_PID="${server_pid}"
+  smoke_wait_port 127.0.0.1 "${SMOKE_SERVER_PORT}" "encrypted generic mux UDP server" 40
+
+  XRAY_CONE_DISABLED=true "${SMOKE_XRAY_BIN}" run -config "${client_cfg}" \
+    >"${client_log}" 2>&1 &
+  client_pid=$!
+  SMOKE_CLIENT_PID="${client_pid}"
+  smoke_wait_port 127.0.0.1 "${SMOKE_SOCKS_PORT}" "encrypted generic mux UDP client" 40
+
+  local probe_ok=0
+  if python3 "${REPO_ROOT}/scripts/live_udp_smoke/udp-probes.py" \
+    echo "${SMOKE_SOCKS_PORT}" "127.0.0.1" "${SMOKE_UDP_ECHO_PORT}" 3 \
+    >"${SMOKE_WORK_DIR}/udp-${label}.txt" 2>&1; then
+    probe_ok=1
+  fi
+
+  smoke_stop_process "${client_pid}"
+  if [[ "${probe_ok}" -eq 1 ]]; then
+    wait_for_server_log "${server_log}" "generic mux udp session closed" || true
+  fi
+  smoke_stop_process "${server_pid}"
+  SMOKE_CLIENT_PID=""
+  SMOKE_SERVER_PID=""
+  smoke_free_ports "${SMOKE_SERVER_PORT}" "${SMOKE_SOCKS_PORT}"
+
+  local evidence=""
+  server_log_contains "${server_log}" "VLESS mux relay started" && evidence+="vless_mux "
+  server_log_contains "${server_log}" "generic mux udp session opened" && evidence+="generic_udp_open "
+  server_log_contains "${server_log}" "generic mux udp session active" && evidence+="generic_udp_active "
+  if server_log_contains "${server_log}" "mux xudp substream opened|xudp association active"; then
+    evidence+="xudp_detected "
+  fi
+
+  if [[ "${probe_ok}" -eq 1 ]] &&
+    server_log_contains "${server_log}" "VLESS mux relay started" &&
+    server_log_contains "${server_log}" "generic mux udp session active" &&
+    server_log_contains "${server_log}" "generic mux udp session closed" &&
+    ! server_log_contains "${server_log}" "mux xudp substream opened|xudp association active"; then
+    echo "PASS encrypted live generic Mux UDP"
+    matrix_row "native 1RTT generic Mux UDP" "LIVE PASS" "PASS" \
+      "${evidence}three exact echo datagrams"
+  else
+    echo "FAIL encrypted live generic Mux UDP: generic Mux evidence missing or XUDP selected" >&2
+    tail -n 60 "${server_log}" >&2 || true
+    tail -n 40 "${client_log}" >&2 || true
+    cat "${SMOKE_WORK_DIR}/udp-${label}.txt" >&2 || true
+    matrix_row "native 1RTT generic Mux UDP" "LIVE PASS" "FAIL" \
+      "${evidence}generic Mux UDP evidence missing or XUDP selected"
+    FAILED=1
   fi
 }
 
@@ -372,8 +494,12 @@ wait_for_udp_services() {
   return 1
 }
 
+UDP_TRACE_ARGS=()
+if [[ "${SMOKE_UDP_TRACE_ECHO:-0}" == "1" ]]; then
+  UDP_TRACE_ARGS+=(--trace-echo)
+fi
 python3 "${REPO_ROOT}/scripts/live_udp_smoke/local-udp-services.py" \
-  --echo-port "${SMOKE_UDP_ECHO_PORT}" \
+  --echo-port "${SMOKE_UDP_ECHO_PORT}" "${UDP_TRACE_ARGS[@]}" \
   >"${UDP_SERVICES_LOG}" 2>&1 &
 UDP_SERVICES_PID=$!
 wait_for_udp_services
@@ -423,6 +549,19 @@ run_encrypted_case \
   "${CLIENT_ENC_CFG}" \
   "native 1RTT TCP direct"
 
+for mode in xorpub random; do
+  mode_server="${SMOKE_WORK_DIR}/server-encryption-${mode}.local.json"
+  mode_client="${SMOKE_WORK_DIR}/client-encryption-${mode}.local.json"
+  smoke_materialize_server_config \
+    "${SCRIPT_DIR}/rust-xray-server.encryption.fixture.json" "${mode_server}"
+  set_server_encryption_mode "${mode_server}" "${mode}"
+  write_encrypted_client_config \
+    "${SCRIPT_DIR}/xray-client-encryption.fixture.json" "${mode_client}" 0 "" "${mode}"
+  run_encrypted_case \
+    "${mode}-empty-flow" "${mode}" 'flow=""' "${mode_server}" "${mode_client}" \
+    "${mode} 1RTT TCP direct"
+done
+
 run_encrypted_case \
   "native-vision" \
   "native" \
@@ -434,6 +573,7 @@ run_encrypted_case \
 run_encrypted_mux_tcp_case
 run_encrypted_xudp_case
 run_encrypted_native_udp_attempt
+run_encrypted_generic_mux_udp_case
 
 if [[ "${FAILED}" -ne 0 ]]; then
   print_matrix_summary

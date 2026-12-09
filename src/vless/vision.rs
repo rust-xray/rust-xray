@@ -5,6 +5,7 @@
 //! `docs/development/vision.md`.
 
 use bytes::Bytes;
+use prost::Message;
 use std::io::{Error, ErrorKind};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -195,43 +196,32 @@ pub fn vision_relay_supported() -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VisionDirectStarted;
 
+#[cfg(test)]
 pub fn parse_vless_request_flow(additional_info: &[u8]) -> Option<String> {
-    parse_protobuf_flow_field(additional_info)
+    decode_vless_request_addons(additional_info)
+        .ok()
+        .map(|addons| addons.flow)
 }
 
-fn parse_protobuf_flow_field(data: &[u8]) -> Option<String> {
-    let mut offset = 0usize;
-    while offset < data.len() {
-        let tag = *data.get(offset)?;
-        offset += 1;
-        let field_number = tag >> 3;
-        let wire_type = tag & 0x07;
-        if wire_type != 2 {
-            return None;
-        }
-        let (len, consumed) = read_protobuf_varint(&data[offset..])?;
-        offset += consumed;
-        let value = data.get(offset..offset + len as usize)?;
-        offset += len as usize;
-        if field_number == 1 {
-            return String::from_utf8(value.to_vec()).ok();
-        }
-    }
-    None
+#[derive(Clone, PartialEq, prost::Message)]
+pub(crate) struct VlessRequestAddons {
+    #[prost(string, tag = "1")]
+    pub(crate) flow: String,
+    #[prost(bytes = "vec", tag = "2")]
+    pub(crate) seed: Vec<u8>,
 }
 
-fn read_protobuf_varint(data: &[u8]) -> Option<(u64, usize)> {
-    let mut value = 0u64;
-    for (i, byte) in data.iter().enumerate() {
-        value |= u64::from(byte & 0x7f) << (i * 7);
-        if byte & 0x80 == 0 {
-            return Some((value, i + 1));
-        }
-        if i >= 9 {
-            return None;
-        }
-    }
-    None
+/// Decode the pinned Xray `encoding.Addons` protobuf. Prost matches Go protobuf
+/// semantics for unknown fields, duplicate singular fields, wire types, and UTF-8.
+pub(crate) fn decode_vless_request_addons(
+    additional_info: &[u8],
+) -> std::io::Result<VlessRequestAddons> {
+    VlessRequestAddons::decode(additional_info).map_err(|error| {
+        Error::new(
+            ErrorKind::InvalidData,
+            format!("invalid VLESS request addons protobuf: {error}"),
+        )
+    })
 }
 
 pub fn xtls_padding(

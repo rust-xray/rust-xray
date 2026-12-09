@@ -1,5 +1,9 @@
 use std::time::Duration;
 
+// Default policy durations used by Xray Freedom for a UDP association.
+pub(super) const DEFAULT_VLESS_UDP_CONNECTION_IDLE: Duration = Duration::from_secs(300);
+pub(super) const DEFAULT_VLESS_UDP_UPLINK_ONLY: Duration = Duration::from_secs(1);
+
 /// Grace period after VLESS uplink EOF before ending downlink relay.
 ///
 /// Mirrors Xray policy `downlinkOnly`: when the client closes the uplink, the inbound

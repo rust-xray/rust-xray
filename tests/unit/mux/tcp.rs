@@ -170,6 +170,42 @@ async fn bind_tcp_echo() -> TcpEchoTarget {
     TcpEchoTarget { port, captured }
 }
 
+struct TcpCloseProbe {
+    port: u16,
+    accepted: tokio::sync::oneshot::Receiver<Vec<u8>>,
+    closed: tokio::sync::oneshot::Receiver<bool>,
+}
+
+async fn bind_tcp_close_probe(expected_initial: &'static [u8]) -> TcpCloseProbe {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind tcp close probe");
+    let port = listener.local_addr().expect("probe addr").port();
+    let (accepted_tx, accepted) = tokio::sync::oneshot::channel();
+    let (closed_tx, closed) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            let _ = closed_tx.send(false);
+            return;
+        };
+        let mut initial = vec![0; expected_initial.len()];
+        if socket.read_exact(&mut initial).await.is_err() {
+            let _ = accepted_tx.send(initial);
+            let _ = closed_tx.send(false);
+            return;
+        }
+        let _ = accepted_tx.send(initial);
+        let mut one = [0; 1];
+        let closed_cleanly = matches!(socket.read(&mut one).await, Ok(0));
+        let _ = closed_tx.send(closed_cleanly);
+    });
+    TcpCloseProbe {
+        port,
+        accepted,
+        closed,
+    }
+}
+
 async fn read_mux_frame_timeout<R>(reader: &mut R, duration: Duration) -> std::io::Result<MuxFrame>
 where
     R: AsyncRead + Unpin,
@@ -216,6 +252,7 @@ fn freedom_route_env() -> MuxRouteEnv {
         socket_meta: RouteSocketMeta::default(),
         sniffing_enabled: false,
         vision_mux_udp_only: false,
+        udp_idle_timeout: Duration::from_secs(300),
         stats: None,
         xudp: XudpManager::new_for_test(XudpManagerConfig {
             expiry: Duration::from_secs(60),
@@ -502,5 +539,149 @@ fn vision_mux_tcp_rejected_while_udp_path_unchanged() {
         drop(client);
         let err = server_task.await.expect("join").unwrap_err();
         assert!(err.to_string().contains("vision mux accepts only udp"));
+    });
+}
+
+#[test]
+fn parent_eof_closes_active_tcp_child_socket() {
+    block_on(async {
+        let probe = bind_tcp_close_probe(b"EOF").await;
+        let destination = VlessDestination::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST), probe.port);
+        let (mut client, mut server) = tokio::io::duplex(8192);
+        let task = tokio::spawn(async move { handle_mux_cool_inbound(&mut server).await });
+        client
+            .write_all(&encode_mux_new_tcp(61, &destination, b"EOF"))
+            .await
+            .expect("open child");
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), probe.accepted)
+                .await
+                .expect("child accepted")
+                .expect("probe accepted payload"),
+            b"EOF"
+        );
+
+        drop(client);
+        task.await.expect("join mux parent").unwrap();
+        assert!(tokio::time::timeout(Duration::from_secs(2), probe.closed)
+            .await
+            .expect("child socket closed")
+            .expect("probe close result"));
+    });
+}
+
+#[test]
+fn parent_future_cancellation_closes_active_tcp_child_socket() {
+    block_on(async {
+        let probe = bind_tcp_close_probe(b"CANCEL").await;
+        let destination = VlessDestination::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST), probe.port);
+        let (mut client, mut server) = tokio::io::duplex(8192);
+        let task = tokio::spawn(async move { handle_mux_cool_inbound(&mut server).await });
+        client
+            .write_all(&encode_mux_new_tcp(62, &destination, b"CANCEL"))
+            .await
+            .expect("open child");
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), probe.accepted)
+                .await
+                .expect("child accepted")
+                .expect("probe accepted payload"),
+            b"CANCEL"
+        );
+
+        task.abort();
+        assert!(task
+            .await
+            .expect_err("parent task is cancelled")
+            .is_cancelled());
+        assert!(tokio::time::timeout(Duration::from_secs(2), probe.closed)
+            .await
+            .expect("child socket closed after cancellation")
+            .expect("probe close result"));
+        drop(client);
+    });
+}
+
+#[test]
+fn failed_new_connection_closes_existing_children_with_parent() {
+    block_on(async {
+        let probe = bind_tcp_close_probe(b"LIVE").await;
+        let refused_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind refused port");
+        let refused_port = refused_listener.local_addr().expect("refused addr").port();
+        drop(refused_listener);
+
+        let active_destination = VlessDestination::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST), probe.port);
+        let refused_destination =
+            VlessDestination::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST), refused_port);
+        let (mut client, mut server) = tokio::io::duplex(8192);
+        let task = tokio::spawn(async move { handle_mux_cool_inbound(&mut server).await });
+        client
+            .write_all(&encode_mux_new_tcp(63, &active_destination, b"LIVE"))
+            .await
+            .expect("open active child");
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), probe.accepted)
+                .await
+                .expect("active child accepted")
+                .expect("probe accepted payload"),
+            b"LIVE"
+        );
+
+        client
+            .write_all(&encode_mux_new_tcp(64, &refused_destination, b""))
+            .await
+            .expect("write failed child open");
+        let err = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("parent exits after failed outbound connect")
+            .expect("join mux parent")
+            .expect_err("failed outbound connect ends parent");
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused);
+        assert!(tokio::time::timeout(Duration::from_secs(2), probe.closed)
+            .await
+            .expect("existing child socket closes")
+            .expect("probe close result"));
+        drop(client);
+    });
+}
+
+#[test]
+fn malformed_mux_frame_closes_active_tcp_child_socket() {
+    block_on(async {
+        let probe = bind_tcp_close_probe(b"SAFE").await;
+        let destination = VlessDestination::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST), probe.port);
+        let (mut client, mut server) = tokio::io::duplex(8192);
+        let task = tokio::spawn(async move { handle_mux_cool_inbound(&mut server).await });
+        client
+            .write_all(&encode_mux_new_tcp(65, &destination, b"SAFE"))
+            .await
+            .expect("open child");
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), probe.accepted)
+                .await
+                .expect("child accepted")
+                .expect("probe accepted payload"),
+            b"SAFE"
+        );
+
+        // A zero metadata length is invalid. The parser must terminate the
+        // parent and drop all child sockets.
+        client
+            .write_all(&[0, 0])
+            .await
+            .expect("write malformed frame");
+        let err = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("parent rejects malformed frame")
+            .expect("join mux parent")
+            .expect_err("malformed frame terminates parent");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(tokio::time::timeout(Duration::from_secs(2), probe.closed)
+            .await
+            .expect("child socket closes after malformed frame")
+            .expect("probe close result"));
+        drop(client);
     });
 }

@@ -4,13 +4,15 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use bytes::{Bytes, BytesMut};
-use tokio::io::{AsyncRead, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWriteExt, ReadBuf};
 
 use crate::mux::encoder::{
     encode_mux_end, encode_mux_keep_data, encode_mux_new_tcp, encode_mux_new_udp,
     encode_mux_new_udp_xudp, encode_mux_new_udp_xudp_with_trailing, encode_mux_udp_packet,
 };
-use crate::mux::frame::{is_xudp_global_id, MUX_NETWORK_UDP, MUX_OPT_DATA, MUX_STATUS_NEW};
+use crate::mux::frame::{
+    is_xudp_global_id, MUX_NETWORK_UDP, MUX_OPT_DATA, MUX_STATUS_KEEP, MUX_STATUS_NEW,
+};
 use crate::mux::payload::UdpPacket;
 use crate::mux::routed_udp::MUX_UDP_ASSOCIATION_QUEUE_CAPACITY;
 
@@ -139,6 +141,33 @@ fn malformed_mux_frame_rejected_safely() {
     assert!(parse_mux_frame(&[0, 1, MUX_STATUS_NEW], &[]).is_err());
     assert!(parse_mux_frame(&[0, 1, MUX_STATUS_NEW, MUX_OPT_DATA], &[0]).is_err());
     assert!(parse_mux_frame(&[0, 1, 0xff, 0], &[]).is_err());
+}
+
+#[test]
+fn mux_zero_length_data_option_is_an_empty_chunk() {
+    let frame = parse_mux_frame(&[0, 7, MUX_STATUS_KEEP, MUX_OPT_DATA], &[0, 0])
+        .expect("Xray treats a zero-size stream chunk as EOF");
+    assert_eq!(frame.mux_id, 7);
+    assert_eq!(frame.status, MuxStatus::Keep);
+    assert!(frame.option.has_data);
+    assert!(matches!(
+        frame.command,
+        MuxCommand::Data { ref payload } if payload.is_empty()
+    ));
+
+    let live_frame = block_on(async {
+        let wire = [0, 4, 0, 7, MUX_STATUS_KEEP, MUX_OPT_DATA, 0, 0];
+        let (mut reader, mut writer) = tokio::io::duplex(wire.len());
+        writer.write_all(&wire).await.expect("write zero chunk");
+        MuxFrameReader::default()
+            .read_frame(&mut reader)
+            .await
+            .expect("live reader accepts zero-size chunk")
+    });
+    assert!(matches!(
+        live_frame.command,
+        MuxCommand::Data { ref payload } if payload.is_empty()
+    ));
 }
 
 #[test]

@@ -305,11 +305,14 @@ impl VlessEncryptionServer {
             .await
             .map_err(HandshakeError::from)?;
         let client_pfs_public = open_nfs_plaintext_bytes(&mut nfs_aead, &enc_pfs, None)?;
-        if client_pfs_public.len() != PFS_CLIENT_PUBLIC_KEY_LEN {
+        // Upstream accepts longer bundles so future client key material can be
+        // appended. The current ML-KEM/X25519 exchange consumes the fixed prefix.
+        if client_pfs_public.len() < PFS_CLIENT_PUBLIC_KEY_LEN {
             return Err(HandshakeError::Malformed(
-                "invalid PFS client public key length",
+                "short PFS client public key bundle",
             ));
         }
+        let client_pfs_context = &client_pfs_public[..PFS_CLIENT_PUBLIC_KEY_LEN];
 
         let mut client_ek = [0u8; MLKEM768_ENCAPSULATION_KEY_LEN];
         client_ek.copy_from_slice(&client_pfs_public[..MLKEM768_ENCAPSULATION_KEY_LEN]);
@@ -317,7 +320,9 @@ impl VlessEncryptionServer {
             .map_err(|_| HandshakeError::CryptoFailure("ML-KEM encapsulation failed"))?;
 
         let mut client_x25519 = [0u8; 32];
-        client_x25519.copy_from_slice(&client_pfs_public[MLKEM768_ENCAPSULATION_KEY_LEN..]);
+        client_x25519.copy_from_slice(
+            &client_pfs_public[MLKEM768_ENCAPSULATION_KEY_LEN..MLKEM768_ENCAPSULATION_KEY_LEN + 32],
+        );
         super::x25519::validate_x25519_public_key(&client_x25519)
             .map_err(|_| HandshakeError::AuthenticationFailed)?;
 
@@ -337,7 +342,7 @@ impl VlessEncryptionServer {
         pfs_public_key.extend_from_slice(server_x25519_public.as_bytes());
 
         let mut upload_aead = TrafficAead::new(&pfs_public_key, united_key.as_bytes(), use_aes);
-        let download_aead = TrafficAead::new(&client_pfs_public, united_key.as_bytes(), use_aes);
+        let download_aead = TrafficAead::new(client_pfs_context, united_key.as_bytes(), use_aes);
 
         let mut ticket = [0u8; 16];
         rng.fill(&mut ticket);
@@ -429,7 +434,7 @@ impl VlessEncryptionServer {
             },
             download_keys: TrafficDirectionKeys {
                 aead: download_aead,
-                context_label: client_pfs_public,
+                context_label: client_pfs_context.to_vec(),
             },
             xor_conn,
             issued_ticket: ticket,

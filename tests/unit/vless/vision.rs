@@ -1,5 +1,43 @@
 use super::*;
 
+#[test]
+fn request_addons_match_upstream_protobuf_semantics() {
+    assert_eq!(decode_vless_request_addons(&[]).unwrap().flow, "");
+    assert_eq!(
+        decode_vless_request_addons(&[0x0a, 4, b't', b'e', b's', b't'])
+            .unwrap()
+            .flow,
+        "test"
+    );
+    // Seed is known field 2; field 3 is unknown and uses a valid varint wire type.
+    let decoded = decode_vless_request_addons(&[0x12, 2, 0xaa, 0xbb, 0x18, 1]).unwrap();
+    assert_eq!(decoded.flow, "");
+    assert_eq!(decoded.seed, [0xaa, 0xbb]);
+    assert_eq!(
+        decode_vless_request_addons(&[0x0a, 1, b'a', 0x0a, 1, b'b'])
+            .unwrap()
+            .flow,
+        "b"
+    );
+}
+
+#[test]
+fn request_addons_reject_malformed_protobuf() {
+    for malformed in [
+        &[0x80][..],          // truncated tag varint
+        &[0x0a, 3, b'a'][..], // truncated length-delimited value
+        &[0x08, 1][..],       // Flow with incorrect wire type
+        &[0x00][..],          // invalid field number
+        &[0x0a, 1, 0xff][..], // invalid UTF-8 string
+    ] {
+        assert_eq!(
+            decode_vless_request_addons(malformed).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData,
+            "accepted malformed addons {malformed:02x?}"
+        );
+    }
+}
+
 #[path = "vision_forced_partial.rs"]
 mod forced_partial;
 

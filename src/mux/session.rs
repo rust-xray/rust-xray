@@ -6,13 +6,14 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tracing::{debug, info};
 
 use crate::dns::DnsEngine;
-use crate::mux::encoder::encode_mux_end;
+use crate::mux::encoder::{encode_mux_end, encode_mux_end_with_error};
 use crate::mux::frame::{is_xudp_global_id, MuxCommand, MuxFrame, MuxSessionTrace, MuxStatus};
 use crate::mux::packet_udp::MuxUdpSessionManager;
 use crate::mux::parser::MuxFrameReader;
 use crate::mux::route_env::MuxRouteEnv;
 use crate::mux::state::{
-    mux_actions, mux_response_channel, write_mux_out_frames, MuxFrameActions, MuxOutTx,
+    mux_actions, mux_response_channel, mux_terminal_actions, write_mux_out_frames, MuxFrameActions,
+    MuxOutTx, MuxUdpEvent,
 };
 use crate::mux::tcp::{handle_mux_tcp_command, MuxTcpSubstreams, TcpDownlinkEvent};
 use crate::mux::udp_dns;
@@ -76,7 +77,10 @@ where
     let mut active_tcp = MuxTcpSubstreams::new(tcp_downlink_tx);
     let (udp_tx, mut udp_rx) = mux_response_channel();
     let xudp_sessions = Arc::new(XudpMuxSessions::new());
-    let packet_sessions = Arc::new(MuxUdpSessionManager::new());
+    let packet_sessions = Arc::new(match route_env.as_ref() {
+        Some(env) => MuxUdpSessionManager::with_idle_timeout(env.udp_idle_timeout),
+        None => MuxUdpSessionManager::new(),
+    });
     let mut frame_reader = MuxFrameReader::default();
 
     let relay_result = async {
@@ -105,14 +109,39 @@ where
                                 },
                             )
                             .await?;
-                            write_mux_out_frames(&mut stream, &actions).await?;
+                            write_mux_actions(&mut stream, &actions).await?;
                         }
                         Err(err) if err.kind() == ErrorKind::UnexpectedEof => break,
                         Err(err) => return Err(err),
                     }
                 }
                 Some(actions) = udp_rx.recv() => {
-                    write_mux_out_frames(&mut stream, &actions).await?;
+                    match actions.mux_udp_event {
+                        Some(MuxUdpEvent::Response { mux_id, generation }) => {
+                            if packet_sessions.is_current(mux_id, generation).await {
+                                write_mux_out_frames(&mut stream, &actions).await?;
+                            } else {
+                                debug!(mux_id, generation, "discarded stale generic mux udp response");
+                            }
+                        }
+                        Some(MuxUdpEvent::End { mux_id, generation, error }) => {
+                            if packet_sessions.close_current(mux_id, generation).await {
+                                let frame = if error {
+                                    encode_mux_end_with_error(mux_id)
+                                } else {
+                                    encode_mux_end(mux_id)
+                                };
+                                write_mux_actions(
+                                    &mut stream,
+                                    &mux_terminal_actions(vec![frame]),
+                                )
+                                .await?;
+                            } else {
+                                debug!(mux_id, generation, "discarded stale generic mux udp end");
+                            }
+                        }
+                        None => write_mux_out_frames(&mut stream, &actions).await?,
+                    }
                 }
                 Some((mux_id, generation, event)) = tcp_downlink_rx.recv() => {
                     if !active_tcp.is_current(mux_id, generation) {
@@ -126,12 +155,21 @@ where
                         }
                         TcpDownlinkEvent::Eof => {
                             active_tcp.remove_if_current(mux_id, generation);
-                            write_mux_out_frames(
+                            write_mux_actions(
                                 &mut stream,
-                                &mux_actions(vec![encode_mux_end(mux_id)]),
+                                &mux_terminal_actions(vec![encode_mux_end(mux_id)]),
                             )
                             .await?;
                             debug!(mux_id, "mux substream relay completed");
+                        }
+                        TcpDownlinkEvent::Error => {
+                            active_tcp.remove_if_current(mux_id, generation);
+                            write_mux_actions(
+                                &mut stream,
+                                &mux_terminal_actions(vec![encode_mux_end_with_error(mux_id)]),
+                            )
+                            .await?;
+                            debug!(mux_id, "mux substream relay failed");
                         }
                     }
                 }
@@ -159,6 +197,19 @@ where
     relay_result
 }
 
+async fn write_mux_actions<S>(stream: &mut S, actions: &MuxFrameActions) -> std::io::Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    match write_mux_out_frames(stream, actions).await {
+        Err(err) if actions.ignore_write_error => {
+            debug!(error = %err, "failed to write terminal mux frame");
+            Ok(())
+        }
+        result => result,
+    }
+}
+
 struct MuxFrameContext<'a> {
     dns: &'a Arc<DnsEngine>,
     trace: Option<MuxSessionTrace>,
@@ -182,6 +233,7 @@ async fn handle_client_frame(
         packet_sessions,
     } = context;
     let id = frame.mux_id;
+    let has_data = frame.option.has_data;
 
     // Reverse control channel: the portal opens a TCP child to the reserved
     // internal domain instead of a routed destination. Consume it here (and
@@ -212,9 +264,13 @@ async fn handle_client_frame(
                 return Ok(mux_actions(Vec::new()));
             }
             if packet_sessions.contains_session(id).await {
-                return if packet_sessions.handle_keep(id, None, payload).await? {
+                return if packet_sessions
+                    .handle_keep(id, None, has_data.then_some(payload))
+                    .await?
+                {
                     Ok(mux_actions(Vec::new()))
                 } else {
+                    packet_sessions.handle_end(id).await;
                     Ok(mux_actions(vec![encode_mux_end(id)]))
                 };
             }
@@ -282,7 +338,7 @@ async fn handle_client_frame(
                         .handle_new(
                             id,
                             destination.destination,
-                            packet,
+                            has_data.then_some(packet),
                             route_env,
                             udp_tx.clone(),
                         )
@@ -291,13 +347,21 @@ async fn handle_client_frame(
                 MuxStatus::Keep => {
                     if packet_sessions.contains_session(id).await {
                         return if packet_sessions
-                            .handle_keep(id, Some(&destination.destination), packet)
+                            .handle_keep(
+                                id,
+                                Some(&destination.destination),
+                                has_data.then_some(packet),
+                            )
                             .await?
                         {
                             Ok(mux_actions(Vec::new()))
                         } else {
+                            packet_sessions.handle_end(id).await;
                             Ok(mux_actions(vec![encode_mux_end(id)]))
                         };
+                    }
+                    if !has_data {
+                        return Ok(mux_actions(Vec::new()));
                     }
                     if udp_dns::is_mux_udp_dns_request(&destination.destination, &packet) {
                         return udp_dns::handle_udp_mux_dns_new(

@@ -41,7 +41,7 @@ use crate::vless::udp_relay::{
 use crate::vless::udp_session::VlessUdpRelayOptions;
 use crate::vless::user_manager::{user_id_hint, VlessAuthenticatedClient, VlessUserManager};
 use crate::vless::vision::{
-    is_vision_flow, new_shared_traffic_state_with_testseed, parse_vless_request_flow,
+    decode_vless_request_addons, is_vision_flow, new_shared_traffic_state_with_testseed,
     SharedTrafficState, VisionDirectCapability, VisionRelayReader, VisionRelayStream,
     VisionRelayWriter, FLOW_XTLS_RPRX_VISION,
 };
@@ -653,7 +653,13 @@ where
     });
     let destination = format_vless_destination(&inbound.request.destination);
 
-    let request_flow = parse_vless_request_flow(&inbound.request.additional_info);
+    let request_addons = decode_vless_request_addons(&inbound.request.additional_info)
+        .map_err(|err| stage_error(RealityAcceptedStage::Vless, err))?;
+    let request_flow = if request_addons.flow.is_empty() {
+        None
+    } else {
+        Some(request_addons.flow)
+    };
     if let Err(err) = validate_vless_flow_for_command(
         request_flow.as_deref(),
         auth.flow.as_deref(),
@@ -1192,15 +1198,10 @@ struct VlessUdpRelayFinished {
 fn finish_vless_udp_relay(
     finished: VlessUdpRelayFinished,
     relay_result: std::io::Result<(u64, u64)>,
-    stats: Option<&StatsConnection>,
     relay_started: Instant,
 ) -> std::io::Result<()> {
     let (uplink, downlink) =
         relay_result.map_err(|err| stage_error(RealityAcceptedStage::Vless, err))?;
-
-    if let Some(stats) = stats {
-        stats.record_relay(uplink, downlink);
-    }
 
     debug!(
         stage = stages::VLESS_RELAY_DONE,
@@ -1279,7 +1280,6 @@ where
             command,
         },
         relay_result,
-        stats,
         relay_started,
     )
 }
@@ -1338,7 +1338,6 @@ where
             command,
         },
         relay_result,
-        stats,
         relay_started,
     )
 }
@@ -1406,6 +1405,9 @@ where
                 stats.as_ref(),
                 socket_meta,
                 sniffing,
+                auth_ctx
+                    .vless_policy()
+                    .connection_idle_timeout_for_level(prepared.auth.level),
             );
             return run_prepared_mux_relay(
                 prepared,
@@ -1492,6 +1494,10 @@ where
                 stats.as_ref(),
                 socket_meta,
                 users.sniffing_enabled(),
+                mux_udp_idle_timeout_from_policy(
+                    stats_state.and_then(|state| state.policy_config.as_deref()),
+                    prepared.auth.level,
+                ),
             );
             return run_prepared_mux_relay(
                 prepared,
@@ -1616,6 +1622,10 @@ where
                 stats.as_ref(),
                 socket_meta,
                 users.sniffing_enabled(),
+                mux_udp_idle_timeout_from_policy(
+                    stats_state.and_then(|state| state.policy_config.as_deref()),
+                    prepared.auth.level,
+                ),
             );
             return run_prepared_mux_relay(
                 prepared,
@@ -1797,6 +1807,18 @@ where
                 stats.as_ref(),
                 socket_meta,
                 sniffing,
+                auth_ctx
+                    .map(|context| {
+                        context
+                            .vless_policy()
+                            .connection_idle_timeout_for_level(prepared.auth.level)
+                    })
+                    .unwrap_or_else(|| {
+                        mux_udp_idle_timeout_from_policy(
+                            stats_state.and_then(|state| state.policy_config.as_deref()),
+                            prepared.auth.level,
+                        )
+                    }),
             );
             return run_prepared_reality_mux_relay(prepared, stats.as_ref(), mux_trace, route_env)
                 .await;
@@ -2116,6 +2138,7 @@ fn mux_route_env(
     stats: Option<&StatsConnection>,
     socket_meta: &RouteSocketMeta,
     sniffing_enabled: bool,
+    udp_idle_timeout: std::time::Duration,
 ) -> Option<MuxRouteEnv> {
     router.map(|router| MuxRouteEnv {
         router: Arc::clone(router),
@@ -2124,11 +2147,22 @@ fn mux_route_env(
         socket_meta: socket_meta.clone(),
         sniffing_enabled,
         vision_mux_udp_only,
+        udp_idle_timeout,
         stats: stats.map(|connection| connection.session().clone()),
         xudp: XudpManager::shared(),
         #[cfg(test)]
         test_dispatch_counter: None,
     })
+}
+
+fn mux_udp_idle_timeout_from_policy(
+    policy: Option<&crate::config::PolicyConfig>,
+    level: Option<u32>,
+) -> std::time::Duration {
+    policy
+        .map(crate::vless::VlessInboundPolicy::from_policy_config_level_zero)
+        .unwrap_or_default()
+        .connection_idle_timeout_for_level(level)
 }
 
 /// Placeholder entry point for future VLESS inbound handling.

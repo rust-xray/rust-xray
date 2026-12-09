@@ -1,6 +1,8 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
+use rand::Rng;
 use tokio::net::UdpSocket;
 
 use crate::mux::route_env::MuxRouteEnv;
@@ -32,6 +34,13 @@ pub(crate) enum RoutedUdpAssociation {
 }
 
 impl RoutedUdpAssociation {
+    pub(crate) fn idle_timeout(&self, default: Duration) -> Duration {
+        match self {
+            Self::Blackhole => Duration::from_secs(rand::thread_rng().gen_range(30..=90)),
+            Self::Freedom { .. } | Self::Vless(_) => default,
+        }
+    }
+
     pub(crate) async fn connect(
         destination: &VlessDestination,
         route_env: Option<&MuxRouteEnv>,

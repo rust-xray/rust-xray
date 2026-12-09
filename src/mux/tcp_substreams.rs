@@ -11,11 +11,12 @@ use tracing::{debug, warn};
 use crate::mux::encoder::encode_mux_end;
 use crate::mux::frame::{MuxCommand, MuxFrame};
 use crate::mux::route_env::MuxRouteEnv;
-use crate::mux::state::{mux_actions, MuxFrameActions};
+use crate::mux::state::{mux_actions, mux_terminal_actions, MuxFrameActions};
 use crate::outbound::freedom::{connect_tcp_destination, format_vless_destination};
 use crate::outbound::runtime::OutboundConnectRuntime;
 use crate::routing::{
     connect_routed_outbound, route_context_from_vless, NetworkKind, RoutedOutbound,
+    RoutedProxyStream,
 };
 
 const TCP_DOWNLINK_QUEUE: usize = 32;
@@ -25,6 +26,7 @@ const TCP_DOWNLINK_QUEUE: usize = 32;
 pub enum TcpDownlinkEvent {
     Data(Bytes),
     Eof,
+    Error,
 }
 
 /// Live TCP child plus the identity of its reader task generation.
@@ -106,6 +108,10 @@ impl Drop for MuxTcpSubstreams {
     }
 }
 
+#[cfg(test)]
+#[path = "../../tests/unit/mux/tcp_substreams.rs"]
+mod tests;
+
 fn spawn_tcp_downlink_reader<R>(
     mux_id: u16,
     generation: u64,
@@ -140,10 +146,44 @@ where
                         break;
                     }
                 }
-                Err(_) => break,
+                Err(_) => {
+                    let _ = downlink_tx
+                        .send((mux_id, generation, TcpDownlinkEvent::Error))
+                        .await;
+                    break;
+                }
             }
         }
     })
+}
+
+async fn open_tcp_child(
+    active: &mut MuxTcpSubstreams,
+    mux_id: u16,
+    outbound: RoutedProxyStream,
+    initial_payload: Bytes,
+) -> MuxFrameActions {
+    let (reader, mut writer) = tokio::io::split(outbound);
+    if !initial_payload.is_empty() {
+        if let Err(err) = writer.write_all(&initial_payload).await {
+            warn!(mux_id, error = %err, "closing mux child after initial payload write failure");
+            return mux_terminal_actions(vec![encode_mux_end(mux_id)]);
+        }
+    }
+
+    let generation = active.next_generation();
+    let reader_task =
+        spawn_tcp_downlink_reader(mux_id, generation, reader, active.downlink_tx.clone());
+    active.streams.insert(
+        mux_id,
+        MuxTcpEntry {
+            writer,
+            generation,
+            reader_task,
+        },
+    );
+    debug!(mux_id, "mux substream opened");
+    mux_actions(Vec::new())
 }
 
 pub(crate) async fn handle_mux_tcp_command(
@@ -152,6 +192,7 @@ pub(crate) async fn handle_mux_tcp_command(
     route_env: Option<&MuxRouteEnv>,
 ) -> std::io::Result<MuxFrameActions> {
     let id = frame.mux_id;
+    let option = frame.option;
     match frame.command {
         MuxCommand::Tcp {
             destination,
@@ -212,7 +253,7 @@ pub(crate) async fn handle_mux_tcp_command(
                             destination = %destination_label,
                             "mux substream routed to blackhole outbound"
                         );
-                        return Ok(mux_actions(vec![encode_mux_end(id)]));
+                        return Ok(mux_terminal_actions(vec![encode_mux_end(id)]));
                     }
                     RoutedOutbound::Udp { .. } => {
                         return Err(Error::new(
@@ -237,43 +278,33 @@ pub(crate) async fn handle_mux_tcp_command(
                 Box::new(connect_tcp_destination(&destination.destination).await?)
                     as crate::routing::RoutedProxyStream
             };
-            let (reader, mut writer) = tokio::io::split(outbound);
-            if !initial_payload.is_empty() {
-                writer.write_all(&initial_payload).await?;
-            }
-            let generation = active.next_generation();
-            let reader_task =
-                spawn_tcp_downlink_reader(id, generation, reader, active.downlink_tx.clone());
-            active.streams.insert(
-                id,
-                MuxTcpEntry {
-                    writer,
-                    generation,
-                    reader_task,
-                },
-            );
-            debug!(mux_id = id, destination = %destination_label, "mux substream opened");
+            let actions = open_tcp_child(active, id, outbound, initial_payload).await;
+            debug!(mux_id = id, destination = %destination_label, "mux substream open handled");
+            return Ok(actions);
         }
         MuxCommand::Data { payload } => {
+            if !option.has_data {
+                return Ok(mux_actions(Vec::new()));
+            }
             let Some(entry) = active.streams.get_mut(&id) else {
                 warn!(mux_id = id, "mux keep frame without active substream");
-                return Ok(mux_actions(Vec::new()));
+                return Ok(mux_terminal_actions(vec![encode_mux_end(id)]));
             };
-            if !payload.is_empty() {
-                entry.writer.write_all(&payload).await?;
+            if let Err(err) = entry.writer.write_all(&payload).await {
+                warn!(mux_id = id, error = %err, "closing mux child after uplink write failure");
+                active.remove(id);
+                return Ok(mux_terminal_actions(vec![encode_mux_end(id)]));
             }
         }
-        MuxCommand::Close { payload } => {
+        MuxCommand::Close { .. } => {
             let Some(mut entry) = active.streams.remove(&id) else {
                 debug!(mux_id = id, "mux end frame without active substream");
                 return Ok(mux_actions(Vec::new()));
             };
-            if !payload.is_empty() {
-                entry.writer.write_all(&payload).await?;
-            }
             let _ = entry.writer.shutdown().await;
             entry.reader_task.abort();
             debug!(mux_id = id, "mux substream close");
+            return Ok(mux_terminal_actions(vec![encode_mux_end(id)]));
         }
         MuxCommand::KeepAlive => {
             debug!(mux_id = id, "mux keepalive");

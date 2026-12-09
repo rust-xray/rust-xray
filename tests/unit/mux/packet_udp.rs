@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use tokio::io::{duplex, AsyncWriteExt};
 use tokio::net::UdpSocket;
+use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use crate::config::xray::raw::OutboundObject;
@@ -92,6 +93,7 @@ fn test_route_env(
         socket_meta: RouteSocketMeta::default(),
         sniffing_enabled: false,
         vision_mux_udp_only: false,
+        udp_idle_timeout: Duration::from_secs(300),
         stats: None,
         xudp: XudpManager::new_for_test(XudpManagerConfig {
             expiry: Duration::from_secs(60),
@@ -573,4 +575,678 @@ fn generic_mux_udp_two_sessions_do_not_block_each_other() {
         drop(client);
         server.await.expect("join").unwrap();
     });
+}
+
+#[tokio::test]
+async fn generic_mux_udp_send_failure_removes_association() {
+    let manager = crate::mux::packet_udp::MuxUdpSessionManager::new();
+    let (udp_tx, mut udp_rx) = crate::mux::state::mux_response_channel();
+    let destination = VlessDestination::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST), 9);
+    manager
+        .handle_new(40, destination, None, None, udp_tx)
+        .await
+        .expect("open association");
+
+    let incompatible_destination =
+        VlessDestination::Ip(IpAddr::V6("::1".parse().expect("IPv6 loopback")), 9);
+    manager
+        .handle_keep(
+            40,
+            Some(&incompatible_destination),
+            Some(bytes::Bytes::from_static(b"send-error")),
+        )
+        .await
+        .expect("queue packet");
+
+    let end = tokio::time::timeout(Duration::from_secs(1), udp_rx.recv())
+        .await
+        .expect("failure notification timeout")
+        .expect("failure notification");
+    let Some(crate::mux::state::MuxUdpEvent::End {
+        mux_id: 40,
+        generation,
+        error: true,
+    }) = end.mux_udp_event
+    else {
+        panic!("failed association must report a terminal error");
+    };
+    assert!(manager.close_current(40, generation).await);
+    assert!(!manager.contains_session(40).await);
+}
+
+#[tokio::test]
+async fn generic_mux_udp_duplicate_id_discards_queued_stale_response() {
+    let manager = crate::mux::packet_udp::MuxUdpSessionManager::new();
+    let (udp_tx, mut udp_rx) = crate::mux::state::mux_response_channel();
+    let old_target = UdpSocket::bind("127.0.0.1:0").await.expect("old target");
+    let old_addr = old_target.local_addr().expect("old target addr");
+    let old_destination = VlessDestination::Ip(old_addr.ip(), old_addr.port());
+    manager
+        .handle_new(
+            41,
+            old_destination,
+            Some(bytes::Bytes::from_static(b"old-request")),
+            None,
+            udp_tx.clone(),
+        )
+        .await
+        .expect("open old association");
+    let mut buffer = [0u8; 64];
+    let (_, old_peer) = old_target
+        .recv_from(&mut buffer)
+        .await
+        .expect("old request");
+    old_target
+        .send_to(b"stale-response", old_peer)
+        .await
+        .expect("send stale response");
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while udp_rx.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("old response queued");
+
+    let new_target = UdpSocket::bind("127.0.0.1:0").await.expect("new target");
+    let new_addr = new_target.local_addr().expect("new target addr");
+    let new_destination = VlessDestination::Ip(new_addr.ip(), new_addr.port());
+    manager
+        .handle_new(
+            41,
+            new_destination,
+            Some(bytes::Bytes::from_static(b"new-request")),
+            None,
+            udp_tx,
+        )
+        .await
+        .expect("replace association");
+    let (_, new_peer) = new_target
+        .recv_from(&mut buffer)
+        .await
+        .expect("new request");
+    new_target
+        .send_to(b"fresh-response", new_peer)
+        .await
+        .expect("send fresh response");
+
+    let stale = udp_rx.recv().await.expect("queued response");
+    let Some(crate::mux::state::MuxUdpEvent::Response {
+        mux_id: 41,
+        generation,
+    }) = stale.mux_udp_event
+    else {
+        panic!("generic UDP responses must carry their association generation");
+    };
+    let is_current = manager.is_current(41, generation).await;
+    manager.shutdown_all().await;
+    assert!(
+        !is_current,
+        "a queued response from the replaced session must be discarded"
+    );
+}
+
+#[tokio::test]
+async fn generic_mux_udp_parent_cancel_releases_socket() {
+    let target = UdpSocket::bind("127.0.0.1:0").await.expect("target");
+    let addr = target.local_addr().expect("target addr");
+    let (peer_tx, peer_rx) = oneshot::channel();
+    tokio::spawn(async move {
+        let mut buffer = [0u8; 64];
+        if let Ok((_, peer)) = target.recv_from(&mut buffer).await {
+            let _ = peer_tx.send(peer);
+        }
+    });
+    let destination = VlessDestination::Ip(addr.ip(), addr.port());
+    let (mut client, mut server) = duplex(8192);
+    let server = tokio::spawn(async move { handle_mux_cool_inbound(&mut server).await });
+    client
+        .write_all(&encode_mux_new_udp(42, &destination, b"active"))
+        .await
+        .expect("new");
+    let peer = tokio::time::timeout(Duration::from_secs(1), peer_rx)
+        .await
+        .expect("datagram timeout")
+        .expect("target receives datagram");
+
+    server.abort();
+    let _ = server.await;
+    let released = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            match UdpSocket::bind(peer).await {
+                Ok(socket) => break socket,
+                Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+            }
+        }
+    })
+    .await;
+    assert!(
+        released.is_ok(),
+        "parent cancellation must release UDP socket"
+    );
+}
+
+#[tokio::test]
+async fn generic_mux_udp_idle_timeout_refreshes_on_activity() {
+    let manager =
+        crate::mux::packet_udp::MuxUdpSessionManager::with_idle_timeout(Duration::from_millis(500));
+    let (udp_tx, mut udp_rx) = crate::mux::state::mux_response_channel();
+    let target = UdpSocket::bind("127.0.0.1:0").await.expect("target");
+    let addr = target.local_addr().expect("target addr");
+    let destination = VlessDestination::Ip(addr.ip(), addr.port());
+    manager
+        .handle_new(43, destination, None, None, udp_tx)
+        .await
+        .expect("open association");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    manager
+        .handle_keep(43, None, Some(bytes::Bytes::from_static(b"refresh")))
+        .await
+        .expect("queue activity");
+    let mut buffer = [0u8; 64];
+    let _ = target
+        .recv_from(&mut buffer)
+        .await
+        .expect("refresh datagram");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(manager.contains_session(43).await);
+    let end = tokio::time::timeout(Duration::from_secs(1), udp_rx.recv())
+        .await
+        .expect("idle timeout must close association")
+        .expect("timeout event");
+    let Some(crate::mux::state::MuxUdpEvent::End {
+        mux_id: 43,
+        generation,
+        error: false,
+    }) = end.mux_udp_event
+    else {
+        panic!("idle association must report a clean end");
+    };
+    assert!(manager.close_current(43, generation).await);
+    assert!(!manager.contains_session(43).await);
+}
+
+#[tokio::test]
+async fn generic_mux_udp_downlink_activity_refreshes_idle_timeout() {
+    let manager =
+        crate::mux::packet_udp::MuxUdpSessionManager::with_idle_timeout(Duration::from_millis(500));
+    let (udp_tx, mut udp_rx) = crate::mux::state::mux_response_channel();
+    let target = UdpSocket::bind("127.0.0.1:0").await.expect("target");
+    let addr = target.local_addr().expect("target addr");
+    tokio::spawn(async move {
+        let mut buffer = [0u8; 64];
+        let Ok((_, peer)) = target.recv_from(&mut buffer).await else {
+            return;
+        };
+        let _ = target.send_to(b"down-one", peer).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let _ = target.send_to(b"down-two", peer).await;
+    });
+    manager
+        .handle_new(
+            44,
+            VlessDestination::Ip(addr.ip(), addr.port()),
+            Some(bytes::Bytes::from_static(b"request")),
+            None,
+            udp_tx,
+        )
+        .await
+        .expect("open association");
+
+    for expected in [b"down-one".as_slice(), b"down-two".as_slice()] {
+        let response = tokio::time::timeout(Duration::from_secs(1), udp_rx.recv())
+            .await
+            .expect("downlink response timeout")
+            .expect("response event");
+        assert!(matches!(
+            response.mux_udp_event,
+            Some(crate::mux::state::MuxUdpEvent::Response { mux_id: 44, .. })
+        ));
+        let frame = response.frames.first().expect("response frame");
+        let parsed = crate::mux::parser::parse_mux_frame(
+            &frame[2..2 + u16::from_be_bytes([frame[0], frame[1]]) as usize],
+            &frame[2 + u16::from_be_bytes([frame[0], frame[1]]) as usize..],
+        )
+        .expect("parse response");
+        assert!(matches!(
+            parsed.command,
+            crate::mux::frame::MuxCommand::Udp { packet, .. }
+                if packet.as_ref() == expected
+        ));
+    }
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(manager.contains_session(44).await);
+    let end = tokio::time::timeout(Duration::from_secs(1), udp_rx.recv())
+        .await
+        .expect("idle timeout after last downlink")
+        .expect("timeout event");
+    let Some(crate::mux::state::MuxUdpEvent::End {
+        mux_id: 44,
+        generation,
+        error: false,
+    }) = end.mux_udp_event
+    else {
+        panic!("idle association must report a clean end");
+    };
+    assert!(manager.close_current(44, generation).await);
+}
+
+#[test]
+fn generic_mux_udp_blackhole_timeout_matches_xray_random_range() {
+    let association = crate::mux::routed_udp::RoutedUdpAssociation::Blackhole;
+    for _ in 0..32 {
+        let timeout = association.idle_timeout(Duration::from_secs(300));
+        assert!((30..=90).contains(&timeout.as_secs()));
+    }
+}
+
+#[tokio::test]
+async fn generic_mux_udp_initialization_failure_is_session_scoped() {
+    let echo = bind_echo_udp().await;
+    let good_destination = VlessDestination::Ip(echo.ip(), echo.port());
+    let bad_destination = VlessDestination::Domain(String::new(), 9);
+    let (mut client, mut server) = duplex(8192);
+    let server = tokio::spawn(async move { handle_mux_cool_inbound(&mut server).await });
+    let mut frames = encode_mux_new_udp(70, &bad_destination, b"bad");
+    frames.extend_from_slice(&encode_mux_new_udp(71, &good_destination, b"survives"));
+    client
+        .write_all(&frames)
+        .await
+        .expect("write both sessions");
+
+    let mut saw_failed_session_end = false;
+    let mut saw_survivor_response = false;
+    for index in 0..2 {
+        let frame = tokio::time::timeout(Duration::from_secs(2), read_mux_frame(&mut client))
+            .await
+            .unwrap_or_else(|_| panic!("session-scoped frame {index} result timeout"))
+            .expect("mux frame");
+        if frame.id() == 70 {
+            saw_failed_session_end =
+                matches!(frame.command, crate::mux::frame::MuxCommand::Close { .. });
+        }
+        if frame.id() == 71 {
+            saw_survivor_response = matches!(
+                frame.command,
+                crate::mux::frame::MuxCommand::Udp { packet, .. }
+                    if packet.as_ref() == b"survives"
+            );
+        }
+    }
+    assert!(
+        saw_failed_session_end,
+        "failed association should receive End"
+    );
+    assert!(
+        saw_survivor_response,
+        "the parent should continue the other association"
+    );
+    drop(client);
+    server.await.expect("join").expect("mux remains healthy");
+}
+
+#[tokio::test]
+async fn generic_mux_udp_concurrent_associations_preserve_datagram_isolation() {
+    let target_a = bind_echo_udp().await;
+    let target_b = bind_echo_udp().await;
+    let destination_a = VlessDestination::Ip(target_a.ip(), target_a.port());
+    let destination_b = VlessDestination::Ip(target_b.ip(), target_b.port());
+    let (mut client, mut server) = duplex(8192);
+    let server = tokio::spawn(async move { handle_mux_cool_inbound(&mut server).await });
+
+    let mut coalesced = encode_mux_new_udp(80, &destination_a, b"a-one");
+    coalesced.extend_from_slice(&encode_mux_new_udp(81, &destination_b, b"b-one"));
+    client
+        .write_all(&coalesced)
+        .await
+        .expect("coalesced new frames");
+    let mut initial = Vec::new();
+    for _ in 0..2 {
+        let frame = read_mux_frame(&mut client).await.expect("initial response");
+        let id = frame.id();
+        let (id, payload, response_destination) = match frame.command {
+            crate::mux::frame::MuxCommand::Udp {
+                destination,
+                packet,
+                ..
+            } => (id, packet, destination.destination),
+            other => panic!("expected UDP response, got {other:?}"),
+        };
+        initial.push((id, payload, response_destination));
+    }
+    assert!(initial.iter().any(|(id, data, destination)| {
+        *id == 80 && data.as_ref() == b"a-one" && destination == &destination_a
+    }));
+    assert!(initial.iter().any(|(id, data, destination)| {
+        *id == 81 && data.as_ref() == b"b-one" && destination == &destination_b
+    }));
+
+    let mut coalesced = encode_mux_keep_udp(80, &destination_a, b"a-two");
+    coalesced.extend_from_slice(&encode_mux_keep_udp(81, &destination_b, b"b-two"));
+    client
+        .write_all(&coalesced)
+        .await
+        .expect("coalesced keep frames");
+    let mut followups = Vec::new();
+    for _ in 0..2 {
+        let frame = read_mux_frame(&mut client)
+            .await
+            .expect("follow-up response");
+        let id = frame.id();
+        let (id, payload, response_destination) = match frame.command {
+            crate::mux::frame::MuxCommand::Udp {
+                destination,
+                packet,
+                ..
+            } => (id, packet, destination.destination),
+            other => panic!("expected UDP response, got {other:?}"),
+        };
+        followups.push((id, payload, response_destination));
+    }
+    assert!(followups.iter().any(|(id, data, destination)| {
+        *id == 80 && data.as_ref() == b"a-two" && destination == &destination_a
+    }));
+    assert!(followups.iter().any(|(id, data, destination)| {
+        *id == 81 && data.as_ref() == b"b-two" && destination == &destination_b
+    }));
+
+    let mut ending = encode_mux_end_with_payload(80, b"end-payload-is-discarded");
+    ending.extend_from_slice(&encode_mux_keep_udp(80, &destination_a, b"after-end"));
+    ending.extend_from_slice(&encode_mux_keep_udp(81, &destination_b, b"b-survives"));
+    client
+        .write_all(&ending)
+        .await
+        .expect("end and surviving traffic");
+    let mut terminal_and_survivor = Vec::new();
+    for _ in 0..2 {
+        terminal_and_survivor.push(read_mux_frame(&mut client).await.expect("end/survivor"));
+    }
+    assert!(terminal_and_survivor.iter().any(|frame| {
+        frame.id() == 80 && matches!(frame.command, crate::mux::frame::MuxCommand::Close { .. })
+    }));
+    assert!(terminal_and_survivor.iter().any(|frame| {
+        frame.id() == 81
+            && matches!(
+                &frame.command,
+                crate::mux::frame::MuxCommand::Udp { packet, .. }
+                    if packet.as_ref() == b"b-survives"
+            )
+    }));
+
+    drop(client);
+    server.await.expect("join").expect("mux relay");
+}
+
+#[tokio::test]
+async fn generic_mux_udp_fragmented_frame_completes_without_more_input() {
+    let target = bind_echo_udp().await;
+    let destination = VlessDestination::Ip(target.ip(), target.port());
+    let (mut client, mut server) = duplex(8192);
+    let server = tokio::spawn(async move { handle_mux_cool_inbound(&mut server).await });
+    let frame = encode_mux_new_udp(88, &destination, b"fragmented-udp");
+    for byte in frame.chunks(1) {
+        client.write_all(byte).await.expect("fragment");
+    }
+    let response = tokio::time::timeout(Duration::from_secs(1), read_mux_frame(&mut client))
+        .await
+        .expect("complete buffered frame was not processed")
+        .expect("UDP response");
+    assert!(matches!(
+        response.command,
+        crate::mux::frame::MuxCommand::Udp { packet, .. }
+            if packet.as_ref() == b"fragmented-udp"
+    ));
+    drop(client);
+    server.await.expect("join").expect("mux relay");
+}
+
+#[tokio::test]
+async fn generic_mux_udp_accepts_upstream_packet_limit() {
+    let target = UdpSocket::bind("127.0.0.1:0").await.expect("target");
+    let addr = target.local_addr().expect("target addr");
+    tokio::spawn(async move {
+        let mut buffer = vec![0u8; 8192];
+        loop {
+            let Ok((len, peer)) = target.recv_from(&mut buffer).await else {
+                break;
+            };
+            let _ = target.send_to(&buffer[..len], peer).await;
+        }
+    });
+    let destination = VlessDestination::Ip(addr.ip(), addr.port());
+    let payload = vec![0xa7; 8192];
+    let (mut client, mut server) = duplex(16 * 1024);
+    let server = tokio::spawn(async move { handle_mux_cool_inbound(&mut server).await });
+    client
+        .write_all(&encode_mux_new_udp(85, &destination, &payload))
+        .await
+        .expect("max-size datagram");
+    let response = read_mux_frame(&mut client)
+        .await
+        .expect("max-size response");
+    assert!(matches!(
+        response.command,
+        crate::mux::frame::MuxCommand::Udp { packet, .. }
+            if packet.as_ref() == payload.as_slice()
+    ));
+    drop(client);
+    server.await.expect("join").expect("mux relay");
+
+    let manager = crate::mux::packet_udp::MuxUdpSessionManager::new();
+    let (udp_tx, _udp_rx) = crate::mux::state::mux_response_channel();
+    let result = manager
+        .handle_new(
+            86,
+            destination,
+            Some(bytes::Bytes::from(vec![0u8; 8193])),
+            None,
+            udp_tx,
+        )
+        .await;
+    let Err(error) = result else {
+        panic!("oversize datagram rejected");
+    };
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(!manager.contains_session(86).await);
+}
+
+#[tokio::test]
+async fn generic_mux_udp_zero_length_datagram_and_unknown_keep_are_consumed() {
+    let target = UdpSocket::bind("127.0.0.1:0").await.expect("target");
+    let addr = target.local_addr().expect("target addr");
+    let destination = VlessDestination::Ip(addr.ip(), addr.port());
+    let (mut client, mut server) = duplex(8192);
+    let server = tokio::spawn(async move { handle_mux_cool_inbound(&mut server).await });
+
+    let mut zero = encode_mux_new_udp(82, &destination, b"");
+    zero[5] |= 0x01;
+    zero.extend_from_slice(&0u16.to_be_bytes());
+    client
+        .write_all(&zero)
+        .await
+        .expect("zero-length option data");
+    let mut buf = [0u8; 8];
+    let (len, peer) = tokio::time::timeout(Duration::from_millis(100), target.recv_from(&mut buf))
+        .await
+        .expect("a zero-length OptionData chunk is an empty UDP datagram")
+        .expect("receive zero-length datagram");
+    assert_eq!(len, 0);
+    target
+        .send_to(&[], peer)
+        .await
+        .expect("send zero-length response");
+    let response = tokio::time::timeout(Duration::from_secs(1), read_mux_frame(&mut client))
+        .await
+        .expect("zero-length response timeout")
+        .expect("zero-length response frame");
+    assert!(response.option.has_data);
+    assert!(matches!(
+        response.command,
+        crate::mux::frame::MuxCommand::Udp { packet, .. } if packet.is_empty()
+    ));
+
+    let mut empty_keep = encode_mux_keep_udp(82, &destination, b"x");
+    let metadata_len = u16::from_be_bytes([empty_keep[0], empty_keep[1]]) as usize;
+    let data_len_offset = 2 + metadata_len;
+    empty_keep.truncate(data_len_offset + 2);
+    empty_keep[data_len_offset..data_len_offset + 2].copy_from_slice(&0u16.to_be_bytes());
+    client
+        .write_all(&empty_keep)
+        .await
+        .expect("send empty keep datagram");
+    let (len, _) = tokio::time::timeout(Duration::from_secs(1), target.recv_from(&mut buf))
+        .await
+        .expect("empty keep datagram timeout")
+        .expect("receive empty keep datagram");
+    assert_eq!(len, 0);
+
+    client
+        .write_all(&encode_mux_end(82))
+        .await
+        .expect("end zero session");
+    let mut unknown_keeps = encode_mux_keep_udp(83, &destination, b"unknown-udp-keep");
+    unknown_keeps.extend_from_slice(
+        &encode_mux_keep_data(84, b"unknown-data-keep").expect("unknown keep frame"),
+    );
+    client
+        .write_all(&unknown_keeps)
+        .await
+        .expect("unknown data-bearing keeps");
+    for id in [83, 84] {
+        let unknown = read_mux_frame(&mut client)
+            .await
+            .expect("unknown keep response");
+        assert_eq!(unknown.id(), id);
+        assert!(matches!(
+            unknown.command,
+            crate::mux::frame::MuxCommand::Close { .. }
+        ));
+    }
+
+    let mut empty_keep = encode_mux_keep_udp(83, &destination, b"ignored");
+    let metadata_len = u16::from_be_bytes([empty_keep[0], empty_keep[1]]) as usize;
+    empty_keep[5] = 0;
+    empty_keep.truncate(2 + metadata_len);
+    client
+        .write_all(&empty_keep)
+        .await
+        .expect("unknown keep without OptionData");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), read_mux_frame(&mut client))
+            .await
+            .is_err(),
+        "Xray ignores Keep without OptionData"
+    );
+
+    drop(client);
+    server.await.expect("join").expect("mux relay");
+}
+
+#[tokio::test]
+async fn generic_mux_udp_parent_eof_releases_active_socket() {
+    let target = UdpSocket::bind("127.0.0.1:0").await.expect("target");
+    let addr = target.local_addr().expect("target addr");
+    let (peer_tx, peer_rx) = oneshot::channel();
+    tokio::spawn(async move {
+        let mut buffer = [0u8; 64];
+        if let Ok((_, peer)) = target.recv_from(&mut buffer).await {
+            let _ = peer_tx.send(peer);
+        }
+    });
+    let destination = VlessDestination::Ip(addr.ip(), addr.port());
+    let (mut client, mut server) = duplex(8192);
+    let server = tokio::spawn(async move { handle_mux_cool_inbound(&mut server).await });
+    client
+        .write_all(&encode_mux_new_udp(84, &destination, b"active"))
+        .await
+        .expect("new");
+    let peer = tokio::time::timeout(Duration::from_secs(1), peer_rx)
+        .await
+        .expect("datagram timeout")
+        .expect("target receives datagram");
+    drop(client);
+    server.await.expect("join").expect("parent EOF");
+    UdpSocket::bind(peer)
+        .await
+        .expect("parent EOF releases association socket");
+}
+
+#[tokio::test]
+async fn generic_mux_udp_malformed_parent_frame_releases_active_socket() {
+    let target = UdpSocket::bind("127.0.0.1:0").await.expect("target");
+    let addr = target.local_addr().expect("target addr");
+    let (peer_tx, peer_rx) = oneshot::channel();
+    tokio::spawn(async move {
+        let mut buffer = [0u8; 64];
+        if let Ok((_, peer)) = target.recv_from(&mut buffer).await {
+            let _ = peer_tx.send(peer);
+        }
+    });
+    let destination = VlessDestination::Ip(addr.ip(), addr.port());
+    let (mut client, mut server) = duplex(8192);
+    let server = tokio::spawn(async move { handle_mux_cool_inbound(&mut server).await });
+    client
+        .write_all(&encode_mux_new_udp(87, &destination, b"active"))
+        .await
+        .expect("new");
+    let peer = tokio::time::timeout(Duration::from_secs(1), peer_rx)
+        .await
+        .expect("datagram timeout")
+        .expect("target receives datagram");
+    client
+        .write_all(&[0, 1, 0])
+        .await
+        .expect("malformed metadata frame");
+    let _ = server.await.expect("join");
+    UdpSocket::bind(peer)
+        .await
+        .expect("malformed parent frame releases association socket");
+}
+
+#[tokio::test]
+async fn generic_mux_udp_end_releases_socket_while_parent_stays_open() {
+    let target = UdpSocket::bind("127.0.0.1:0").await.expect("target");
+    let addr = target.local_addr().expect("target addr");
+    let (peer_tx, peer_rx) = oneshot::channel();
+    tokio::spawn(async move {
+        let mut buffer = [0u8; 64];
+        if let Ok((_, peer)) = target.recv_from(&mut buffer).await {
+            let _ = peer_tx.send(peer);
+        }
+    });
+    let destination = VlessDestination::Ip(addr.ip(), addr.port());
+    let (mut client, mut server) = duplex(8192);
+    let server = tokio::spawn(async move { handle_mux_cool_inbound(&mut server).await });
+    client
+        .write_all(&encode_mux_new_udp(87, &destination, b"active"))
+        .await
+        .expect("new");
+    let peer = tokio::time::timeout(Duration::from_secs(1), peer_rx)
+        .await
+        .expect("datagram timeout")
+        .expect("target receives datagram");
+    client.write_all(&encode_mux_end(87)).await.expect("end");
+    let released = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            match UdpSocket::bind(peer).await {
+                Ok(socket) => break socket,
+                Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+            }
+        }
+    })
+    .await;
+    assert!(released.is_ok(), "End must release the association socket");
+    drop(client);
+    server.await.expect("join").expect("mux relay");
+}
+
+fn encode_mux_end_with_payload(id: u16, payload: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(10 + payload.len());
+    frame.extend_from_slice(&4u16.to_be_bytes());
+    frame.extend_from_slice(&id.to_be_bytes());
+    frame.extend_from_slice(&[0x03, 0x01]);
+    frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    frame.extend_from_slice(payload);
+    frame
 }

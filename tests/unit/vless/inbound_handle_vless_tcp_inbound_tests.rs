@@ -253,7 +253,7 @@ fn handle_vless_tcp_inbound_mux_single_tcp_substream_roundtrip() {
 }
 
 #[test]
-fn handle_vless_tcp_inbound_xudp_marker_addons_are_rejected() {
+fn handle_vless_tcp_inbound_malformed_xudp_marker_addons_are_invalid_data() {
     let data = build_vless_request_with_addons(&USER_ID, b"xudp", 0x02, 443);
     let cursor = std::io::Cursor::new(data);
 
@@ -266,8 +266,8 @@ fn handle_vless_tcp_inbound_xudp_marker_addons_are_rejected() {
     ))
     .unwrap_err();
 
-    assert_eq!(err.kind(), ErrorKind::Unsupported);
-    assert!(err.to_string().contains("XUDP unsupported"));
+    assert_eq!(err.kind(), ErrorKind::InvalidData);
+    assert!(err.to_string().contains("addons protobuf"));
 }
 
 #[test]

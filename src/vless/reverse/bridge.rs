@@ -85,6 +85,7 @@ pub async fn run_reverse_bridge_parent(
         socket_meta,
         sniffing_enabled: false,
         vision_mux_udp_only: false,
+        udp_idle_timeout: std::time::Duration::from_secs(300),
         stats: None,
         xudp: XudpManager::shared(),
         #[cfg(test)]

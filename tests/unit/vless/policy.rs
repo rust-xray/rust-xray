@@ -34,6 +34,35 @@ fn policy_level_zero_handshake_override() {
 }
 
 #[test]
+fn connection_idle_timeout_uses_the_authenticated_policy_level() {
+    let mut levels = BTreeMap::new();
+    levels.insert(
+        "4".to_string(),
+        PolicyLevel {
+            extra: BTreeMap::from([("connIdle".to_string(), serde_json::Value::from(45))]),
+            ..Default::default()
+        },
+    );
+    let policy = PolicyConfig {
+        levels,
+        ..Default::default()
+    };
+    let policy = VlessInboundPolicy::from_policy_config_level_zero(&policy);
+    assert_eq!(
+        policy.connection_idle_timeout_for_level(Some(4)),
+        Duration::from_secs(45)
+    );
+    assert_eq!(
+        policy.connection_idle_timeout_for_level(Some(5)),
+        Duration::from_secs(300)
+    );
+    assert_eq!(
+        VlessInboundPolicy::default().connection_idle_timeout_for_level(Some(1)),
+        Duration::from_secs(600)
+    );
+}
+
+#[test]
 fn missing_policy_uses_default() {
     let config = XrayConfig {
         log: None,

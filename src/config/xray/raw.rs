@@ -53,6 +53,13 @@ impl PolicyLevel {
     pub fn handshake_secs(&self) -> Option<u32> {
         self.handshake
     }
+
+    pub fn connection_idle_secs(&self) -> Option<u32> {
+        self.extra
+            .get("connIdle")
+            .and_then(Value::as_u64)
+            .and_then(|seconds| u32::try_from(seconds).ok())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]

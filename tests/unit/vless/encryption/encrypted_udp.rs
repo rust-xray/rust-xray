@@ -95,14 +95,27 @@ async fn encrypted_native_vless_udp_reaches_echo() {
                 .expect("client");
         encrypted.write_all(&vless_body).await.expect("write");
         encrypted.flush().await.expect("flush");
-        let _ = encrypted.shutdown().await;
-        tokio::select! {
-            _ = async {
-                let mut sink = [0u8; 4096];
-                while encrypted.read(&mut sink).await.unwrap_or(0) > 0 {}
-            } => {}
-            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
-        }
+        let mut response_header = [0u8; 2];
+        encrypted
+            .read_exact(&mut response_header)
+            .await
+            .expect("VLESS response header without uplink EOF");
+        assert_eq!(response_header, [0, 0]);
+        let mut packet_len = [0u8; 2];
+        encrypted
+            .read_exact(&mut packet_len)
+            .await
+            .expect("native UDP response frame");
+        let mut response = vec![0; u16::from_be_bytes(packet_len) as usize];
+        encrypted
+            .read_exact(&mut response)
+            .await
+            .expect("native UDP response payload");
+        assert_eq!(response, b"enc-native-udp");
+        encrypted
+            .shutdown()
+            .await
+            .expect("close uplink after reply");
     });
 
     let encrypted =

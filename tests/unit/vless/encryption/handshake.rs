@@ -2,7 +2,10 @@ use crate::vless::encryption::{
     validate_inbound_decryption_with_fallbacks, VlessEncryptionServer, X25519SecretKey, XorMode,
 };
 
-use super::client_sim::{build_native_x25519_client_hello, server_config_from_single_x25519};
+use super::client_sim::{
+    build_native_x25519_client_hello, build_native_x25519_client_hello_with_future_extension,
+    server_config_from_single_x25519,
+};
 use super::stream_helpers::{FragmentReader, ScriptStream};
 use super::test_rng::TestHandshakeRng;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -31,6 +34,33 @@ async fn native_one_rtt_handshake_succeeds() {
     assert_eq!(result.download_keys.context_label, parts.client_pfs_public);
     assert_eq!(result.nfs_key.as_bytes(), &parts.nfs_key);
     assert_eq!(prefix.prefix_remaining(), 0);
+}
+
+#[tokio::test]
+async fn one_rtt_accepts_appended_future_client_pfs_material() {
+    let secret = server_secret();
+    let config = server_config_from_single_x25519(&secret);
+    let server = VlessEncryptionServer::from_config(config.clone()).expect("server");
+    let extension = [0x5au8; 24];
+    let (client_hello, parts) = build_native_x25519_client_hello_with_future_extension(
+        &config,
+        &secret,
+        &mut TestHandshakeRng::new(42),
+        &extension,
+    );
+
+    let (result, _) = server
+        .handshake(
+            ScriptStream::from_read(client_hello),
+            &mut TestHandshakeRng::new(99),
+        )
+        .await
+        .expect("upstream-compatible extended PFS bundle");
+
+    assert_eq!(
+        result.download_keys.context_label,
+        parts.client_pfs_public[..1216]
+    );
 }
 
 #[tokio::test]

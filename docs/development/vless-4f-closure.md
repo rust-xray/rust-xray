@@ -1,0 +1,964 @@
+# VLESS-4F.0 closure and VLESS-4F.1 forward protocol parity
+
+## Status
+
+- VLESS-4F.0: **NOT_READY**. Acceptance aggregation is regression-tested and the
+  release build succeeded, but the complete workspace test run is blocked by
+  sandbox-denied local socket binds.
+- VLESS-4F.1: **NOT_READY**. Source comparison was performed for the scoped
+  header/dispatch path. A malformed-addon discrepancy remains unresolved, so
+  this is not a closure claim.
+- VLESS-4F overall: **NOT_READY**. Do not begin VLESS-4F.2 on this evidence.
+
+## Repository state
+
+- Initial and final HEAD: `b79f35f329bd1df48b2cd481040c30bf1c017b25`
+- Branch: `experiment`, seven commits ahead of `origin/experiment`
+- Existing untracked `.DS_Store` preserved.
+- Upstream: Xray-core `52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120`
+- Release binary: `target/release/rust-xray`
+- SHA-256: `dbecd370417e2283087bc9a767c9c0f1a389a318a697f5b53e1199b949e2eaea`
+- Validation logs and exit codes: `/tmp/vless4f1-fix/`
+
+## Smoke acceptance
+
+`scripts/live_smoke/acceptance.py` aggregates only selected required suites.
+Empty selection, missing results, unknown statuses, environment skips, and
+`NOT_RUN` return `NOT_READY`; a required failure returns `FAILED`; all required
+results must be `PASS` for `READY`. Optional unsupported rows are excluded from
+the required suite list and cannot substitute for a required result. The
+canonical runner uses this aggregator before declaring READY.
+
+Six deterministic Python tests cover pass-only, failure, environment skip,
+missing required result, optional unsupported, and empty selection. All pass.
+
+## Forward protocol parity matrix
+
+Upstream source paths below refer to the pinned commit above. Main source:
+[`proxy/vless/encoding/encoding.go`](https://github.com/XTLS/Xray-core/blob/52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120/proxy/vless/encoding/encoding.go),
+[`proxy/vless/encoding/addons.go`](https://github.com/XTLS/Xray-core/blob/52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120/proxy/vless/encoding/addons.go),
+and [`proxy/vless/inbound/inbound.go`](https://github.com/XTLS/Xray-core/blob/52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120/proxy/vless/inbound/inbound.go).
+
+| Item | Go function | Rust function(s) | Observed behavior and evidence | Class |
+|---|---|---|---|---|
+| Request version and UUID | `DecodeRequestHeader` | `parse_vless_request`, `VlessUserManager::authenticate` | Version 0 only; 16 UUID bytes looked up before addons. Invalid version and unknown UUID rejected. Tests in `protocol.rs`, `user_manager_lookup.rs`. | FUNCTIONAL_PARITY |
+| Static and dynamic users | validator `Get`, `Handler.AddUser`, `Handler.RemoveUser` | `VlessUserManager::authenticate`, `add_user`, `remove_user_by_email` | Static and runtime-managed lookup share normalization; removed user no longer authenticates. Tests in `user_manager_lookup.rs`. | FUNCTIONAL_PARITY |
+| Request addons framing | `DecodeHeaderAddons` | `decode_vless_request_addons`, `prepare_vless_relay_from_inbound` | Both decode every nonempty block as `encoding.Addons`; malformed wire is rejected as `InvalidData`. Prost accepts unknown fields, enforces known field wire types and string UTF-8, and applies last-value semantics to duplicate singular fields. Empty block decodes to defaults. Tests in Vision and inbound read modules. | FUNCTIONAL_PARITY |
+| Flow negotiation | `DecodeHeaderAddons`; inbound `Process` | `decode_vless_request_addons`, `validate_vless_flow_for_command` | Flow field 1 is decoded as UTF-8 string; known Seed field 2 and valid unknown fields follow protobuf behavior. Existing flow mismatch validation remains after decode. | FUNCTIONAL_PARITY |
+| TCP/UDP/Mux dispatch | `DecodeRequestHeader`, inbound `Process` | `parse_vless_request`, `prepare_vless_relay_from_inbound` | Upstream assigns special markers for Mux/Rvs, parses TCP/UDP destination, then rejects requests without an address. Rust special-cases Mux/Rvs and rejects unknown commands in dispatch; TCP, UDP, Mux paths are covered. | FUNCTIONAL_PARITY |
+| Address and port | `addrParser.ReadAddressPort` / `WriteAddressPort` | `parse_vless_request`, `encoded_destination_address` | IPv4/domain/IPv6 and big-endian port behavior covered by round-trip tests. Rust additionally requires valid UTF-8 domain text. | FUNCTIONAL_PARITY |
+| Response header | `EncodeResponseHeader`, `DecodeResponseHeader` | `encode_vless_response_header`, `prepare_vless_tcp_response` | Response mirrors request version, writes addon length, and is sent/flushed before relayed response body. Header encode/decode tests exist. | FUNCTIONAL_PARITY |
+| Fragmentation and payload coalescing | `buf.ReadFullFrom` in `DecodeRequestHeader` | `read_vless_request_with_limit` | Rust bounded incremental read handles split headers and preserves bytes after parsed header. Clean EOF before bytes is distinguished from truncated header. Tests in `inbound_read_vless_request_tests.rs`. | FUNCTIONAL_PARITY |
+| Handshake deadline | inbound `Process` (`SetReadDeadline`) | `read_vless_request_with_policy` | Both bound handshake waiting; Rust uses configured Tokio timeout. Stalled-header regression exists. | FUNCTIONAL_PARITY |
+| Error/rejection timing | inbound `Process` after decode/auth | `prepare_vless_relay_from_inbound` | Rust authenticates and validates flow before sending response; accepted REALITY path errors are terminal. Unknown commands are explicit unsupported errors. | FUNCTIONAL_PARITY |
+
+## Implemented changes
+
+- Added reusable smoke result aggregation and six regression tests.
+- Updated canonical smoke runner to require every selected mandatory result to
+  be `PASS` before printing READY.
+- Replaced the permissive hand-written Flow scanner with Prost decoding of the
+  pinned `encoding.Addons` schema (`Flow=1`, `Seed=2`). Decode errors now flow
+  through the existing VLESS protocol error path before response/dispatch.
+- Updated the prior `xudp` marker test: its arbitrary addon payload is malformed
+  protobuf and is now rejected as `InvalidData` before command handling,
+  matching upstream decode order.
+
+Before: malformed nonempty addon bytes could yield absent flow and be accepted
+as empty-flow. After: the same bytes produce `InvalidData`; empty addons,
+Flow, Seed-only, unknown-field, and duplicate-field protobufs decode. Fragmented
+headers preserve coalesced application payload independently of addon decoding.
+
+## Validation
+
+Commands ran on macOS 27.2 arm64, Rust `1.97.1`, Cargo `1.97.1`:
+
+| Command | Exit | Result |
+|---|---:|---|
+| `python3 -m unittest discover -s scripts/live_smoke -p 'test_*.py'` | 0 | 6 passed |
+| `cargo test --lib vless::protocol` | 0 | 32 passed; 0 failed |
+| `cargo test --lib request_addons` | 0 | 2 passed; 0 failed |
+| `cargo test --lib fragmented_addons` | 0 | 1 passed; 0 failed |
+| malformed XUDP-marker inbound regression | 0 | 1 passed; 0 failed |
+| `cargo test --workspace` (approved outside sandbox) | 0 | 2,055 passed; 0 failed; 16 ignored across 42 binaries |
+| `cargo fmt --all -- --check` | 0 | Passed |
+| `cargo check --workspace --all-targets` | 0 | Passed |
+| `cargo clippy --workspace --all-targets -- -D warnings` | 0 | Passed |
+| `cargo build --release` | 0 | Passed; SHA-256 above |
+| `bash -n scripts/live_smoke/run-live-smoke.sh` | 0 | Passed |
+| `git diff --check` | 0 | Passed |
+
+Captured logs: `/tmp/vless4f1-fix/`. The prior in-sandbox workspace run had 172
+failures; every failure section contained loopback socket bind/connect
+`PermissionDenied: Operation not permitted`. No port collisions, timeouts,
+assertion mismatches, or protocol failures were found. A direct probe confirmed
+TCP and UDP loopback binds are denied in the sandbox. The suite passed under
+approved execution outside the sandbox.
+
+## Deferred findings and blockers
+
+- **Environment:** tests requiring local socket binds need execution outside the
+  restricted sandbox. The approved workspace run passed (see VLESS-4F.2 below).
+- **Not covered here:** full end-to-end live Xray interoperability and the
+  broader REALITY, Encryption, Vision, UDP, Mux, XUDP, routing, and transport
+  parity audits remain separate stage work.
+- **Out of scope:** VLESS Reverse/outbound implementation, cryptographic
+  internals, Vision splice, UDP/Mux/XUDP internals, REALITY internals, and new
+  transports.
+
+
+## VLESS-4F.2 — server-side VLESS Encryption parity
+
+### Status and repository state
+
+- VLESS-4F.0: **READY** (previous stage).
+- VLESS-4F.1: **READY** (previous stage).
+- VLESS-4F.2: **READY** after the live-coverage closure below. The pinned
+  official Xray-core client exercised native `RequestCommandUDP` and generic
+  Mux UDP with encrypted sessions and exact bidirectional datagram checks.
+- VLESS-4F overall: **NOT_READY**.
+- Branch `experiment`; HEAD `b79f35f329bd1df48b2cd481040c30bf1c017b25`.
+- Existing stage edits and `.DS_Store` preserved.
+- OS/toolchain: macOS 27.2 arm64; rustc 1.97.1; Cargo 1.97.1.
+- Dependencies inspected: `ml-kem 0.3.2`, `x25519-dalek 2.0.1`, `aes-gcm 0.10.3`,
+  `chacha20poly1305 0.10.1`, `blake3 1.8.7`, `ctr 0.9.2`, `zeroize 1.8.1`.
+- Previous release hash: `dbecd370417e2283087bc9a767c9c0f1a389a318a697f5b53e1199b949e2eaea`.
+- Final release SHA-256 after VLESS-4F.2-LIVE-CLOSE:
+  `c193031c1842d3692c8bc596b7e8974a665d9d86c201872c9f185f5abb1dadd3`.
+- Artifacts/logs: `/tmp/vless4f2-validation/`; earlier live smoke artifacts at
+  `/tmp/vless4f2-validation/live-1rtt/` and `live-0rtt/`.
+
+### Upstream references
+
+- General pinned Xray-core reference: `52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120`.
+- Encryption implementation reference: Xray-core
+  `5ca6f4b7d4dc20a881d4330e498892697627ec0c`.
+- The 0RTT guide separately points at commit `cd4ce973e9f6ef3a7acf9a7030927b4143f9ea47`.
+  That commit changes WebSocket delayed-dial address methods, not VLESS Encryption;
+  it is a repository snapshot pin, not evidence of a separate 0RTT wire revision.
+- Go-derived crypto fixture revision: `5e245b082e6be8c8899c34410f488e8ab001aaba`
+  (ML-KEM/X25519 and CommonConn golden vectors). It is used for primitive/vector
+  provenance, not to silently replace the server source pin.
+- The referenced 5ca6 and 52a412 revisions both define a minimum accepted 1RTT
+  client PFS bundle of ML-KEM encapsulation key + X25519 public key + AEAD tag;
+  5ca6 explicitly permits additional future public-key bytes. No observed
+  semantic conflict affects the correction below.
+
+### Function-level parity matrix
+
+| Area | Pinned Go source/function | Rust source/function | Behavior/evidence | Class |
+|---|---|---|---|---|
+| Server initialization and key chain | `proxy/vless/encryption/server.go`: `ServerInstance.Init`; config parsing in `infra/conf/vless.go` | `config.rs`: `parse_inbound_decryption`; `nfs.rs`: `NfsServerChain::from_config` | X25519 32-byte and ML-KEM-768 64-byte decapsulation seed material validated, public material/hash chain built, modes/lifetime/padding fail fast. `config_tests`, `mlkem_nfs`, upstream vectors. | FUNCTIONAL_PARITY |
+| NFS relays | `server.go`: `Handshake` relay loop | `nfs.rs`: `derive_nfs_key`; `xor.rs`: `CtrStream` | Relay chain decrypts inter-key hash and derives last NFS secret; native/xorpub/random behavior has vectors and live TCP coverage. | FUNCTIONAL_PARITY |
+| 1RTT hello and PFS | `server.go`: `Handshake`, 1RTT branch | `server.rs`: `handshake_inner`, `handshake_one_rtt`; `mlkem.rs`, `x25519.rs`, `hybrid.rs` | Authenticated NFS length/body; ML-KEM encapsulation then X25519 ECDH, PFS composition and directional contexts; fragmented/coalesced fixture tests. Longer valid client bundle was newly corrected below. | FUNCTIONAL_PARITY |
+| 1RTT padding/ticket | `server.go`: 1RTT branch and `ParsePadding`/`CreatPadding` in `common.go` | `padding.rs`; `server.rs`: `sample_ticket_lifetime`, `seal_padding_block` | Ticket lifetime sampled/configured, bounded protocol lengths, padding written in configured fragmented segments, client padding authenticated before completion. Config and handshake tests. | FUNCTIONAL_PARITY |
+| 0RTT lookup and replay | `server.go`: resume branch; `ServerSession.NfsKeys.LoadOrStore` | `session_cache.rs`: `lookup_for_resume`; `server.rs`: `handshake_zero_rtt` | Ticket lookup, expiry, replay insertion and PFS clone occur atomically under one mutex; same ticket/NFS replay rejects; ticket can resume with fresh NFS; bounded ticket/session indices. Deterministic cache/security tests and real live resume below. | FUNCTIONAL_PARITY |
+| Invalid/expired ticket | `server.go`: unknown-session noise and failure | `server.rs`: `write_invalid_ticket_noise`; `resume_noise.rs` | Bounded noise written on unknown/expired session, then handshake fails without falling through to VLESS/REALITY. Unit tests. | FUNCTIONAL_PARITY |
+| AEAD/KDF/nonces | `common.go`: `NewAEAD`, `AEAD.Seal`, `AEAD.Open`, `IncreaseNonce` | `aead.rs`: `TrafficAead`; `kdf.rs`; `nonce.rs` | BLAKE3 derive-key contexts, AES-256-GCM/ChaCha20-Poly1305 autodetection on first record, increment-before-use nonce and MaxNonce rotation. Go-derived AES/ChaCha and nonce vectors pass. | FUNCTIONAL_PARITY |
+| CommonConn framing | `common.go`: `CommonConn.Read`, `Write`, `DecodeHeader`, `EncodeHeader` | `stream.rs`: `EncryptedReader`, `EncryptedWriter`, `write_frame` | TLS-shaped 5-byte record header, 17..16640 ciphertext bounds, max 8192 plaintext chunks, header as AAD, bounded body allocation, fragmented/coalesced records, pending partial writes, EOF/truncation behavior. Stream matrix and malformed traffic tests. | FUNCTIONAL_PARITY |
+| xorpub/random traffic | `common.go`: `XorConn`; `server.go`: mode setup | `xor.rs`; `stream.rs`: `XorTrafficConn`; `server.rs` mode setup | CTR transformations and seed/skip offsets are mode- and 0RTT-state-specific. Deterministic duplex tests; live TCP 1RTT for all modes. | FUNCTIONAL_PARITY |
+| Inbound integration | `proxy/vless/inbound/inbound.go`: `Process` wraps decryption before VLESS decode | `runtime.rs`; `transport/raw.rs`; `handle_vless_tcp_inbound_with_auth_context` | Shared accepted transport boundary wraps encrypted stream before VLESS header/auth; handshake has 60s timeout, VLESS read has configured policy. PrefixStream preserves coalesced post-handshake bytes. Integration tests/live. | FUNCTIONAL_PARITY |
+| Native UDP / Vision / Mux/XUDP integration | `addons.go`: `DecodeBodyAddons`; inbound `Process` | VLESS inbound dispatch, `udp_relay.rs`, and Mux modules | Native `RequestCommandUDP`, generic Mux UDP, and XUDP each passed live with the pinned client. Exact native/generic UDP payload integrity and path-specific server evidence are captured in VLESS-4F.2-LIVE-CLOSE. | FUNCTIONAL_PARITY |
+
+### Discovered discrepancy and correction
+
+Pinned Xray `server.go` documents and implements a minimum 1RTT client PFS bundle
+length, then reads the first ML-KEM encapsulation key and following 32-byte
+X25519 public key; the AEAD download context is that fixed key bundle prefix.
+Rust previously required `client_pfs_public.len() == 1216`, rejecting a longer
+valid bundle despite upstream's forward-extension behavior. Rust now rejects
+only shorter than the required prefix, derives current key material from the
+first ML-KEM and X25519 fields, and uses the exact prefix for the matching
+traffic context. No wire construction changed for current clients.
+
+Regression: `one_rtt_accepts_appended_future_client_pfs_material` builds a
+valid handshake with a 24-byte extension and verifies success plus fixed-prefix
+context. First run failed because the X25519 slice accidentally included the
+extension; that boundary was corrected and the final focused suite passes. This
+is recorded as demonstrated red-to-green evidence.
+
+### Cryptographic state/security review
+
+- `SessionCache::lookup_for_resume` performs expiry pruning, session lookup,
+  replay test/insert, and PFS clone under a single mutex. Concurrent copies of
+  one `(ticket, NFS)` hello cannot both pass; concurrency tests cover it.
+- Cache bounds both session map and ticket-order vector at 1024; replay keys are
+  scoped to a ticket and removed with it. Replay-key cardinality within an active
+  ticket follows upstream's `sync.Map` behavior and is not separately capped.
+- Traffic nonce is incremented before AEAD operation. Rotation occurs after the
+  terminal stored nonce record and derives from authenticated frame context;
+  golden/nonce/MaxNonce tests pass. Authentication errors terminate the stream.
+- Record lengths are validated before body allocation; body max is 16640 bytes.
+  Plaintext writes split to 8192 bytes and pending encrypted frames are drained
+  without re-sealing after partial writes.
+- NFS/PFS/UnitedKey wrappers are zeroized and Debug-redacted where owned wrappers
+  apply; no secret logging was observed in audited handshake/traffic paths.
+  This is source review, not formal cryptographic verification or certification.
+- No other in-scope correctness or state-machine discrepancy was found in the
+  inspected modules. Full static zeroization of all transient stack copies is
+  not claimed.
+
+### Regression and interoperability evidence
+
+- Deterministic: `cargo test --lib vless::encryption` — 198 passed, 0 failed.
+  Includes upstream vectors, Go traffic goldens, 1RTT/0RTT, expiry, replay,
+  concurrency, malformed ciphertext, truncation, fragmentation, records,
+  cancellation/EOF, config, and encrypted integration.
+- `cargo test --lib vless::protocol` — 32 passed.
+- Addons regression filters — `request_addons` 2 passed;
+  `fragmented_addons` 1 passed. Smoke acceptance Python suite: 6 passed.
+- The earlier 4F.2 run used installed Xray 26.3.27 (go1.26.1, darwin/arm64)
+  for TCP/Vision/Mux/XUDP and 0RTT. That binary was not used as proof for the two
+  UDP rows below.
+- VLESS-4F.2-LIVE-CLOSE built and used the unmodified official client at the
+  pinned general reference: Xray 26.9.9, commit `52a412d`, go1.27.0,
+  darwin/arm64; client SHA-256 is recorded in the closure addendum.
+- Final pinned-client 1RTT run passed native TCP, xorpub TCP, random TCP,
+  Vision TCP, Mux TCP, XUDP, native UDP, generic Mux UDP, and 100 sequential
+  Vision requests. Native and generic UDP each returned three exact echo
+  datagrams on a single SOCKS UDP association.
+- Live 0RTT: first request returned HTTP 200 after 1RTT; second returned 200 in
+  the same Xray process; server log contains `0-RTT resume accepted`. This is
+  actual resumed-path evidence, not inference from connection success.
+- Smoke logs and retained run artifacts are under `/tmp/vless4f2-validation/`.
+
+### Final validation
+
+| Command | Exit | Result |
+|---|---:|---|
+| `cargo fmt --all -- --check` | 0 | pass |
+| `cargo check --workspace --all-targets` | 0 | pass |
+| `cargo clippy --workspace --all-targets -- -D warnings` | 0 | pass |
+| `cargo test --lib vless::encryption` | 0 | 198 passed |
+| `cargo test --lib vless::protocol` | 0 | 32 passed |
+| addons regression filters | 0 | 3 passed total |
+| smoke acceptance tests | 0 | 6 passed |
+| `cargo test --workspace` (approved outside sandbox) | 0 | 2,056 passed; 0 failed; 16 ignored across 42 binaries |
+| `cargo build --release` | 0 | pass; superseded by final close binary SHA below |
+| 1RTT live encryption harness (pre-close) | 0 | pass; native/generic UDP gaps closed in addendum |
+| 0RTT live encryption harness | 0 | pass; actual resume log verified |
+| `git diff --check` | 0 | pass |
+
+### Remaining gaps and next stage
+
+- The native UDP and generic Mux UDP live gaps are closed by the addendum below.
+- Generic encrypted Mux UDP and XUDP 0RTT combinations remain deterministic
+  rather than live; the exhaustive path matrix belongs to VLESS-4F.5.
+- VLESS Reverse/outbound, client encryption, Vision splice, cryptographic
+  certification, and unrelated subsystem parity remain out of scope.
+- At the time this earlier section was written, 4F.2 was incomplete. The
+  closure addendum below supersedes that handoff and records the completed UDP
+  acceptance evidence.
+
+
+## VLESS-4F.2-LIVE-CLOSE — native UDP and generic Mux UDP
+
+### Status
+
+- VLESS-4F.0: **READY** (prior stage).
+- VLESS-4F.1: **READY** (prior stage).
+- VLESS-4F.2: **READY**. Both missing official-client UDP paths now passed.
+- VLESS-4F overall: **NOT_READY**; subsequent stages remain outstanding.
+- Production code changed only for the demonstrated native UDP initial-payload
+  dispatch defect. No VLESS outbound, Reverse, or unrelated protocol was added.
+
+### Pinned client source and command selection
+
+The unmodified client was built from XTLS/Xray-core commit
+`52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120` (tag/version 26.9.9). Its binary is
+`/tmp/xray-52a412d9`, SHA-256
+`5426d5fd0c88d2e0bf31604b949421ec257e92883eaffc46c7fe073f1613aeb2`.
+The previously installed Xray 26.3.27 binary was older and was not used for the
+new UDP evidence.
+
+- `core/xray.go:initInstanceWithConfig` reads platform flag `xray.cone.disabled`
+  (environment alias `XRAY_CONE_DISABLED`). When its value is `true`, `h.cone`
+  is false.
+- `proxy/vless/outbound/outbound.go:Handler.Process` first selects
+  `RequestCommandUDP` for UDP targets. Its cone rewrite changes that command to
+  Mux on port 666 when flow is Vision or when cone is active and the target port
+  is neither 53 nor 443. The same branch wraps Mux/666 traffic with XUDP.
+- The native test sets `XRAY_CONE_DISABLED=true` only on the official client
+  process. This is a supported upstream runtime setting and keeps the selected
+  command as native `RequestCommandUDP` for the deterministic high UDP port.
+- Generic Mux UDP uses the stock outbound `mux.enabled=true` configuration,
+  without a `packetEncoding` override, and `XRAY_CONE_DISABLED=true`. At
+  `common/mux/client.go:ClientWorker.Dispatch`, child sessions are dispatched
+  through a shared Mux worker. `common/mux/frame.go:FrameMetadata.WriteTo`
+  encodes the child network and destination; the UDP child is therefore generic
+  Mux UDP, not XUDP. The server log confirmed a VLESS `command=Mux` parent at
+  `v1.mux.cool:0`, followed by generic UDP session open/active/closed events and
+  no XUDP association markers.
+- XUDP remains independently exercised by the existing smoke case. Its server
+  log contains `mux xudp substream opened` / `xudp association active`; neither
+  appears in the generic Mux UDP case.
+
+### Discovered native UDP defect and fix
+
+Before the fix, `relay_vless_udp_split_inner` copied the parser's coalesced
+initial payload into `VlessUdpPacketDecoder`, but only called `next_packet()`
+inside the subsequent stream-read branches. The first complete UDP datagram was
+therefore held until another client write or EOF. The live echo fixture proved
+the target received the datagram immediately, while the client got no reply
+until its timeout caused uplink EOF. This violated request/response behavior for
+native UDP clients waiting on the first response.
+
+The relay now drains complete frames already present in the initial payload
+before entering the `select!` loop. It sends each packet to the selected UDP
+socket (or VLESS UDP association), accounts for the bytes, and retains existing
+framing and error behavior. The test
+`encrypted_native_vless_udp_reaches_echo` now reads the VLESS response header
+and exact echo payload before closing uplink. It would stall on the former
+behavior; after the fix it passes. No encryption wire behavior changed.
+
+### Live results
+
+Harness: `scripts/live_vless_encryption_smoke/run-live-vless-encryption-smoke.sh`
+with local REALITY, HTTP, and UDP echo targets. The pinned Xray client used the
+final release server binary. UDP echo tracing records only packet lengths and
+source endpoints, not payload secrets.
+
+| Data path | Official pinned-client result | Selection evidence | Payload/cleanup evidence |
+|---|---|---|---|
+| Native VLESS UDP | PASS | Rust authenticated log has `command=Udp`; native UDP route selected | Three exact `echo-0`, `echo-1`, `echo-2` responses; relay completed with `uplink=18 downlink=18` |
+| Generic Mux UDP | PASS | VLESS parent `command=Mux`; generic UDP session opened/active; no XUDP markers | Three exact echo datagrams on one SOCKS association; generic session closed and Mux parent completed |
+| XUDP | PASS (separate existing row) | `mux xudp substream opened`, `xudp association active` | Existing exact echo smoke passed |
+
+The probe compares every response payload to its corresponding request, on one
+SOCKS UDP association, preserving datagram boundaries. Echo fixture packet
+counts and detailed server/client logs are under
+`/tmp/vless4f2-live-close-final/`; canonical harness output and exit code are
+`/tmp/vless4f2-live-close-live-final.log` and `.exit` (exit 0).
+
+### Final validation for this closure
+
+Environment: macOS 27.2 arm64, rustc 1.97.1, Cargo 1.97.1. Workspace test
+execution used approved local socket access. No sandbox-denied rerun was used.
+
+| Command | Exit | Result / evidence |
+|---|---:|---|
+| `cargo fmt --all -- --check` | 0 | pass |
+| `bash -n scripts/live_vless_encryption_smoke/run-live-vless-encryption-smoke.sh` | 0 | pass |
+| `python3 -m unittest discover -s scripts/live_smoke -p 'test_*.py'` | 0 | 6 passed |
+| `cargo check --workspace --all-targets` | 0 | pass |
+| `cargo clippy --workspace --all-targets -- -D warnings` | 0 | pass |
+| `cargo test --lib vless::encryption` | 0 | 198 passed; 0 failed |
+| `cargo test --lib vless::protocol` | 0 | 32 passed; 0 failed |
+| `cargo test --workspace` | 0 | 2,056 passed; 0 failed; 16 ignored; 42 test binaries |
+| `cargo build --release --bin rust-xray` | 0 | pass |
+| pinned Xray encryption live harness | 0 | all rows passed, including both UDP paths and Vision 100/100 |
+| `git diff --check` | 0 | pass |
+
+Captured command logs and exit files are under `/tmp/vless4f2-live-close-`;
+workspace logs are `/tmp/vless4f2-live-close-workspace.log` and `.exit`.
+Final `target/release/rust-xray` SHA-256:
+`c193031c1842d3692c8bc596b7e8974a665d9d86c201872c9f185f5abb1dadd3`.
+
+### Remaining limitations and handoff
+
+- The previous real 0RTT resume test remains valid evidence from the prior 4F.2
+  release; this bounded task did not rerun the cryptographic audit or 0RTT
+  matrix.
+- Encrypted native UDP and generic Mux UDP 0RTT combinations and the exhaustive
+  transport/data-path matrix belong to VLESS-4F.5.
+- The 4F.2 acceptance gate is closed. VLESS-4F.3 may begin as a separate task;
+  it was not started here.
+
+## VLESS-4F.3 — Vision, native UDP, Mux.Cool and XUDP data-plane parity
+
+### Status
+
+- VLESS-4F.0: **READY**.
+- VLESS-4F.1: **READY**.
+- VLESS-4F.2: **READY**.
+- VLESS-4F.3: **NOT_READY**. The scoped code paths and focused tests were
+  inspected, but source-by-source upstream review, required official-client
+  scenarios, complete validation, and artifact capture were not completed.
+- VLESS-4F overall: **NOT_READY**.
+
+### Preflight and preserved state
+
+- Branch `experiment`; HEAD `b79f35f329bd1df48b2cd481040c30bf1c017b25`, seven
+  commits ahead of `origin/experiment`.
+- Toolchain: rustc `1.97.1 (8bab26f4f 2026-07-14)`, Cargo `1.97.1`.
+- Pinned unmodified Xray client: `/tmp/xray-52a412d9`, version `26.9.9`, commit
+  `52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120`, SHA-256
+  `5426d5fd0c88d2e0bf31604b949421ec257e92883eaffc46c7fe073f1613aeb2`.
+- Prior-stage modifications and the pre-existing untracked `.DS_Store` remain
+  preserved. The report was already untracked before this stage.
+- Upstream reference remains the stage-report pin above; it was not updated.
+  Direct opening/comparison of all upstream subsystem functions was not
+  completed, so unverified rows below are explicitly marked.
+
+### Function-level parity inventory (provisional)
+
+| Area | Pinned upstream target | Rust target | Evidence available | Class |
+|---|---|---|---|---|
+| Vision dispatch/state | `proxy/vless/inbound/inbound.go` `Process`; `proxy/vless/encoding/encoding.go` | `src/vless/vision.rs`: `xtls_filter_tls`, `xtls_padding`, `xtls_unpadding`, relay reader/writer | Deterministic suite covers fragmented frames, TLS detection, transition, pending writes, EOF and forced partial writes. No source-by-source transition comparison recorded. | UNVERIFIED |
+| Native UDP framing/relay | `proxy/vless/encoding/encoding.go`; `proxy/vless/inbound/inbound.go` | `src/vless/udp_framing.rs`; `src/vless/udp_relay.rs`: `relay_vless_udp_split_inner` | Previous live closure proves initial complete frames drain and three exact echo datagrams return before uplink close; focused framing and relay suites exist. | FUNCTIONAL_PARITY (limited cases) |
+| Mux frame parse/encode | `common/mux/frame.go` `FrameMetadata.WriteTo` | `src/mux/parser.rs`: `MuxFrameReader::read_frame`, `build_mux_frame`; `src/mux/encoder.rs` | Tests cover parse/encode, framing and invalid lengths. Exhaustive upstream status/metadata comparison not recorded. | UNVERIFIED |
+| Mux TCP substreams | `common/mux/client.go` `ClientWorker.Dispatch`; `proxy/vless/inbound/inbound.go` | `src/mux/tcp_substreams.rs`: `handle_mux_tcp_command`; `src/mux/session.rs`: `handle_client_frame` | Tests cover parallel children, coalesced/fragmented frames, ordering and stale downlink generations. Exact upstream per-child error/half-close comparison absent. | UNVERIFIED |
+| Generic Mux UDP | `common/mux/client.go` `ClientWorker.Dispatch`; `common/mux/frame.go` | `src/mux/packet_udp.rs`; `src/mux/tcp.rs`; `src/mux/session.rs` | Previous live evidence independently established generic UDP session open/active/closed, exact echo datagrams, and no XUDP markers. | FUNCTIONAL_PARITY (limited cases) |
+| XUDP association | Xray Mux/XUDP implementation at pinned commit (functions not verified) | `src/mux/xudp.rs` | Tests cover global-ID reuse/collision, reattach, expiry, independent IDs, failure cleanup, routing and packet bounds; prior live smoke has XUDP markers and echo. | FUNCTIONAL_PARITY (limited cases) |
+| Sweep, cancellation and parent cleanup | Xray Mux/XUDP cleanup targets (functions unverified) | `src/mux/xudp.rs`, `src/mux/packet_udp.rs`, `src/mux/session.rs` | Deterministic lifecycle tests exist; no targeted live lifecycle/concurrency run in this stage. | UNVERIFIED |
+
+### Buffered data and implementation review
+
+Inspected the native UDP initial-payload drain in
+`relay_vless_udp_split_inner`: complete frames from the VLESS request parser's
+coalesced bytes are sent before entering the `select!` read loop. This preserves
+the VLESS-4F.2 deadlock fix. Inspected `MuxFrameReader::read_frame`: it uses
+`read_exact` for each already length-delimited frame and bounds metadata/payload
+lengths before allocation. Frames are consumed sequentially without an extra
+read between complete frames. This is source inspection only, not a new
+regression or live proof.
+
+No new defect was demonstrated and no production code was changed. Vision
+pending-byte behavior and XUDP lifecycle have deterministic tests, but stream
+cancellation, parent shutdown, task/resource cleanup, stats parity, and upstream
+semantics remain unverified for acceptance. Vision splice/zero-copy remains a
+performance-only documented gap; no splice parity is claimed.
+
+### Commands executed
+
+| Command | Exit | Result |
+|---|---:|---|
+| `cargo test --lib vless::vision` | 0 | 42 passed, 0 failed, 1 ignored |
+| `cargo test --lib vless::udp_framing` | 0 | Passed; detailed count not retained |
+| `cargo test --lib vless::udp_relay` | 0 | Passed; detailed count not retained |
+| `cargo test --lib mux::` | 0 | Passed; detailed aggregate count not retained |
+| Xray version/hash inspection | 0 | Expected version, commit and SHA-256 confirmed |
+
+The Cargo commands ran in one shell invocation; complete logs were not captured
+to a persistent artifact directory. No VLESS-4F.3 live interoperability cases,
+workspace validation, release build, harness checks, or `git diff --check` were
+run. No new release SHA-256 is available.
+
+### Remaining requirements and handoff
+
+Complete upstream function-level comparisons against commit
+`52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120`; execute the required official-client
+Vision, native UDP (`XRAY_CONE_DISABLED=true`), Mux TCP, generic Mux UDP, and
+XUDP cases; save complete logs and exit codes; run full validation; capture test
+counts and release hash; inspect lingering processes/listeners; then update this
+section. VLESS-4F.4 should not begin on this evidence.
+
+## VLESS-4F.3A — Vision source parity and live validation
+
+### Status
+
+- VLESS-4F.3A: **READY**. Both mandatory remaining live cases passed with the
+  pinned client and release binary. The encrypted Vision evidence was reused.
+- VLESS-4F.3 overall remains **NOT_READY**.
+- No production code was changed; no new functional defect was demonstrated.
+
+### Source comparison
+
+Pinned source: Xray-core commit `52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120`.
+nUpstream `proxy/proxy.go` defines `TrafficState`, `InboundState`,
+`OutboundState`, `NewTrafficState`, `VisionReader.ReadMultiBuffer`,
+`VisionWriter.WriteMultiBuffer`, `XtlsPadding`, `XtlsUnpadding`, and
+`XtlsFilterTls`. Upstream's reader applies unpadding to each available buffer,
+tracks remaining content/padding and command, then performs TLS filtering; on
+DIRECT it merges pending parsed input and raw input into output. Its writer
+retains padding state per direction. Upstream's buffer relay copies data
+bidirectionally and propagates completion through its copy/close behavior.
+
+| Behavior | Upstream source/function | Rust source/function | Observed behavior and evidence | Class |
+|---|---|---|---|---|
+| Flow initialization | `proxy/vless/inbound/inbound.go` `Process`; `proxy/proxy.go` `NewTrafficState` | `src/vless/inbound.rs`; `src/vless/vision.rs` `TrafficState::with_testseed`, `is_vision_flow` | Flow is negotiated on the VLESS request and per-connection state starts with eight TLS packets to filter and independent direction state. Live log shows `flow="xtls-rprx-vision"`, `command=Tcp`. | FUNCTIONAL_PARITY |
+| Traffic state transitions | `proxy/proxy.go` `VisionReader.ReadMultiBuffer`, `VisionWriter.WriteMultiBuffer` | `src/vless/vision.rs` `DirectionState`, `TrafficState`, `VisionRelayReader`, `VisionRelayWriter`, `VisionRelayStream` | Direction state tracks pending content/padding/command and direct transitions; Rust focused tests include direct-after-record, pending bytes, flush/shutdown and partial writes. | FUNCTIONAL_PARITY |
+| TLS detection/filtering | `proxy/proxy.go` `XtlsFilterTls` | `src/vless/vision.rs` `xtls_filter_tls`, `is_complete_tls_application_records` | Both inspect TLS handshake/application records to classify and enable XTLS. Rust tests cover ClientHello and direct transition. | FUNCTIONAL_PARITY |
+| Padding/unpadding | `proxy/proxy.go` `XtlsPadding`, `XtlsUnpadding` | `src/vless/vision.rs` `xtls_padding`, `xtls_unpadding` | Both use command/content-length/padding-length framing and preserve UUID on initial padding. Rust roundtrip and malformed/fragmented tests pass. | FUNCTIONAL_PARITY |
+| Fragmented TLS/Vision frames | `proxy/proxy.go` `VisionReader.ReadMultiBuffer`, `XtlsUnpadding` | `src/vless/vision.rs` `xtls_unpadding`; relay reader `poll_read` | Rust retains partial frame state across reads; `vision_unpadding_fragmented_frame` passes. | FUNCTIONAL_PARITY |
+| Coalesced TLS records | `proxy/proxy.go` `XtlsFilterTls` | `src/vless/vision.rs` `is_complete_tls_application_records`, `xtls_filter_tls` | Rust checks complete application records in the current chunk before setting direct eligibility. Live 100 MiB integrity case was not run; coalesced-record equivalence lacks a dedicated live case. | PARTIAL |
+| Direct-copy transition | `proxy/proxy.go` `VisionReader.ReadMultiBuffer`, `VisionWriter.WriteMultiBuffer` | `src/vless/vision.rs` `VisionRelayReader::poll_read`, `VisionRelayWriter::poll_write` | Rust switches direct relay after Vision command and retains pending read/write bytes. Unit transition tests pass; live 100/50 request logs show Vision flow. | FUNCTIONAL_PARITY |
+| Initial buffered payload | `proxy/proxy.go` `VisionReader.ReadMultiBuffer` (merges `input` and `rawInput` on DIRECT) | `src/vless/vision.rs` `VisionRelayReader::pending_read`; VLESS header path in `src/vless/inbound.rs` | Rust adapter drains its pending read bytes before reading the underlying stream. Coalesced request-header application data is retained by the existing inbound parser. Live test 2 below verifies the response-before-shutdown case. | FUNCTIONAL_PARITY |
+| Pending bytes across transition | same `VisionReader.ReadMultiBuffer` direct merge | `src/vless/vision.rs` pending read/write queues and `poll_shutdown` | Tests cover retaining pending backing data, draining before direct writes, flush and shutdown. | FUNCTIONAL_PARITY |
+| Partial reads/writes and backpressure | `proxy/proxy.go` Vision reader/writer; `common/buf/copy.go` copy loop | `src/vless/vision.rs` `poll_read`, `poll_write`, `poll_flush`, `poll_shutdown` | Rust follows Tokio poll readiness, queues short-write remainder, and tests forced partial writes, Pending and write-zero errors. | FUNCTIONAL_PARITY |
+| EOF/half-close/cancellation | `common/buf/copy.go` `Copy` / connection close behavior; `proxy/proxy.go` Vision wrappers | `src/vless/vision.rs` adapters; inbound relay task in `src/vless/inbound.rs` | Rust clean EOF after direct transition is tested. No complete source-semantic comparison or targeted live half-close/cancellation test was completed. | PARTIAL |
+| Encryption boundary | pinned VLESS Encryption is a repository extension, not in this Xray commit | `src/vless/encryption/*`; Vision direct capability in `src/vless/vision.rs` | Existing test `encrypted_vision_path_has_no_tls_direct_relay` verifies encrypted stream cannot bypass encryption. | OUT_OF_SCOPE for upstream parity; Rust boundary verified |
+| Statistics | `common/buf/copy.go` stats counters and VLESS inbound dispatch | `src/vless/inbound.rs` relay completion counters | Live server logs count completed VLESS TCP relays and bytes; detailed per-direction Vision counter equivalence was not compared. | UNVERIFIED |
+
+### Buffered-data and lifecycle findings
+
+No Vision analogue of the native UDP wait-for-another-read defect was found in
+the inspected Rust reader: it processes every available underlying read through
+`xtls_unpadding`, loops when a chunk is consumed as padding/control, and serves
+`pending_read` before polling the underlying reader. Direct transition enables
+the lower direct reader after pending decrypted bytes have been collected. The
+writer keeps pending output through partial writes and drains on flush/shutdown.
+Existing unit tests cover fragmented Vision framing, TLS filtering, direct
+transition, pending-byte retention, write backpressure, write-zero/error, and
+clean EOF. No production fix was indicated.
+
+The Rust direct relay is functional stream copying over the accepted TLS
+application stream. It is not a claim of Xray's platform-specific splice/kernel
+zero-copy path. Extra copy/queue work is a performance difference; no wire
+correctness difference was demonstrated. Parent cancellation and live
+half-close behavior are not fully verified here.
+
+### Live and validation evidence
+
+Pinned client `/tmp/xray-52a412d9` (26.9.9, SHA-256 recorded above). Existing
+harness `scripts/live_reality_smoke/run-live-smoke.sh`; local REALITY fixture and
+`https://example.com/` deterministic target fixture. Both cases used the stock
+Vision client fixture with flow `xtls-rprx-vision` and selected Vision path is
+confirmed by the server's per-request `flow="xtls-rprx-vision" command=Tcp`
+logs (the 50-parallel harness's summary counters are not reliable because
+server metrics are sampled before teardown).
+
+| Case | Result | Evidence |
+|---|---|---|
+| Unencrypted Vision, 100 sequential | PASS | 100/100 HTTP successes; server logs Vision flow and TCP command. `/tmp/vless4f3a-vision-seq/` |
+| Unencrypted Vision, 50 parallel | PASS | 50/50 HTTP successes; server logs under `/tmp/vless4f3a-vision-par/` |
+| Encrypted Vision TCP | PASS (reused) | See the follow-up evidence below for the VLESS-4F.2 native 1RTT run. |
+| 100 MiB exact integrity | PASS | Exactly 104857600 bytes with matching SHA-256 through Vision. See live test 1 below. |
+| Response before client uplink shutdown | PASS | Exact TCP response verified with the application write side still open. See live test 2 below. |
+
+Approved loopback execution was required. The initial sandbox run failed with
+`PermissionError: Operation not permitted`; approved runs succeeded. Targeted
+Vision unit tests: 42 passed, 0 failed, 1 ignored. Encrypted Vision regressions:
+2 passed, 0 failed after approved rerun (the first sandbox attempt failed only
+because a test binds loopback). `cargo fmt --all -- --check`,
+`cargo check --workspace --all-targets`, and `cargo clippy --workspace
+--all-targets -- -D warnings` passed. Release build was still running when this
+report was updated; its exit and SHA-256 must be appended after completion.
+`git diff --check` was in the same chained command and had not yet run at report
+write time. No persistent complete command log was captured. The live harness
+stopped its server/client/fixture processes at teardown; its cleanup printed
+SIGTERM for the local target as expected.
+
+## VLESS-4F.3A-LIVE-CLOSE — follow-up evidence review
+
+### Reused encrypted Vision evidence
+
+The existing VLESS-4F.2 artifacts were inspected and qualify as reused encrypted
+Vision live evidence. `server-native-vision-seq100.log` records encrypted raw
+transport startup, completed VLESS Encryption handshake, Vision enabled with
+`request_flow="xtls-rprx-vision"`, authenticated `command=Tcp`, and successful
+relay completions. `client-native-vision-seq100.log` identifies Xray 26.9.9
+(commit prefix `52a412d`) and startup; the report records the full pinned client
+SHA-256. The runner's successful 100-request result is preserved in the prior
+VLESS-4F.2 closure report and artifact set. The server argv identifies
+`target/release/rust-xray`; its SHA-256 matches the current release artifact:
+`c193031c1842d3692c8bc596b7e8974a665d9d86c201872c9f185f5abb1dadd3`.
+This evidence is reused, not rerun.
+
+### Final live runs
+
+Both runs used the existing REALITY smoke harness helpers and Vision fixtures
+with local loopback targets. The driver verified the existing release binary
+SHA-256 `c193031c1842d3692c8bc596b7e8974a665d9d86c201872c9f185f5abb1dadd3`
+and the hash of the unmodified `/tmp/xray-52a412d9` client (26.9.9, upstream
+`52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120`) before launching each stack.
+The approved commands were `bash /tmp/vless-4f-3a-5aqrsahr/run-case.sh 1`
+and `bash /tmp/vless-4f-3a-5aqrsahr/run-case.sh 2`.
+
+#### Test 1 — 100 MiB integrity
+
+The local TLS 1.3 origin served the deterministic byte sequence 0 through
+255 repeated 409600 times. Curl downloaded it through the pinned client's SOCKS
+listener and the Rust server's REALITY/Vision connection.
+
+| Measurement | Expected (source) | Received |
+|---|---|---|
+| Bytes | 104857600 | 104857600 |
+| SHA-256 | `4cbf988462cc3ba2e10e3aae9f5268546aa79016359fb45be7dd199c073125c0` | `4cbf988462cc3ba2e10e3aae9f5268546aa79016359fb45be7dd199c073125c0` |
+
+The server logged `stage="reality.vless.auth.ok"` with
+`flow="xtls-rprx-vision" request_flow="xtls-rprx-vision" command=Tcp destination=127.0.0.1:60575`,
+then `vision direct relay started` and relay
+completion for that origin. The origin logged a TLS `close_notify` exchange.
+Curl, the pinned Xray process after SIGTERM, and the case driver each exited 0.
+
+#### Test 2 — Response before uplink shutdown
+
+The TCP probe sent `vision-open-uplink-request\n`. The expected and received
+response was exactly `vision-response-before-uplink-shutdown\n`, including
+the final LF. Within its 10-second deadline, the probe verified the complete
+response 1.687 ms after starting the request, while the application socket's
+write side was open. It logged verification before invoking `SHUT_WR`. The
+origin verified the full request with no EOF pending, sent the response, and
+kept its connection open until the application recorded verification and
+shutdown.
+
+The Rust server logged `stage="reality.vless.auth.ok"` with
+`flow="xtls-rprx-vision" request_flow="xtls-rprx-vision" command=Tcp destination=127.0.0.1:60602`
+and relay completion for that origin. The probe, TCP origin, pinned Xray
+process after SIGTERM, and case driver each exited 0.
+
+#### Artifacts and cleanup
+
+Artifacts are under `/tmp/vless-4f-3a-5aqrsahr/`. The directory contains
+`run-case.sh`, `probe.py`, and `source.bin`. The `test1/` and `test2/`
+subdirectories each contain `run.log`, `server.log`, `client.log`,
+`origin.log`, `reality-target.log`, `vision.log`, and the recorded exit
+codes. The received payloads are `test1/received.bin` and
+`test2/received-response.bin`.
+
+| Test | Xray client PID | Rust server PID | Origin PID | REALITY target PID | Cleanup |
+|---|---:|---:|---:|---:|---|
+| 1 | 42353 | 42347 | 42114 | 42035 | All four verified gone |
+| 2 | 42947 | 42941 | 42708 | 42629 | All four verified gone |
+
+Preliminary logs are retained in `test1-startup-attempt/`,
+`test1-first-transfer/`, and `test2-first-probe/`. The harness's 100 ms
+startup check initially ran before the server was ready. The first transfer
+matched the payload but the origin closed TLS without exchanging
+`close_notify`; the server logged a broken pipe after delivery. The initial
+TCP probe received the exact response before shutdown, but its origin timed
+out waiting for a later EOF. The final runs waited for listener readiness,
+captured Vision authentication directly, used orderly TLS shutdown for test 1,
+and bounded test 2 to response integrity and ordering. The runs establish the
+requested response ordering. General propagation of client half-close remains
+outside the evidence for this gate. The preliminary runs also cleaned up all
+processes they started.
+
+No production code changed. VLESS-4F.3B has not been started.
+
+## VLESS-4F.3B — Native UDP parity and lifecycle closure
+
+**VLESS-4F.3B is READY.** The scoped audit, regressions, and official-client
+live checks passed.
+
+### Scope and baseline
+
+The audit covers native VLESS `RequestCommandUDP` with a Freedom UDP
+destination. Rust HEAD was `b79f35f329bd1df48b2cd481040c30bf1c017b25` on
+`experiment`. The workspace baseline was 2056 passed, 0 failed, 16 ignored.
+The checked-out Go comparison source was Xray-core
+`52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120`. Both new live runs used
+`/tmp/xray-52a412d9`, Xray 26.9.9, with `XRAY_CONE_DISABLED=true` and client
+SHA-256 `5426d5fd0c88d2e0bf31604b949421ec257e92883eaffc46c7fe073f1613aeb2`.
+
+| Rust release artifact | SHA-256 |
+|---|---|
+| Baseline, verified before rebuilding | `c193031c1842d3692c8bc596b7e8974a665d9d86c201872c9f185f5abb1dadd3` |
+| New build used for both live runs | `4a4afe78f026805de13d96e167a8c4232ca03589485b965bbf232362636ed9d1` |
+
+### Function-level source parity
+
+Classifications describe the Rust behavior after the corrections below. Size
+limits and configurable policy differences remain explicit.
+
+| Item | Pinned Go source and function | Rust source and function | Observable behavior, classification, and evidence |
+|---|---|---|---|
+| Length encoding and decoding | `proxy/vless/encoding/addons.go`, `EncodeBodyAddons`, `DecodeBodyAddons`, `MultiLengthPacketWriter.WriteMultiBuffer`, `LengthPacketReader.ReadMultiBuffer` | `src/vless/udp_framing.rs`, `encode_vless_udp_packet`, `VlessUdpPacketDecoder::next_packet` | **EXACT_PARITY** for the common nonempty size range. Two big-endian length bytes precede the packet payload. `encode_and_decode_one_packet` and both official-client runs. |
+| Datagram boundaries | `proxy/vless/encoding/addons.go`, `LengthPacketReader.ReadMultiBuffer`; `proxy/freedom/freedom.go`, `PacketWriter.WriteMultiBuffer`, `PacketReader.ReadMultiBuffer` | `src/vless/udp_framing.rs`, `next_packet`; `src/vless/udp_relay.rs`, `relay_vless_udp_split_inner` | **FUNCTIONAL_PARITY** in the shared size range. One decoded frame produces one UDP send, and one received packet produces one frame. The Go reader can split a larger frame into multiple buffers, and Freedom writes each buffer as a separate datagram. Rust retains the full frame. `datagram_boundaries_preserved` and mixed-size live echoes through 8000 bytes. |
+| Fragmented length prefix | `proxy/vless/encoding/addons.go`, `LengthPacketReader.ReadMultiBuffer` | `src/vless/udp_framing.rs`, `push`, `next_packet` | **FUNCTIONAL_PARITY**. Go fills its two-byte cache with `io.ReadFull`; Rust leaves one pending length byte in its decoder. `length_prefix_fragmented` and the buffered-relay regression split the prefix. |
+| Fragmented payload | `proxy/vless/encoding/addons.go`, `LengthPacketReader.ReadMultiBuffer`; `common/buf/buffer.go`, `Buffer.ReadFullFrom` | `src/vless/udp_framing.rs`, `next_packet` | **FUNCTIONAL_PARITY** within the shared size range. A partial payload emits nothing. `payload_fragmented_across_reads` and `maximum_frame_stays_bounded_across_fragmented_reads`. |
+| Multiple datagrams in one read | `common/buf/reader.go`, `BufferedReader.Read`; `proxy/vless/encoding/addons.go`, `LengthPacketReader.ReadMultiBuffer` | `src/vless/udp_framing.rs`, `next_packet`; `src/vless/udp_relay.rs`, `relay_vless_udp_split_inner` | **FUNCTIONAL_PARITY**. Go consumes the buffered stream one length-delimited frame at a time. Rust drains the decoder in order before another read. `multiple_packets_coalesced`, `multiple_datagrams_one_association`, and the buffered-relay regression. |
+| Initial buffered datagrams | `proxy/vless/inbound/inbound.go`, `Handler.Process`; `proxy/vless/encoding/encoding.go`, `DecodeRequestHeader`; `common/buf/reader.go`, `BufferedReader.Read` | `src/vless/inbound.rs`, `read_vless_request_with_limit`; `src/vless/udp_relay.rs`, `relay_vless_udp_split_inner` | **FUNCTIONAL_PARITY**. Go reuses the header reader's buffered bytes; Rust feeds its coalesced initial bytes into the same loop that drains subsequent reads. Two exact ordered echoes arrived before further input in the buffered-relay regression. The encrypted regression received its echo before uplink shutdown. |
+| Empty datagrams | `proxy/vless/encoding/addons.go`, `LengthPacketReader.ReadMultiBuffer`, `MultiLengthPacketWriter.WriteMultiBuffer`; `common/buf/copy.go`, `copyInternal` | `src/vless/udp_framing.rs`, `encode_vless_udp_packet`, `next_packet`; `src/vless/udp_relay.rs`, `relay_vless_udp_split_inner` | **EXACT_PARITY** for delivered payloads. Go yields an empty buffer from a zero-length prefix and copy skips it; its writer skips empty packets. Rust skips the frame and suppresses empty writes. `zero_length_packet_is_skipped_on_decode`. |
+| Maximum size | `common/buf/buffer.go`, `Size`; `proxy/vless/encoding/addons.go`, `MultiLengthPacketWriter.WriteMultiBuffer`, `LengthPacketReader.ReadMultiBuffer`; `proxy/freedom/freedom.go`, `PacketReader.ReadMultiBuffer`, `PacketWriter.WriteMultiBuffer` | `src/vless/udp_framing.rs`, `VLESS_UDP_MAX_PACKET_LEN`, `encode_vless_udp_packet`, `next_packet` | **PARTIAL**. The Go writer skips payloads above 8190 bytes because each framed buffer must fit 8192 bytes. Its decoder accepts a u16 length and returns chunks of at most 8192 bytes. Rust deliberately retains and frames a single payload through 65535 bytes at the codec boundary. The OS enforces the lower actual UDP maximum. `maximum_packet_size_round_trip`, `oversized_encoder_payload_is_rejected`, `initial_send_error_releases_its_socket`, and live echoes through 8000 bytes. |
+| Malformed and truncated frames | `proxy/vless/encoding/addons.go`, `LengthPacketReader.ReadMultiBuffer`; `common/buf/copy.go`, `Copy` | `src/vless/udp_framing.rs`, `mark_eof`, `next_packet`; `src/vless/udp_relay.rs`, `relay_vless_udp_split_inner` | **PARTIAL**. A partial prefix or payload never becomes a forwarded packet. Go normalizes a literal `io.EOF` to clean copy completion, including an advertised payload chunk with no bytes read. Rust deliberately reports `UnexpectedEof` for any residual frame bytes and ends the association. `truncated_packet_returns_unexpected_eof` and the buffered-relay regression verify that valid prior packets stay intact and a truncated tail releases the socket without another response. |
+| Decoder memory bounds | `proxy/vless/encoding/addons.go`, `LengthPacketReader.ReadMultiBuffer`; `common/buf/buffer.go`, `Buffer.ReadFullFrom` | `src/vless/udp_framing.rs`, `push`, `next_packet`; `src/vless/udp_relay.rs`, `relay_vless_udp_split_inner` | **FUNCTIONAL_PARITY**. The u16 limits the assembled frame on both sides. The Rust live reader drains before each 16 KiB read, so its logical buffered length peaks at at most 80 KiB for an incomplete maximum frame followed by a full read. The inbound header remainder is bounded by the 4 KiB header-read limit. `split_to().freeze()` retains the Bytes-based uplink ownership; the downlink uses one receive buffer with no detached queue. `maximum_frame_stays_bounded_across_fragmented_reads` and `first_packet_remains_valid_while_decoder_consumes_second`. |
+| Association creation and bidirectional relay | `proxy/vless/inbound/inbound.go`, `Handler.Process`; `app/dispatcher/default.go`, `DefaultDispatcher.DispatchLink`; `proxy/freedom/freedom.go`, `Handler.Process` | `src/vless/inbound.rs`, `prepare_vless_relay_from_inbound`, `run_prepared_udp_relay`, `run_prepared_reality_udp_relay`; `src/vless/udp_relay.rs`, `relay_vless_udp_split_inner` | **FUNCTIONAL_PARITY**. One routed socket per native stream, concurrent uplink and downlink, and responses while the application continues to hold uplink open. Go buffers the response header until the first downstream write or writer close; Rust sends its header after route setup. Official-client runs verified simultaneous associations, distinct sockets, and traffic after the sibling closed. |
+| IPv4 and IPv6 | `proxy/vless/encoding/encoding.go`, `DecodeRequestHeader`; `common/protocol/address.go`, `portFirstAddressParser.ReadAddressPort`; `transport/internet/system_dialer.go`, `DefaultSystemDialer.Dial` | `src/vless/protocol.rs`, `parse_vless_request`; `src/outbound/freedom.rs`, `resolve_udp_target`, `connect_udp_destination_with_runtime` | **FUNCTIONAL_PARITY**. Both decode the address family and bind a UDP socket for that family. Live bind and echo succeeded on both `127.0.0.1` and `::1` for plain and encrypted sessions. |
+| Idle and one-direction timeouts | `features/policy/policy.go`, `SessionDefault`; `common/signal/timer.go`, `ActivityTimer.Update`, `check`, `SetTimeout`; `proxy/freedom/freedom.go`, `Handler.policy`, `Handler.Process` | `src/vless/udp_session.rs`, `VlessUdpRelayOptions::from_env` and default durations; `src/vless/udp_relay.rs`, `wait_for_inactivity`, `relay_vless_udp_split_inner` | **FUNCTIONAL_PARITY** for the default policy, with one activity flag consumed per periodic window. Both start at 300 seconds, restart with one second after a direction completes, and keep an active association alive. **PARTIAL** for configuration: Rust retains its downlink grace environment override. Custom Xray Freedom policy levels remain a compatibility gap. `idle_association_expires_with_open_uplink` exercises default expiry and activity using paused time. |
+| EOF and disconnect | `common/buf/copy.go`, `Copy`; `proxy/freedom/freedom.go`, `Handler.Process`; `proxy/socks/server.go`, `Server.Process`, `Server.handleUDPPayload` | `src/vless/udp_relay.rs`, `relay_vless_udp_split_inner` | **FUNCTIONAL_PARITY** for clean EOF. Uplink stops, and the downlink can finish during its activity window. `stream_eof_terminates_association`, `dns_timeout_does_not_control_udp_association_lifetime`, and live closes followed by four socket rebinds per run. |
+| Cancellation and cleanup | `proxy/freedom/freedom.go`, `Handler.Process`; `common/task/task.go`, `Run`; `app/proxyman/outbound/handler.go`, `Handler.Dispatch` | `src/vless/udp_relay.rs`, `relay_vless_udp_split_inner`; `src/vless/inbound.rs`, `finish_vless_udp_relay` | **FUNCTIONAL_PARITY**. Go cancels the I/O path and closes the socket on handler exit. Rust drops both in-flight directions and the socket on termination or parent cancellation. `cancelled_association_releases_its_socket` and `initial_send_error_releases_its_socket` prove immediate rebind; the malformed-frame regression and live disconnects also prove socket release. |
+| Traffic statistics | `app/dispatcher/default.go`, `WrapLink`; `common/buf/io.go`, `TimeoutWrapperReader.ReadMultiBuffer`; `app/dispatcher/stats.go`, `SizeStatWriter.WriteMultiBuffer`; `app/proxyman/inbound/worker.go`, `tcpWorker.callback` | `src/vless/udp_relay.rs`, `relay_vless_udp_split_inner`; `src/stats/session.rs`, `StatsSession::record_uplink`, `record_downlink`; `src/vless/inbound.rs`, `finish_vless_udp_relay` | **FUNCTIONAL_PARITY** for enabled per-user payload counters. Counters update on decoded or received payload before the next write, exclude frame bytes, and survive a later relay error. **PARTIAL** for system counter equivalence; Rust's enabled ingress/egress counters use relay payload, while Go attaches ingress counters to the physical connection. The buffered-relay regression checks 11 bytes in each direction during the live association and 16 after truncated EOF. Official runs verified exact completion totals per association. |
+
+### Demonstrated discrepancies and fixes
+
+The pre-fix command `cargo test --lib vless::udp_relay::udp_relay_tests`
+exited 101 with 10 passed and four failures. The idle test timed out because
+there was no inactivity cutoff while uplink was open. Socket rebinding failed
+with `AddrInUse` after both relay cancellation and an oversized initial send
+error because a spawned receive task retained the socket. The stats regression
+observed zero bytes after two completed exchanges because accounting was deferred
+until successful relay completion.
+
+The relay now polls both directions in the same future, so cancellation and
+early returns drop pending I/O with the association. The periodic activity check
+follows the pinned default timeout behavior. Stats are recorded as payloads
+cross the relay boundary, and completion retains diagnostic totals without
+recording them again. The relay still drains all complete initial frames before
+waiting for another read and retains an incomplete tail. A fifth regression
+feeds a maximum-sized frame in fragments, checks a following complete frame,
+and rejects the final truncated prefix without duplication. Production edits in this stage are confined to native UDP relay and accounting.
+
+### Reused live evidence
+
+The VLESS-4F.2 run at `/tmp/vless4f2-live-close-final/` used the verified
+baseline Rust SHA-256 and the same pinned client. The
+`server-native-udp-command.log` records native 1RTT handshake completion,
+authenticated `command=Udp`, and relay completion with 18 bytes in each
+direction. `udp-native-udp-command.txt` and the harness source establish three
+exact six-byte echo comparisons while the SOCKS control connection was open.
+The relay completion follows client termination. The old evidence ends at relay completion. Socket rebinding was verified in the new runs. Its command transcript and exit 0
+are in `/tmp/vless4f2-live-close-live-final.log` and the matching `.exit`
+file. This evidence applies to the baseline before the relay changes.
+
+### New official-client runs
+
+Both runs used deterministic local echo targets and the new release. Each
+exercised two simultaneous associations per address family. The probe
+compared the exact SOCKS UDP response header and payload before closing the
+control connection, with an eight-second socket timeout. The target confirmed
+that each association's packets used one distinct socket. After one
+association closed in each family, its sibling still exchanged an 8000-byte
+datagram. All server associations completed as `command=Udp`, with 1988 and
+9988 payload bytes in each direction per family. The encrypted run logged four
+native 1RTT handshakes before the four UDP relays.
+
+| Run | IPv4 echo endpoint | IPv6 echo endpoint | Exact echoes | Process and socket cleanup |
+|---|---|---|---:|---|
+| Plain | `127.0.0.1:62485` | `[::1]:52970` | 18 | All four Rust UDP sockets rebound before teardown. Xray PID 44733, Rust PID 44725, and REALITY target PID 44418 verified gone. |
+| Encrypted | `127.0.0.1:65324` | `[::1]:51200` | 18 | All four Rust UDP sockets rebound before teardown. Xray PID 45699, Rust PID 45685, and REALITY target PID 45401 verified gone. |
+
+Per case the shorter association used lengths 3, 73, 512, and 1400 bytes and
+the longer association added 8000 bytes. Both probes, both socket cleanup
+checks, both pinned Xray processes, and both case drivers exited 0. Echo
+sockets and threads were closed inside the probe before it exited. Native
+command evidence is specific to the target endpoints; Mux and XUDP were
+excluded from the counts.
+
+### Validation and artifacts
+
+Artifacts reside under `/tmp/vless4f3b-closure/`. The `live-plain/` and
+`live-encrypted/` directories contain server, client, and run logs, extracted
+`native-evidence.log`, endpoint and socket records, and exit files. The root
+contains the temporary drivers `run-live.sh` and `native-live.py`, the before
+and after binary hashes, and command logs with corresponding exit files.
+
+| Command | Exit | Result |
+|---|---:|---|
+| `cargo test --lib vless::udp_relay::udp_relay_tests` before the fix | 101 | 10 passed, 4 expected failures confirming the discrepancies above |
+| `cargo test --lib vless::udp` | 0 | 30 passed, 0 failed, 0 ignored |
+| `cargo test --lib encrypted_native_vless_udp_reaches_echo` | 0 | 1 passed, 0 failed, 0 ignored |
+| `cargo fmt --all -- --check` | 0 | Passed |
+| `cargo check --workspace --all-targets` | 0 | Passed |
+| `cargo clippy --workspace --all-targets -- -D warnings` | 0 | Passed |
+| `cargo test --workspace` | 0 | 2061 passed, 0 failed, 16 ignored across 42 result rows |
+| `cargo build --release` | 0 | Produced the verified release SHA-256 above |
+| `bash /tmp/vless4f3b-closure/run-live.sh plain 4a4afe78f026805de13d96e167a8c4232ca03589485b965bbf232362636ed9d1` | 0 | New live native UDP coverage |
+| `bash /tmp/vless4f3b-closure/run-live.sh encrypted 4a4afe78f026805de13d96e167a8c4232ca03589485b965bbf232362636ed9d1` | 0 | New live encrypted native UDP coverage |
+| `bash -n scripts/live_udp_smoke/run-live-udp-smoke.sh` | 0 | Passed |
+| `bash -n scripts/live_vless_encryption_smoke/run-live-vless-encryption-smoke.sh` | 0 | Passed |
+| `bash -n /tmp/vless4f3b-closure/run-live.sh` | 0 | Passed |
+| `env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/live_smoke -p 'test_*.py'` | 0 | 6 passed |
+| `bash scripts/check-project-consistency.sh` (approved loopback) | 0 | All consistency checks passed; 2061 tests passed, 0 failed, 16 ignored |
+| `git diff --check` | 0 | Passed |
+
+The first regression invocation hit a test-only compile error, recorded in
+`test-build-first.log`, before a corrected invocation produced the four
+expected failures. The first consistency script invocation ran its nested
+`cargo test` in the sandbox and exited 1 on socket permission errors. Its log
+is `consistency-sandbox.log`. The workspace test and live runners used approved
+local networking.
+
+### Remaining limitations
+
+Documented differences include the large-datagram size range, stricter Rust
+truncated-frame error reporting, custom Freedom policy configuration, and
+system-level counter scope. The 300-second timeout was verified with Tokio's
+paused clock. Both live runs covered IPv6 on loopback. VLESS-4F.3C had not
+started at this earlier checkpoint.
+
+## VLESS-4F.3C — Mux.Cool TCP and generic UDP parity
+
+**Status: NOT_READY overall.** The earlier checkpoint below had not completed
+the pinned-source matrix. VLESS-4F.3C.1 now closes the TCP source-audit scope;
+generic Mux UDP and official-client live validation remain pending.
+
+### Findings so far
+
+- Rust frame parsing is in `src/mux/parser.rs` (`MuxFrameReader::read_frame`,
+  `build_mux_frame`, `parse_mux_destination`); metadata is bounded by
+  `MAX_MUX_METADATA_LEN`, data by `MAX_MUX_DATA_LEN`, and payloads are retained
+  as `Bytes` slices in the buffered path. Existing tests cover fragmented reads,
+  coalesced frames, large-then-small frames, and initial buffered payload
+  retention (`tests/unit/mux/parser.rs`).
+- Parent dispatch is `src/mux/session.rs::handle_mux_cool_inbound_with_dns_and_trace`
+  and `handle_client_frame`. TCP child ownership is in
+  `src/mux/tcp_substreams.rs::MuxTcpSubstreams`; entries own reader JoinHandles,
+  replacement/removal aborts them, and Drop aborts remaining readers. Generation
+  tokens discard stale events. This is preliminary Rust-side evidence, not a
+  completed upstream comparison.
+- Generic UDP sessions are implemented in `src/mux/packet_udp.rs` and routed
+  packet I/O in `src/mux/routed_udp.rs`. Tests cover persistent association,
+  multiple responses, per-session stats, duplicate New replacement, independent
+  sessions, End, blackhole routing, and IPv6 when available. Parent teardown
+  calls `packet_sessions.shutdown_all()` in the session handler.
+- At this earlier checkpoint, the recorded `/tmp/xray-52a412d9` path was only a
+  client binary and no Go source was available. The pinned source was fetched
+  and verified for VLESS-4F.3C.1 below.
+
+### Verification executed
+
+| Command | Exit | Result |
+|---|---:|---|
+| `cargo test --lib mux::` | 0 | 96 passed, 0 failed, 1 ignored, 1637 filtered out |
+| `cargo fmt --all -- --check` | 0 | Passed |
+| `git diff --check` | 0 | Passed |
+| `shasum -a 256 target/release/rust-xray` | 0 | `4a4afe78f026805de13d96e167a8c4232ca03589485b965bbf232362636ed9d1` |
+
+The focused unit command includes Mux TCP, generic UDP, parser, and XUDP tests;
+this does not replace the required separate XUDP, Native UDP, Encryption,
+workspace, release-build, lint, or official-client live validation. No test-owned
+processes were started. Existing unrelated worktree changes and `.DS_Store`
+were preserved.
+
+### Remaining work
+
+The earlier outstanding TCP source comparison and TCP regressions are completed
+in VLESS-4F.3C.1. Generic Mux UDP/XUDP source auditing and official-client live
+cases remain deferred to VLESS-4F.3C.3.
+
+## VLESS-4F.3C.1 — Complete Mux TCP source audit
+
+**Status: READY for the Mux TCP source-audit scope.** VLESS-4F.3C overall
+remains **NOT_READY** until the separately scoped generic UDP/XUDP and full
+official-client work in VLESS-4F.3C.3.
+
+### Pinned source and comparison
+
+The requested local checkout was absent. The command
+`git -C /Users/iphizic/code/upstream/Xray-core rev-parse HEAD` failed because
+the directory was missing. I fetched the exact commit from the official
+XTLS/Xray-core GitHub repository into `/private/tmp/xray-core-pinned`; its
+`rev-parse HEAD` was `52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120`.
+
+| Upstream function | Rust function | Behavioral difference | Classification | Regression evidence |
+|---|---|---|---|---|
+| `common/mux/frame.go::FrameMetadata.Unmarshal`, `UnmarshalFromBuffer`; `common/mux/reader.go::NewStreamReader` | `src/mux/parser.rs::MuxFrameReader::read_frame`, `build_mux_frame`, `parse_mux_payload_bytes` | Both cap metadata at 512 bytes and use a 16-bit data-chunk length. Rust reads exactly the current frame and retains payload bytes independently from reusable metadata; fragmented and coalesced frames stay isolated. Xray treats a zero-size `OptionData` chunk as EOF; Rust previously rejected it and closed the parent. Rust now parses it as an empty `Bytes` chunk. | `DEFECT_FIXED`; remaining framing behavior matches | `mux_zero_length_data_option_is_an_empty_chunk`; `read_mux_frame_fragmented_across_reads`; `read_mux_frame_two_frames_coalesced_in_one_read`; `malformed_mux_frame_rejected_safely` |
+| `common/mux/server.go::NewServerWorker`, `run`; `DispatchLink` | `src/mux/session.rs::handle_mux_cool_inbound_with_dns_and_trace`; `src/mux/tcp_substreams.rs::MuxTcpSubstreams::Drop` | Go spawns `run` and `monitor`. `run` checks context only between frame handlers; while `handleFrame` is blocked reading, cancellation cannot wake it. `DispatchLink` returns on `ctx.Done()` without calling `worker.Close()`. Rust keeps the child map in the parent future; dropping that future drops writer halves and aborts each reader task. `abort()` is not joined synchronously, but the peer observes socket closure. | Rust ownership closes the upstream cancellation gap | `parent_future_cancellation_closes_active_tcp_child_socket`; `parent_eof_closes_active_tcp_child_socket` |
+| `common/mux/server.go::handleStatusNew`; `common/mux/session.go::SessionManager.Add`; `common/mux/writer.go::Writer.Close` | `src/mux/session.rs::handle_client_frame`; `src/mux/tcp_substreams.rs::handle_mux_tcp_command`, `open_tcp_child` | Dial/route failure in Go returns an error to `run`; its monitor then closes registered sessions. Rust propagates dial failure before registering the new child, and parent teardown drops existing entries. An initial payload write failure is child-local in Go; Rust now drops the unregistered socket and returns `End` instead of ending the parent. | `DEFECT_FIXED` for initial-write isolation; dial-failure behavior matches | `failed_initial_payload_write_returns_end_without_registering_child`; `failed_outbound_connect_registers_no_child`; `failed_new_connection_closes_existing_children_with_parent` |
+| `common/mux/server.go::handleStatusNew`; `common/mux/session.go::SessionManager.Add`, `Remove` | `src/mux/tcp_substreams.rs::handle_mux_tcp_command`, `MuxTcpSubstreams::remove`, `is_current`, `remove_if_current` | Go `Add` overwrites a reused ID without closing the previous session. The old handler can later remove the replacement by ID. Rust retires the prior entry before dialing, aborts its reader, and tags queued events with a generation so stale events cannot affect the replacement. This is a deliberate safer divergence. | `INTENTIONAL_DIVERGENCE` | `mux_tcp_replacement_rejects_stale_downlink_generation`; `mux_tcp_parallel_substreams_relay_independently` |
+| `common/mux/server.go::handleStatusKeep` | `src/mux/tcp_substreams.rs::handle_mux_tcp_command` | Both ignore Keep without `OptionData`. Go returns `End` for data-bearing Keep on an unknown ID and isolates downstream write failures to that child. Rust previously returned no End for unknown IDs and propagated a child `write_all` error out of the parent loop. Rust now sends terminal End for unknown data-bearing Keep and retires only a child whose outbound write failed. | `DEFECT_FIXED` | `keep_with_data_for_unknown_session_returns_end_but_empty_keep_does_not`; `failed_child_write_closes_only_that_child_and_keeps_sibling_usable` |
+| `common/mux/server.go::handleStatusEnd`; `common/mux/session.go::Session.Close`; `common/mux/server.go::handle`; `common/mux/writer.go::Writer.Close` | `src/mux/session.rs::handle_client_frame`; `src/mux/tcp_substreams.rs::handle_mux_tcp_command`; `src/mux/encoder.rs::encode_mux_end` | Go closes the session and discards any End data chunk; the child handler emits End asynchronously and ignores a terminal-frame write error. Rust previously forwarded End payload to the target and emitted no End response. It now discards the payload, shuts down the target writer, aborts the reader, and sends a best-effort End. | `DEFECT_FIXED`; emission order is serialized in Rust’s parent loop | `end_payload_is_discarded_and_active_child_gets_end_response` |
+| `common/mux/server.go::handle`; `common/mux/writer.go::Writer.Close` | `src/mux/tcp_substreams.rs::spawn_tcp_downlink_reader`; `src/mux/session.rs::handle_mux_cool_inbound_with_dns_and_trace`; `src/mux/encoder.rs::encode_mux_end_with_error` | Go closes a child after any downlink read error and marks its End with `OptionError`. Rust previously dropped the reader task silently, leaving its map entry and writer half alive. Rust now sends an Error event, removes only the matching generation, and emits End with the error option bit. | `DEFECT_FIXED` | `outbound_read_error_emits_terminal_event_for_child_cleanup`; `outbound_read_error_end_sets_xray_error_option` |
+| `common/mux/server.go::handleFrame`, `run` | `src/mux/parser.rs::build_mux_frame`; `src/mux/session.rs::handle_client_frame`, `handle_mux_cool_inbound_with_dns_and_trace` | Both dispatch New, Keep, End, and KeepAlive; unknown status or malformed metadata terminates the parent. Rust’s parent loop owns the single writer and exact-read frame parser; complete buffered frames are processed without requiring another network write. | `FUNCTIONAL_PARITY` | `mux_tcp_coalesced_frames_parsed_and_relayed`; `mux_tcp_fragmented_writes_still_relay_exact_bytes`; `malformed_mux_frame_closes_active_tcp_child_socket` |
+| Per-session `go handle` from `common/mux/server.go::handleStatusNew` | `src/mux/tcp_substreams.rs::spawn_tcp_downlink_reader`; `src/mux/session.rs::handle_mux_cool_inbound_with_dns_and_trace` | Go has one handler goroutine per child writing to the shared output. Rust has one reader task per child and a bounded 32-event parent queue; the parent serializes all frame writes. A full queue applies backpressure to reader tasks instead of growing an unbounded queue or dropping `Bytes`. This can delay other children while the parent writer is blocked, but does not mix IDs or lose queued payloads. | `INTENTIONAL_BACKPRESSURE_DIFFERENCE` | `tcp_downlink_queue_applies_backpressure_without_losing_chunks`; `mux_tcp_parallel_substreams_relay_independently` |
+
+### Resource ownership trace
+
+1. **Outbound connect fails:** no entry or reader task is registered for the failed child. The parent returns the dial error; dropping `MuxTcpSubstreams` aborts active readers and drops their writer halves, matching the upstream worker’s session-manager cleanup after `run` returns.
+2. **A child receives End:** its entry is removed, its outbound writer is shut down, and its downlink task is aborted. End payload is consumed by the parser and discarded. A terminal End response is best-effort, as in Go’s `Writer.Close`.
+3. **Malformed parent data:** the parser returns an error; the parent future exits and owns cleanup of all active TCP children. The malformed-frame regression checks the target socket sees closure.
+4. **Parent EOF:** the relay loop exits normally; dropping the child map aborts every reader and drops every outbound writer. The socket regression observes EOF at the target.
+5. **Parent future cancellation:** cancellation drops the future and its child map. Each child `JoinHandle` is aborted and each writer half is dropped. Cancellation is not synchronously joined, but the target socket regression observes EOF within the test deadline.
+6. **TCP session ID reuse:** replacement removes the old entry before opening the new target. Queued events carry a generation, and `handle_mux_cool_inbound_with_dns_and_trace` ignores events whose generation no longer matches. No stale TCP entry remains after replacement.
+
+### Regressions and validation
+
+Before production changes, `cargo test --lib mux::tcp -- --nocapture` exited 101: 4 new regressions failed (unknown Keep response, End payload forwarding, write-error parent termination, and missing downlink-error cleanup); 13 existing tests passed. The zero-length chunk regression also failed before the parser change with `InvalidData`. After the fixes, the focused Mux suite passed.
+
+| Command | Exit | Result |
+|---|---:|---|
+| `cargo test --lib mux::` | 0 | 109 passed, 0 failed, 1 ignored |
+| `cargo fmt --all -- --check` | 0 | Passed |
+| `cargo check --workspace --all-targets` | 0 | Passed |
+| `cargo clippy --workspace --all-targets -- -D warnings` | 0 | Passed |
+| `git diff --check` | 0 | Passed |
+| `bash scripts/check-project-consistency.sh` | Not run | It unconditionally runs full `cargo test`; workspace regression is deferred to VLESS-4F.3C.3 |
+
+The audit ran on branch `experiment`, HEAD `b79f35f329bd1df48b2cd481040c30bf1c017b25`. This subsection changed `src/mux/parser.rs`, `src/mux/tcp_substreams.rs`, `src/mux/session.rs`, `src/mux/state.rs`, `src/mux/encoder.rs`, `src/mux/frame.rs`, `tests/unit/mux/parser.rs`, `tests/unit/mux/tcp.rs`, `tests/unit/mux/tcp_substreams.rs`, and `tests/unit/mux/perf_audit.rs`, plus this closure record. Existing unrelated worktree edits and `.DS_Store` were preserved. No commit or push was made.
+
+Generic Mux UDP/XUDP behavior, official-client live validation, and full workspace regression remain explicitly deferred to VLESS-4F.3C.3.
+
+## VLESS-4F.3C.2 — Generic Mux UDP parity and association lifecycle
+
+**Status: READY for the Generic Mux UDP association scope.** VLESS-4F.3C as a
+whole remains **NOT_READY**. Official-client live validation and full workspace
+regression remain deferred to VLESS-4F.3C.3. XUDP ownership and lifecycle were
+not changed in this stage.
+
+### Pinned source
+
+The inspected checkout was `/private/tmp/xray-core-pinned`; its
+`git rev-parse HEAD` returned
+`52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120`. A separate checkout at
+`/Users/iphizic/code/upstream/Xray-core` was at `61fc41d27e4ec44d742e16100791be4884024f11`
+and was not used as the reference.
+
+The audit read `common/mux/server.go`, `session.go`, `frame.go`, `reader.go`,
+and `writer.go`, plus `app/dispatcher/default.go`,
+`app/dispatcher/stats.go`, `proxy/freedom/freedom.go`,
+`proxy/blackhole/blackhole.go`, `features/policy/default.go`,
+`features/policy/policy.go`, and `proxy/vless/encoding/addons.go`.
+
+### Function-level parity matrix
+
+| Upstream function | Rust function | Behavioral comparison | Classification | Regression evidence |
+|---|---|---|---|---|
+| `common/mux/frame.go::FrameMetadata.Unmarshal`, `UnmarshalFromBuffer`; `common/mux/reader.go::PacketReader.ReadMultiBuffer` | `src/mux/parser.rs::MuxFrameReader::read_frame`, `build_mux_frame`, `parse_mux_payload_bytes`; `src/mux/packet_udp.rs::handle_new`, `handle_keep` | Both bound metadata to 512 bytes and generic UDP packet size to 8192 bytes. Go's `PacketReader` returns a `MultiBuffer` containing a zero-byte buffer when the data option is present with length zero. Rust now carries `Option<Bytes>` from `MuxOption::has_data`, so no `OptionData` means no datagram while `OptionData` plus empty bytes means an empty datagram. | `FUNCTIONAL_PARITY` | `generic_mux_udp_zero_length_datagram_and_unknown_keep_are_consumed`; `generic_mux_udp_accepts_upstream_packet_limit`; parser malformed/fragmented/coalesced tests |
+| `common/mux/server.go::handleStatusNew`; `app/dispatcher/default.go::Dispatch`, `routedDispatch`; `common/mux/session.go::SessionManager.Add`, `Session.NewReader` | `src/mux/session.rs::handle_client_frame`; `src/mux/packet_udp.rs::MuxUdpSessionManager::handle_new`, `initialize_udp_session`, `forward_packet` | Go creates the dispatched link, registers the session, starts its response handler, and reads the initial packet only when `OptionData` is set. `Dispatch` starts `routedDispatch` asynchronously, so outbound setup errors close that association's pipes and handler. Rust registers a generation-tagged association and asynchronously resolves/routes the destination; early packets queue per association until setup completes. A failed initialization reports End for that generation and does not kill a healthy sibling. | `FUNCTIONAL_PARITY` | `generic_mux_udp_initialization_failure_is_session_scoped`; `generic_mux_udp_new_creates_one_routed_association`; `generic_mux_udp_concurrent_associations_preserve_datagram_isolation` |
+| `common/mux/server.go::handleStatusKeep` | `src/mux/session.rs::handle_client_frame`; `src/mux/packet_udp.rs::handle_keep` | Both ignore Keep without `OptionData`, route destinationless Keep to the established association, and treat explicit UDP destination metadata as a per-packet override. Unknown data-bearing Keep emits End; its body is consumed and discarded. Rust keeps empty-data and absent-data cases distinct. | `FUNCTIONAL_PARITY` | `generic_mux_udp_zero_length_datagram_and_unknown_keep_are_consumed`; `generic_mux_udp_destinationless_keep_reuses_association_without_second_dispatch`; `generic_mux_udp_keep_with_per_packet_destination` |
+| `common/mux/server.go::handleStatusEnd`; `common/mux/session.go::Session.Close`; `common/mux/reader.go::NewStreamReader` | `src/mux/session.rs::handle_client_frame`; `src/mux/packet_udp.rs::MuxUdpSessionManager::handle_end`, `shutdown_session` | Both terminate the association and discard any data-bearing End body. Rust removes the map entry first, marks it Closing, aborts and joins workers, closes the routed association, and ignores queued responses tagged with the old generation. | `FUNCTIONAL_PARITY` | `generic_mux_udp_end_releases_socket_while_parent_stays_open`; `generic_mux_udp_concurrent_associations_preserve_datagram_isolation` |
+| `common/mux/server.go::handleFrame`, `run`; `common/mux/frame.go::FrameMetadata.Unmarshal` | `src/mux/parser.rs::MuxFrameReader::read_frame`, `build_mux_frame`; `src/mux/session.rs::handle_mux_cool_inbound_with_dns_and_trace` | Both consume fragmented frames and process coalesced frames in order without waiting for another write. Invalid/truncated frame input ends the parent and closes registered associations. Rust's `read_exact` maps a truncated read to `UnexpectedEof`; the outer loop treats that as EOF, then runs the same association cleanup. | `FUNCTIONAL_PARITY` | `generic_mux_udp_fragmented_frame_completes_without_more_input`; coalesced-session regression; `generic_mux_udp_malformed_parent_frame_releases_active_socket` |
+| `common/mux/server.go::handleStatusNew`, `handleStatusKeep`; `common/mux/session.go::SessionManager.Add`, `Remove`, `Session.Close` | `src/mux/packet_udp.rs::MuxUdpSessionManager::handle_new`, `close_current`, `terminate_session`; `src/mux/session.rs` UDP event branch | Go's ID map overwrites on `Add`; an old session later removes by ID, so reuse can race stale work against the new entry. Rust retires the prior session before replacement and checks a monotonically increasing generation before writing responses or removing entries. This intentionally rejects old queued responses instead of reproducing Go's ID-only race. | `PARTIAL` | `generic_mux_udp_duplicate_new_replaces_session_safely`; `generic_mux_udp_duplicate_id_discards_queued_stale_response` |
+| `common/mux/writer.go::writeMetaWithFrame`, `Writer.WriteMultiBuffer`; `proxy/freedom/freedom.go::PacketReader.ReadMultiBuffer`, `PacketWriter.WriteMultiBuffer` | `src/mux/packet_udp.rs::ensure_downlink_task`, response worker; `src/mux/encoder.rs::encode_mux_udp_datagram`; `src/mux/routed_udp.rs::recv_from`, `send_to` | Both preserve one UDP datagram per Mux data frame. Freedom responses use the datagram source as response destination metadata; multiple responses remain separate frames. The Rust generic response encoder now permits an empty datagram. The existing VLESS outbound packet writer skips zero-length packets in both implementations. | `EXACT_PARITY` | `generic_mux_udp_concurrent_associations_preserve_datagram_isolation`; `generic_mux_udp_multiple_async_downstream_responses`; `generic_mux_udp_zero_length_datagram_and_unknown_keep_are_consumed` |
+| `proxy/freedom/freedom.go::Handler.Process`, `requestDone`, `responseDone`; `proxy/blackhole/blackhole.go::Handler.Process`; `features/policy/default.go::ForLevel`, `features/policy/policy.go::SessionDefault` | `src/mux/packet_udp.rs::initialize_udp_session`, `start_session_workers`, idle worker; `src/mux/routed_udp.rs::RoutedUdpAssociation::idle_timeout`; `src/vless/policy.rs::connection_idle_timeout_for_level`; `src/vless/inbound.rs::mux_udp_idle_timeout_from_policy` | Xray Freedom uses the authenticated policy's `ConnectionIdle`: 300 seconds by default and 600 seconds for default level 1; explicit `policy.levels.*.connIdle` overrides it. Its copy hooks refresh activity on traffic. Xray Blackhole drains requests with a randomized 30–90 second inactivity timeout. Rust uses these same sources/ranges and refreshes on accepted/sent uplink and received/queued downlink. The one-second directional timers apply after a copy direction ends; Mux End closes the association. | `FUNCTIONAL_PARITY` | `generic_mux_udp_idle_timeout_refreshes_on_activity`; `generic_mux_udp_downlink_activity_refreshes_idle_timeout`; `generic_mux_udp_blackhole_timeout_matches_xray_random_range`; `connection_idle_timeout_uses_the_authenticated_policy_level` |
+| `app/dispatcher/stats.go::SizeStatWriter.WriteMultiBuffer`; `proxy/freedom/freedom.go::PacketWriter.WriteMultiBuffer`, `PacketReader.ReadMultiBuffer` | `src/mux/packet_udp.rs::forward_packet`, response worker; `src/stats/session.rs::StatsSession::record_uplink`, `record_downlink` | Both account payload bytes at the association's transfer boundary rather than adding a second count in the Mux parent writer. Rust counts accepted uplink payload once and downlink payload once when queued for the parent writer; active traffic updates counters without waiting for End. Empty datagrams add zero bytes. System-wide counter scope remains deferred to VLESS-4F.4. | `FUNCTIONAL_PARITY` | `generic_mux_udp_stats_count_payload_once_in_each_direction` |
+| `common/mux/server.go::NewServerWorker`, `monitor`, `run`; `common/mux/session.go::SessionManager.Close` | `src/mux/session.rs::handle_mux_cool_inbound_with_dns_and_trace`; `src/mux/packet_udp.rs::MuxUdpSessionManager::shutdown_all`, `Drop`, `abort_session_tasks` | Parent EOF and malformed input shut down all generic UDP sessions. Parent future cancellation drops the manager; its abort registry stops initializer, uplink, downlink, response, and idle tasks, then their owned sockets drop. Unlike Go's 60-second `ServerWorker.monitor` idle-parent close after an empty session manager, Rust leaves an otherwise open parent waiting for input; this affects only an empty parent after associations have ended, not association/socket cleanup. | `PARTIAL` | `generic_mux_udp_parent_eof_releases_active_socket`; `generic_mux_udp_parent_cancel_releases_socket`; `generic_mux_udp_malformed_parent_frame_releases_active_socket` |
+| `common/mux/server.go::handleStatusNew`, `handleStatusKeep`; synchronous `buf.Copy` to the dispatched link | `src/mux/packet_udp.rs::forward_packet`, per-session 64-item queues; `src/mux/state.rs::mux_response_channel`; `src/mux/session.rs` parent writer loop | Rust bounds uplink and downlink queues per association and serializes frames through one parent writer. A full association queue backpressures the parent frame reader instead of dropping datagrams; the sole parent writer can also delay all responses while blocked on the client stream. Go's synchronous copy into its pipe similarly propagates backpressure. Rust moves `Bytes` through the queues and slices received buffers without copying payload bytes. | `FUNCTIONAL_PARITY` | `generic_mux_udp_two_sessions_do_not_block_each_other`; concurrent independent-association and multiple-response regressions; existing `mux::perf_audit` Bytes tests |
+
+### Generic UDP association lifecycle and ownership
+
+1. `MuxFrameReader::read_frame` bounds metadata and reads only the current frame. The parsed option bit is retained separately from its `Bytes` payload.
+2. `handle_client_frame` registers a fresh `mux_id` generation before starting asynchronous route/socket setup. Duplicate New removes and shuts down the old generation before installing the replacement.
+3. `initialize_udp_session` resolves the route and owns the resulting Freedom socket, VLESS association, or Blackhole association. Uplink packets arriving during setup wait in the association's bounded queue.
+4. An absent New `OptionData` opens the association without sending. A present option sends exactly one datagram, including a zero-length datagram. Send or setup errors close that association and notify the parent with a generation-tagged End.
+5. Each Keep with data adds exactly one datagram. No-data Keep is ignored. Destination metadata overrides the Freedom target for that packet only; destinationless Keep reuses the New target.
+6. The downlink worker receives one datagram at a time and sends it to the response worker. Response frames preserve the source destination and datagram boundary, including empty Freedom datagrams.
+7. End removes the ID, aborts and joins all association workers, closes the routed socket, and discards queued stale responses. End payload is consumed by frame parsing and ignored.
+8. Freedom/VLESS associations expire after the effective `ConnectionIdle`; traffic refreshes the deadline in both directions. Blackhole uses the pinned randomized 30–90 second timeout and refreshes on uplink traffic.
+9. Outbound setup, send, receive, and response-channel errors terminate only the matching generation. Other associations on the same parent remain active.
+10. Parent EOF or malformed framing runs `shutdown_all`. Parent future cancellation runs `MuxUdpSessionManager::Drop`, aborting every registered task; socket rebinding tests confirm release before test/server teardown.
+
+All worker handles are tracked per session. A worker performing termination drops only its own JoinHandle to avoid awaiting itself, then exits after notifying the parent; sibling workers are aborted and awaited before the routed association is released. Parent drop aborts every registered task handle. A queued response or End from a replaced generation is discarded by the parent before it can affect the replacement.
+
+### Timeout and accounting findings
+
+The pinned Xray default policy is 300 seconds for `ConnectionIdle`, with level 1 defaulting to 600 seconds. Configured `connIdle` is applied by authenticated level. The previous Rust fallback returned 300 seconds for level 1; this was corrected. Xray's `UplinkOnly` and `DownlinkOnly` defaults are one second after one copy direction ends. Generic Mux End terminates the association and does not retain a separate half-open Mux session. Blackhole's timeout is independent of `ConnectionIdle` and is randomized from 30 through 90 seconds.
+
+Rust accounts uplink bytes once after the association queue accepts the datagram, matching the Xray `SizeStatWriter` boundary before outbound packet writing; downlink is accounted once when accepted by the response queue. Counters update while the association is active and do not require a deferred End flush. No system-wide counter redesign was made.
+
+### Before/after regressions
+
+Before lifecycle fixes, `cargo test --lib generic_mux_udp_ -- --nocapture` exited 101 with 15 passed and 3 failed: queued stale response after ID reuse, parent-cancellation socket release, and send-failure association removal. The focused send-failure test also exited 101. The idle-refresh test exited 101 because no expiration event was produced, and the initialization-failure test showed one failed association ending its sibling's parent loop.
+
+The new zero-length datagram assertion first exited 101 because no UDP datagram reached the loopback target. The no-OptionData Keep assertion exited 101 when its guard was temporarily removed, because Rust sent End where Xray ignores the frame. The policy-level test exited 101 before the level-1 fallback fix (`300s` versus `600s`). All corresponding regressions passed after correction.
+
+The first active-malformed-frame regression also exited 101 because it expected the relay future to return an error. Rust treats `UnexpectedEof` as parent EOF, runs the same cleanup path, and returns success; the regression was corrected to assert socket release and parent termination, which then passed.
+
+### Validation
+
+| Command | Exit | Result |
+|---|---:|---|
+| `cargo test --lib mux::` | 0 | 123 passed, 0 failed, 1 ignored; 1638 filtered out |
+| `cargo test --lib connection_idle_timeout_uses_the_authenticated_policy_level -- --nocapture` | 0 | 1 passed, 0 failed, 0 ignored |
+| `cargo fmt --all -- --check` | 0 | Passed |
+| `cargo check --workspace --all-targets` | 0 | Passed without warnings |
+| `cargo clippy --workspace --all-targets -- -D warnings` | 0 | Passed |
+| `git diff --check` | 0 | Passed after the completed report section |
+| Full workspace tests / official-client live suite | Not run | Deferred to VLESS-4F.3C.3 as requested |
+
+The Mux result is 14 passes above the supplied 109/0/1 baseline; no new tests
+were ignored. The sole ignored test is the pre-existing release-mode
+`mux_read_frame_benchmark_1kib` performance audit.
+
+### Changed files and remaining limitations
+
+This stage changed the generic association and parent event handling in
+`src/mux/packet_udp.rs`, `src/mux/session.rs`, `src/mux/state.rs`,
+`src/mux/routed_udp.rs`, and `src/mux/encoder.rs`; authenticated timeout
+plumbing in `src/mux/route_env.rs`, `src/vless/policy.rs`,
+`src/vless/inbound.rs`, `src/config/xray/raw.rs`, and
+`src/runtime/logical_inbound_auth.rs`; route-environment literals in
+`src/vless/reverse/bridge.rs`, `tests/unit/mux/packet_udp_reality_overflow.rs`,
+`tests/unit/mux/tcp.rs`, `tests/unit/mux/xudp.rs`, and
+`tests/unit/mux/xudp_reality_overflow.rs`; policy-structure call sites in
+`tests/unit/vless/inbound.rs` and `tests/unit/vless/inbound_read_vless_request_tests.rs`;
+and tests in `tests/unit/mux/packet_udp.rs` and `tests/unit/vless/policy.rs`.
+Existing worktree edits and `.DS_Store` were preserved.
+
+Known scoped limitation: Rust does not currently mirror Xray's empty-parent
+60-second idle shutdown after all Mux sessions have ended. Active generic UDP
+association timeout, End, EOF, malformed-parent cleanup, cancellation, and
+socket release are verified. No official-client live test or full workspace
+test was run. No commit or push was made.

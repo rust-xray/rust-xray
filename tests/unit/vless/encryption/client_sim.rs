@@ -51,6 +51,15 @@ pub fn build_native_x25519_client_hello(
     server_secret: &X25519SecretKey,
     rng: &mut TestHandshakeRng,
 ) -> (Vec<u8>, ClientHelloParts) {
+    build_native_x25519_client_hello_with_future_extension(config, server_secret, rng, &[])
+}
+
+pub fn build_native_x25519_client_hello_with_future_extension(
+    config: &Mlkem768X25519PlusConfig,
+    server_secret: &X25519SecretKey,
+    rng: &mut TestHandshakeRng,
+    extension: &[u8],
+) -> (Vec<u8>, ClientHelloParts) {
     let server_public = crate::vless::encryption::x25519_public_key(server_secret);
     let mut iv = [0u8; 16];
     rng.fill(&mut iv);
@@ -67,7 +76,7 @@ pub fn build_native_x25519_client_hello(
         let mut stream = CtrStream::new(server_public.as_bytes(), &iv);
         stream.apply_keystream(&mut relays);
     }
-    build_client_hello_with_relays(config, rng, &iv, &relays, nfs_key, true)
+    build_client_hello_with_relays(config, rng, &iv, &relays, nfs_key, true, extension)
 }
 
 /// ML-KEM-only NFS chain client hello (single static ML-KEM decapsulation key on server).
@@ -88,7 +97,7 @@ pub fn build_mlkem_only_client_hello(
         let mut stream = CtrStream::new(mlkem_public.as_slice(), &iv);
         stream.apply_keystream(&mut relays);
     }
-    build_client_hello_with_relays(config, rng, &iv, &relays, *shared.as_bytes(), true)
+    build_client_hello_with_relays(config, rng, &iv, &relays, *shared.as_bytes(), true, &[])
 }
 
 /// X25519 → ML-KEM mixed NFS chain client hello.
@@ -135,7 +144,15 @@ pub fn build_mixed_nfs_client_hello(
         stream.apply_keystream(&mut relays[64..64 + MLKEM768_CIPHERTEXT_LEN]);
     }
 
-    build_client_hello_with_relays(config, rng, &iv, &relays, *mlkem_shared.as_bytes(), true)
+    build_client_hello_with_relays(
+        config,
+        rng,
+        &iv,
+        &relays,
+        *mlkem_shared.as_bytes(),
+        true,
+        &[],
+    )
 }
 
 fn build_client_hello_with_relays(
@@ -145,9 +162,10 @@ fn build_client_hello_with_relays(
     relays: &[u8],
     nfs_key: [u8; 32],
     empty_padding: bool,
+    extension: &[u8],
 ) -> (Vec<u8>, ClientHelloParts) {
     let relays_len = relays.len();
-    let pfs_exchange_len = 18 + MLKEM768_ENCAPSULATION_KEY_LEN + 32 + 16;
+    let pfs_exchange_len = 18 + MLKEM768_ENCAPSULATION_KEY_LEN + 32 + extension.len() + 16;
     let padding_total = if empty_padding {
         34usize
     } else {
@@ -178,6 +196,7 @@ fn build_client_hello_with_relays(
     let mut client_pfs_public = Vec::with_capacity(MLKEM768_ENCAPSULATION_KEY_LEN + 32);
     client_pfs_public.extend_from_slice(&mlkem_ek);
     client_pfs_public.extend_from_slice(client_x25519_public.as_bytes());
+    client_pfs_public.extend_from_slice(extension);
 
     let pfs_start = 16 + relays_len;
     let len_cipher = nfs_aead

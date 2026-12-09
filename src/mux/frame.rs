@@ -6,6 +6,7 @@ use bytes::Bytes;
 use crate::vless::protocol::VlessDestination;
 
 pub(crate) const MUX_OPT_DATA: u8 = 0x01;
+pub(crate) const MUX_OPT_ERROR: u8 = 0x02;
 pub(crate) const MUX_STATUS_NEW: u8 = 0x01;
 pub(crate) const MUX_STATUS_KEEP: u8 = 0x02;
 pub(crate) const MUX_STATUS_END: u8 = 0x03;

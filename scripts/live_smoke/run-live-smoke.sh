@@ -169,6 +169,20 @@ write_summary() {
       "$([[ "${status}" == SKIP_UNSUPPORTED ]] && echo 1 || echo 0)"
   done
   printf '%-20s %5s %5s %9s %16s\n' "TOTAL" "${pass}" "${fail}" "${skip_env}" "${skip_unsupported}"
+  local aggregate_status
+  aggregate_status="$(python3 - "${SCRIPT_DIR}" "${SELECTED}" "${SUITE_NAMES[*]}" "${SUITE_RESULTS[*]}" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+from acceptance import aggregate
+
+selected, names, statuses = sys.argv[2:]
+required = []
+for suite in selected.split():
+    required.extend(("vless-encryption", "vless-encryption-0rtt") if suite == "vless-encryption" else (suite,))
+result = aggregate(required, dict(zip(names.split(), statuses.split())))
+print(result.status)
+PY
+  )"
   python3 - "${SUMMARY_JSON}" "$(git -C "${REPO_ROOT}" rev-parse HEAD)" "$(sha256 "${RUST_XRAY_BIN}")" "${XRAY_BIN}" "${SMOKE_STARTED_AT}" "${SUITE_NAMES[*]}" "${SUITE_RESULTS[*]}" "${SUITE_REASONS[*]}" <<'PY'
 import json, sys
 from datetime import datetime, timezone
@@ -188,12 +202,16 @@ with open(path, "w") as out:
     }, out, indent=2)
 PY
   echo "machine-readable report: ${SUMMARY_JSON}"
-  if [[ "${fail}" -eq 0 ]]; then
+  if [[ "${aggregate_status}" == "READY" ]]; then
     echo "FINAL STATUS: READY"
     return 0
   fi
   SMOKE_SUITE_FAIL=1
-  echo "FINAL STATUS: FAILED" >&2
+  if [[ "${aggregate_status}" == "FAILED" ]]; then
+    echo "FINAL STATUS: FAILED" >&2
+  else
+    echo "FINAL STATUS: NOT_READY (mandatory suite skipped)" >&2
+  fi
   return 1
 }
 

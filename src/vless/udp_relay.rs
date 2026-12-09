@@ -1,10 +1,10 @@
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
-use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
 use tracing::debug;
 
 use crate::reality::tls13::{
@@ -14,10 +14,11 @@ use crate::stats::StatsConnection;
 use crate::vless::udp_framing::{
     encode_vless_udp_packet, VlessUdpPacketDecoder, VLESS_UDP_MAX_PACKET_LEN,
 };
-use crate::vless::udp_session::VlessUdpRelayOptions;
+use crate::vless::udp_session::{
+    VlessUdpRelayOptions, DEFAULT_VLESS_UDP_CONNECTION_IDLE, DEFAULT_VLESS_UDP_UPLINK_ONLY,
+};
 
 const UDP_RELAY_READ_BUF: usize = 16 * 1024;
-const DOWNLINK_QUEUE_CAPACITY: usize = 64;
 
 /// Bidirectional VLESS UDP relay over a single reader/writer pair.
 pub async fn relay_vless_udp_split<R, W>(
@@ -127,171 +128,121 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let _stats = stats;
-    let downlink_grace = options.downlink_grace_after_uplink_eof;
-    let (downlink_tx, mut downlink_rx) = mpsc::channel(DOWNLINK_QUEUE_CAPACITY);
-    let mut decoder = VlessUdpPacketDecoder::new();
-    decoder.push(&initial_payload);
+    let activity = AtomicBool::new(false);
+    let mut uplink_bytes = 0;
+    let mut downlink_bytes = 0;
+    let has_downlink = !blackhole && (udp.is_some() || vless.is_some());
 
-    let mut uplink_bytes = 0u64;
-    let mut downlink_bytes = 0u64;
-    let mut read_buf = vec![0u8; UDP_RELAY_READ_BUF];
-    let mut uplink_open = true;
-    let mut uplink_eof = false;
-    let mut downlink_open = !blackhole && (udp.is_some() || vless.is_some());
+    // Keep both directions in the relay future. Cancellation and errors drop
+    // pending socket I/O along with the association.
+    {
+        let uplink = async {
+            let mut decoder = VlessUdpPacketDecoder::new();
+            decoder.push(&initial_payload);
+            let mut read_buf = vec![0; UDP_RELAY_READ_BUF];
 
-    let udp_for_recv = udp.clone();
-    let vless_for_recv = vless.clone();
-    let recv_task = if downlink_open {
-        Some(tokio::spawn(async move {
-            if let Some(association) = vless_for_recv {
-                loop {
-                    match association.recv().await {
-                        Ok(Some(payload)) => {
-                            if downlink_tx.send(Ok(Bytes::from(payload))).await.is_err() {
-                                break;
-                            }
-                        }
-                        Ok(None) => break,
-                        Err(err) => {
-                            let _ = downlink_tx.send(Err(err)).await;
-                            break;
-                        }
-                    }
-                }
-                return;
-            }
-            let socket = udp_for_recv.expect("udp socket");
-            let mut buf = vec![0u8; VLESS_UDP_MAX_PACKET_LEN];
             loop {
-                match socket.recv_from(&mut buf).await {
-                    Ok((len, _peer)) => {
-                        if len == 0 {
-                            continue;
-                        }
-                        if downlink_tx
-                            .send(Ok(Bytes::copy_from_slice(&buf[..len])))
-                            .await
-                            .is_err()
-                        {
-                            break;
+                // Drain coalesced request data before waiting for another read.
+                while let Some(packet) = decoder.next_packet()? {
+                    activity.store(true, Ordering::Relaxed);
+                    if let Some(stats) = stats {
+                        stats.record_uplink(packet.len() as u64);
+                    }
+                    if !blackhole {
+                        if let Some(association) = &vless {
+                            association.send(&packet).await?;
+                        } else if let (Some(socket), Some(addr)) = (&udp, target) {
+                            socket.send_to(&packet, addr).await?;
+                            debug!(packet_len = packet.len(), %addr, "VLESS UDP uplink datagram sent");
                         }
                     }
-                    Err(err) => {
-                        let _ = downlink_tx.send(Err(err)).await;
-                        break;
+                    uplink_bytes += packet.len() as u64;
+                }
+
+                let len = reader.read(&mut read_buf).await?;
+                if len == 0 {
+                    decoder.mark_eof();
+                    // Complete packets were already drained. Any remaining
+                    // bytes must be a truncated prefix or payload.
+                    decoder.next_packet()?;
+                    if let Some(association) = &vless {
+                        association.shutdown_uplink().await?;
+                    }
+                    return Ok::<(), std::io::Error>(());
+                }
+                decoder.push(&read_buf[..len]);
+            }
+        };
+        let downlink = async {
+            let mut buf = vec![0; VLESS_UDP_MAX_PACKET_LEN];
+            loop {
+                let packet;
+                let payload = if let Some(association) = &vless {
+                    let Some(received) = association.recv().await? else {
+                        return Ok::<(), std::io::Error>(());
+                    };
+                    packet = received;
+                    packet.as_slice()
+                } else {
+                    let socket = udp.as_ref().expect("downlink has a UDP socket");
+                    let (len, _) = socket.recv_from(&mut buf).await?;
+                    &buf[..len]
+                };
+                if payload.is_empty() {
+                    continue;
+                }
+
+                activity.store(true, Ordering::Relaxed);
+                if let Some(stats) = stats {
+                    stats.record_downlink(payload.len() as u64);
+                }
+                let framed = encode_vless_udp_packet(payload)?;
+                writer.write_all(&framed).await?;
+                writer.flush().await?;
+                downlink_bytes += payload.len() as u64;
+            }
+        };
+        tokio::pin!(uplink, downlink);
+
+        tokio::select! {
+            _ = wait_for_inactivity(&activity, DEFAULT_VLESS_UDP_CONNECTION_IDLE) => {}
+            result = &mut uplink => {
+                result?;
+                if has_downlink {
+                    activity.store(false, Ordering::Relaxed);
+                    tokio::select! {
+                        _ = wait_for_inactivity(&activity, options.downlink_grace_after_uplink_eof) => {}
+                        result = &mut downlink => result?,
                     }
                 }
             }
-        }))
-    } else {
-        None
-    };
-
-    let relay_result = async {
-        loop {
-            if !uplink_open && !downlink_open {
-                break;
-            }
-
-            tokio::select! {
-                read_result = async {
-                    if !uplink_open {
-                        std::future::pending::<std::io::Result<usize>>().await
-                    } else {
-                        reader.read(&mut read_buf).await
-                    }
-                }, if uplink_open => {
-                    match read_result {
-                        Ok(0) => {
-                            uplink_open = false;
-                            uplink_eof = true;
-                            decoder.mark_eof();
-                            if let Some(association) = vless.as_ref() {
-                                association.shutdown_uplink().await?;
-                            }
-                            while let Some(packet) = decoder.next_packet()? {
-                                if !blackhole {
-                                    if let Some(association) = vless.as_ref() {
-                                        association.send(&packet).await?;
-                                        uplink_bytes += packet.len() as u64;
-                                    } else if let (Some(socket), Some(addr)) = (udp.as_ref(), target) {
-                                        socket.send_to(&packet, addr).await?;
-                                        uplink_bytes += packet.len() as u64;
-                                    }
-                                } else {
-                                    uplink_bytes += packet.len() as u64;
-                                }
-                            }
-                        }
-                        Ok(n) => {
-                            decoder.push(&read_buf[..n]);
-                            while let Some(packet) = decoder.next_packet()? {
-                                if blackhole {
-                                    uplink_bytes += packet.len() as u64;
-                                    continue;
-                                }
-                                if let Some(association) = vless.as_ref() {
-                                    association.send(&packet).await?;
-                                    uplink_bytes += packet.len() as u64;
-                                    continue;
-                                }
-                                let (Some(socket), Some(addr)) = (udp.as_ref(), target) else {
-                                    continue;
-                                };
-                                socket.send_to(&packet, addr).await?;
-                                uplink_bytes += packet.len() as u64;
-                            }
-                        }
-                        Err(err) => return Err(err),
-                    }
-                }
-                packet = async {
-                    if uplink_eof {
-                        tokio::time::timeout(downlink_grace, downlink_rx.recv())
-                            .await
-                            .unwrap_or_default()
-                    } else {
-                        downlink_rx.recv().await
-                    }
-                }, if downlink_open => {
-                    match packet {
-                        Some(Ok(payload)) => {
-                            let framed = encode_vless_udp_packet(&payload)?;
-                            if framed.is_empty() {
-                                continue;
-                            }
-                            writer.write_all(&framed).await?;
-                            writer.flush().await?;
-                            downlink_bytes += payload.len() as u64;
-                        }
-                        Some(Err(err)) => return Err(err),
-                        None => {
-                            downlink_open = false;
-                        }
-                    }
+            result = &mut downlink, if has_downlink => {
+                result?;
+                activity.store(false, Ordering::Relaxed);
+                tokio::select! {
+                    _ = wait_for_inactivity(&activity, DEFAULT_VLESS_UDP_UPLINK_ONLY) => {}
+                    result = &mut uplink => result?,
                 }
             }
         }
-
-        Ok((uplink_bytes, downlink_bytes))
-    }
-    .await;
-
-    if let Some(task) = recv_task {
-        task.abort();
-        let _ = task.await;
     }
 
-    relay_result.map(|(uplink, downlink)| {
-        debug!(
-            uplink_bytes = uplink,
-            downlink_bytes = downlink,
-            blackhole,
-            "vless udp relay completed"
-        );
-        (uplink, downlink)
-    })
+    debug!(
+        uplink_bytes,
+        downlink_bytes, blackhole, "vless udp relay completed"
+    );
+    Ok((uplink_bytes, downlink_bytes))
+}
+
+async fn wait_for_inactivity(activity: &AtomicBool, interval: Duration) {
+    // Xray's ActivityTimer checks periodically and consumes one activity flag
+    // per interval. A change of direction starts a fresh interval.
+    loop {
+        tokio::time::sleep(interval).await;
+        if !activity.swap(false, Ordering::Relaxed) {
+            return;
+        }
+    }
 }
 
 pub async fn relay_vless_udp_bidirectional<S>(

@@ -17,12 +17,38 @@ pub(crate) fn mux_response_channel() -> (MuxOutTx, mpsc::Receiver<MuxFrameAction
 pub(crate) struct MuxFrameActions {
     pub frames: Vec<Vec<u8>>,
     pub dns_latency_trace: Option<MuxUdpDnsLatencyTrace>,
+    pub ignore_write_error: bool,
+    pub mux_udp_event: Option<MuxUdpEvent>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MuxUdpEvent {
+    Response {
+        mux_id: u16,
+        generation: u64,
+    },
+    End {
+        mux_id: u16,
+        generation: u64,
+        error: bool,
+    },
 }
 
 pub(crate) fn mux_actions(frames: Vec<Vec<u8>>) -> MuxFrameActions {
     MuxFrameActions {
         frames,
         dns_latency_trace: None,
+        ignore_write_error: false,
+        mux_udp_event: None,
+    }
+}
+
+pub(crate) fn mux_terminal_actions(frames: Vec<Vec<u8>>) -> MuxFrameActions {
+    MuxFrameActions {
+        frames,
+        dns_latency_trace: None,
+        ignore_write_error: true,
+        mux_udp_event: None,
     }
 }
 
@@ -38,6 +64,34 @@ pub(crate) fn mux_dns_actions(
     MuxFrameActions {
         frames,
         dns_latency_trace: Some(trace),
+        ignore_write_error: false,
+        mux_udp_event: None,
+    }
+}
+
+pub(crate) fn mux_udp_response_actions(
+    mux_id: u16,
+    generation: u64,
+    frames: Vec<Vec<u8>>,
+) -> MuxFrameActions {
+    MuxFrameActions {
+        frames,
+        dns_latency_trace: None,
+        ignore_write_error: false,
+        mux_udp_event: Some(MuxUdpEvent::Response { mux_id, generation }),
+    }
+}
+
+pub(crate) fn mux_udp_end_actions(mux_id: u16, generation: u64, error: bool) -> MuxFrameActions {
+    MuxFrameActions {
+        frames: Vec::new(),
+        dns_latency_trace: None,
+        ignore_write_error: true,
+        mux_udp_event: Some(MuxUdpEvent::End {
+            mux_id,
+            generation,
+            error,
+        }),
     }
 }
 

@@ -125,6 +125,44 @@ fn read_vless_request_reads_incrementally() {
 }
 
 #[test]
+fn fragmented_addons_preserve_coalesced_payload_for_protobuf_decode() {
+    let addons = [0x0a, 4, b't', b'e', b's', b't'];
+    let mut request = build_vless_request_bytes(&addons, 0x01, 443, &[0x01, 127, 0, 0, 1]);
+    request.extend_from_slice(b"application-payload");
+    let header_len = request.len() - b"application-payload".len();
+    let split = header_len - 2;
+    let mut chunks: Vec<Vec<u8>> = request[..split].chunks(3).map(<[u8]>::to_vec).collect();
+    chunks.push(request[split..].to_vec());
+    let mut reader = ChunkedReader { chunks, index: 0 };
+
+    let inbound = expect_request(block_on(read_vless_request(&mut reader)).unwrap());
+    let decoded = decode_vless_request_addons(&inbound.request.additional_info).unwrap();
+    assert_eq!(decoded.flow, "test");
+    assert_eq!(inbound.initial_payload, b"application-payload");
+}
+
+#[test]
+fn fragmented_malformed_addons_remain_an_error_with_payload_buffered() {
+    let malformed = [0x0a, 3, b'x'];
+    let mut request = build_vless_request_bytes(&malformed, 0x01, 443, &[0x01, 127, 0, 0, 1]);
+    request.extend_from_slice(b"application-payload");
+    let header_len = request.len() - b"application-payload".len();
+    let split = header_len - 2;
+    let mut chunks: Vec<Vec<u8>> = request[..split].chunks(2).map(<[u8]>::to_vec).collect();
+    chunks.push(request[split..].to_vec());
+    let mut reader = ChunkedReader { chunks, index: 0 };
+
+    let inbound = expect_request(block_on(read_vless_request(&mut reader)).unwrap());
+    assert_eq!(inbound.initial_payload, b"application-payload");
+    assert_eq!(
+        decode_vless_request_addons(&inbound.request.additional_info)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidData
+    );
+}
+
+#[test]
 fn read_vless_request_clean_eof_before_any_bytes_is_closed_before_request() {
     let mut reader = EofReader;
     let read = block_on(read_vless_request(&mut reader)).unwrap();
@@ -222,6 +260,7 @@ impl AsyncRead for StalledReader {
 async fn read_vless_request_handshake_timeout_on_stalled_header() {
     let policy = VlessInboundPolicy {
         handshake_timeout: Duration::from_millis(50),
+        ..VlessInboundPolicy::default()
     };
     let mut reader = StalledReader;
     let err = read_vless_request_with_policy(&mut reader, policy)
@@ -236,6 +275,7 @@ async fn read_vless_request_completes_before_handshake_deadline() {
     let mut cursor = std::io::Cursor::new(data);
     let policy = VlessInboundPolicy {
         handshake_timeout: Duration::from_secs(2),
+        ..VlessInboundPolicy::default()
     };
     let read = read_vless_request_with_policy(&mut cursor, policy)
         .await

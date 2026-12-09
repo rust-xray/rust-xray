@@ -56,9 +56,12 @@ a broad parity claim.
 
 ## UDP, Mux, and XUDP
 
-Native VLESS UDP maintains the framed association until uplink EOF and permits a
-bounded downlink grace period for late packets. Generic Mux UDP uses persistent
-associations and routes each opening destination through the runtime router.
+Native VLESS UDP uses the Xray Freedom default 300-second activity window and
+switches to a one-second downlink activity window after uplink EOF. The
+`RUST_XRAY_VLESS_UDP_DOWNLINK_GRACE_MS` override remains available. Native UDP
+tracks payload bytes during the relay and releases the association on timeout,
+cancellation, or error. Generic Mux UDP uses persistent associations and routes
+each opening destination through the runtime router.
 
 XUDP tracks associations by GlobalID, permits cross-parent reattach, accepts a
 destination-less `Keep` for an attached association, rebuilds a broken outbound,

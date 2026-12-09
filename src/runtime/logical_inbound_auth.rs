@@ -222,7 +222,7 @@ impl VlessInboundAuthContext {
     }
 
     pub fn vless_policy(&self) -> VlessInboundPolicy {
-        self.vless_policy
+        self.vless_policy.clone()
     }
 
     pub fn auth_set(&self) -> &Arc<LogicalInboundAuthSet> {

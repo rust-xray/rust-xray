@@ -58,7 +58,7 @@ impl MuxFrameReader {
             let mut data_len = [0u8; 2];
             reader.read_exact(&mut data_len).await?;
             let data_len = u16::from_be_bytes(data_len) as usize;
-            if data_len == 0 || data_len > MAX_MUX_DATA_LEN {
+            if data_len > MAX_MUX_DATA_LEN {
                 return Err(Error::new(
                     ErrorKind::InvalidData,
                     format!("invalid mux data length: {data_len}"),
@@ -171,10 +171,7 @@ fn parse_mux_payload_bytes(extra: &Bytes) -> std::io::Result<Bytes> {
     }
     let len = u16::from_be_bytes([extra[0], extra[1]]) as usize;
     if len == 0 {
-        return Err(Error::new(
-            ErrorKind::InvalidData,
-            "mux data length must not be zero",
-        ));
+        return Ok(Bytes::new());
     }
     if extra.len() < len + 2 {
         return Err(Error::new(
@@ -194,10 +191,7 @@ fn parse_mux_payload_copy(extra: &[u8]) -> std::io::Result<Bytes> {
     }
     let len = u16::from_be_bytes([extra[0], extra[1]]) as usize;
     if len == 0 {
-        return Err(Error::new(
-            ErrorKind::InvalidData,
-            "mux data length must not be zero",
-        ));
+        return Ok(Bytes::new());
     }
     if extra.len() < len + 2 {
         return Err(Error::new(

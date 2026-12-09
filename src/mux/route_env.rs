@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
@@ -18,6 +19,8 @@ pub struct MuxRouteEnv {
     pub sniffing_enabled: bool,
     /// When true, Vision+Mux accepts only UDP child substreams.
     pub vision_mux_udp_only: bool,
+    /// Xray `policy.levels.<level>.connIdle` for generic Mux UDP associations.
+    pub udp_idle_timeout: Duration,
     pub stats: Option<StatsSession>,
     pub xudp: Arc<XudpManager>,
     /// Test-only counter incremented on each routed Mux UDP dispatch.

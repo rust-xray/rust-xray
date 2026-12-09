@@ -142,3 +142,27 @@ fn first_packet_remains_valid_while_decoder_consumes_second() {
     assert_eq!(second.as_ref(), b"second");
     assert_eq!(first.as_ref(), b"first");
 }
+
+#[test]
+fn maximum_frame_stays_bounded_across_fragmented_reads() {
+    let payload = vec![0xA5; VLESS_UDP_MAX_PACKET_LEN];
+    let mut wire = encode_vless_udp_packet(&payload).unwrap();
+    wire.extend(encode_vless_udp_packet(b"next").unwrap());
+    wire.push(0xFF); // truncated next prefix
+    let mut decoder = VlessUdpPacketDecoder::new();
+
+    for chunk in wire[..wire.len() - 10].chunks(1471) {
+        decoder.push(chunk);
+        assert!(decoder.next_packet().unwrap().is_none());
+        assert!(decoder.buffered_len() < VLESS_UDP_MAX_PACKET_LEN + 2);
+    }
+    decoder.push(&wire[wire.len() - 10..]);
+    assert_eq!(decoder.next_packet().unwrap().unwrap().as_ref(), payload);
+    assert_eq!(decoder.next_packet().unwrap().unwrap().as_ref(), b"next");
+    assert_eq!(decoder.buffered_len(), 1);
+    decoder.mark_eof();
+    assert_eq!(
+        decoder.next_packet(),
+        Err(VlessUdpFramingError::UnexpectedEof)
+    );
+}

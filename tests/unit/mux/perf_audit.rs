@@ -58,6 +58,7 @@ fn perf_audit_tcp_downlink_event_uses_bytes() {
     match event {
         TcpDownlinkEvent::Data(bytes) => assert_eq!(bytes, payload),
         TcpDownlinkEvent::Eof => panic!("expected data"),
+        TcpDownlinkEvent::Error => panic!("expected data"),
     }
 }
 

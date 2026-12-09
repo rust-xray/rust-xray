@@ -10,7 +10,7 @@ import threading
 import time
 
 
-def _serve_echo(host: str, port: int, stop: threading.Event) -> None:
+def _serve_echo(host: str, port: int, stop: threading.Event, trace: bool = False) -> None:
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     sock.bind((host, port))
@@ -20,6 +20,8 @@ def _serve_echo(host: str, port: int, stop: threading.Event) -> None:
             data, addr = sock.recvfrom(65535)
         except TimeoutError:
             continue
+        if trace:
+            print(f"udp-echo received bytes={len(data)} peer={addr[0]}:{addr[1]}", flush=True)
         sock.sendto(data, addr)
     sock.close()
 
@@ -112,12 +114,15 @@ def main() -> int:
     parser.add_argument("--dns-port", type=int, default=37053)
     parser.add_argument("--stun-port", type=int, default=37047)
     parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--trace-echo", action="store_true")
     args = parser.parse_args()
 
     stop = threading.Event()
     threads = [
         threading.Thread(
-            target=_serve_echo, args=(args.host, args.echo_port, stop), daemon=True
+            target=_serve_echo,
+            args=(args.host, args.echo_port, stop, args.trace_echo),
+            daemon=True,
         ),
         threading.Thread(
             target=_serve_multi_response,

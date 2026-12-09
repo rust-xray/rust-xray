@@ -3,7 +3,7 @@ use std::net::IpAddr;
 
 use crate::mux::frame::{
     MuxNetwork, MuxOption, MuxStatus, ENV_MUX_UDP_SEND_CLOSE_AFTER_RESPONSE, MAX_MUX_DATA_LEN,
-    MUX_NETWORK_TCP, MUX_NETWORK_UDP, MUX_OPT_DATA, MUX_STATUS_KEEP,
+    MUX_NETWORK_TCP, MUX_NETWORK_UDP, MUX_OPT_DATA, MUX_OPT_ERROR, MUX_STATUS_KEEP,
 };
 use crate::vless::protocol::VlessDestination;
 
@@ -16,15 +16,43 @@ pub fn encode_mux_udp_packet(
     destination: &VlessDestination,
     data: &[u8],
 ) -> std::io::Result<Vec<u8>> {
+    if data.is_empty() || data.len() > MAX_MUX_DATA_LEN {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            format!("invalid mux data length: {}", data.len()),
+        ));
+    }
+    encode_mux_frame_with_destination(MuxNetwork::Udp, MUX_STATUS_KEEP, id, destination, data)
+}
+
+pub(crate) fn encode_mux_udp_datagram(
+    id: u16,
+    destination: &VlessDestination,
+    data: &[u8],
+) -> std::io::Result<Vec<u8>> {
+    if data.len() > MAX_MUX_DATA_LEN {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            format!("invalid mux data length: {}", data.len()),
+        ));
+    }
     encode_mux_frame_with_destination(MuxNetwork::Udp, MUX_STATUS_KEEP, id, destination, data)
 }
 
 pub fn encode_mux_end(id: u16) -> Vec<u8> {
+    encode_mux_end_with_option(id, MuxOption { has_data: false }.as_wire())
+}
+
+pub(crate) fn encode_mux_end_with_error(id: u16) -> Vec<u8> {
+    encode_mux_end_with_option(id, MUX_OPT_ERROR)
+}
+
+fn encode_mux_end_with_option(id: u16, option: u8) -> Vec<u8> {
     let metadata = [
         id.to_be_bytes()[0],
         id.to_be_bytes()[1],
         MuxStatus::End.as_wire(),
-        MuxOption { has_data: false }.as_wire(),
+        option,
     ];
     let mut frame = Vec::with_capacity(6);
     frame.extend_from_slice(&(metadata.len() as u16).to_be_bytes());
@@ -60,7 +88,7 @@ fn encode_mux_frame_with_destination(
     destination: &VlessDestination,
     data: &[u8],
 ) -> std::io::Result<Vec<u8>> {
-    if data.is_empty() || data.len() > MAX_MUX_DATA_LEN {
+    if data.len() > MAX_MUX_DATA_LEN {
         return Err(Error::new(
             ErrorKind::InvalidInput,
             format!("invalid mux data length: {}", data.len()),

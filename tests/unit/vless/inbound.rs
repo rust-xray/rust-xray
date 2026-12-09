@@ -233,6 +233,7 @@ async fn mux_route_environment_keeps_authenticated_connection_stats() {
         Some(&stats),
         &RouteSocketMeta::default(),
         false,
+        std::time::Duration::from_secs(300),
     )
     .expect("mux route env");
 
@@ -273,7 +274,7 @@ fn flow_matching_selects_user_by_uuid_not_first() {
 
     let auth_b = authenticate_vless_client(&request_b, &users).expect("user B auth");
     validate_vless_flow_for_command(
-        parse_vless_request_flow(&request_b.additional_info).as_deref(),
+        crate::vless::vision::parse_vless_request_flow(&request_b.additional_info).as_deref(),
         auth_b.flow.as_deref(),
         request_b.command,
         &[],
@@ -284,7 +285,7 @@ fn flow_matching_selects_user_by_uuid_not_first() {
     request_a.additional_info = vision_addons;
     let auth_a = authenticate_vless_client(&request_a, &users).expect("user A auth");
     let err = validate_vless_flow_for_command(
-        parse_vless_request_flow(&request_a.additional_info).as_deref(),
+        crate::vless::vision::parse_vless_request_flow(&request_a.additional_info).as_deref(),
         auth_a.flow.as_deref(),
         request_a.command,
         &[],

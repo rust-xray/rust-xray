@@ -1,50 +1,91 @@
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
+use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, Mutex, Notify};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use tracing::{debug, warn};
 
-use crate::mux::encoder::encode_mux_udp_packet;
+use crate::mux::encoder::encode_mux_udp_datagram;
 use crate::mux::frame::XUDP_MAX_PACKET_LEN;
 use crate::mux::payload::UdpPacket;
 use crate::mux::route_env::MuxRouteEnv;
 use crate::mux::routed_udp::{RoutedUdpAssociation, MUX_UDP_ASSOCIATION_QUEUE_CAPACITY};
-use crate::mux::state::{mux_actions, MuxFrameActions, MuxOutTx};
+use crate::mux::state::{
+    mux_actions, mux_udp_end_actions, mux_udp_response_actions, MuxFrameActions, MuxOutTx,
+};
 use crate::stats::StatsSession;
 use crate::vless::protocol::VlessDestination;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MuxUdpSessionStatus {
+    Initializing,
     Active,
     Closing,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SessionTaskKind {
+    Initializer,
+    Uplink,
+    Downlink,
+    Response,
+    Idle,
+}
+
 struct MuxUdpSession {
     mux_id: u16,
+    generation: u64,
     status: Mutex<MuxUdpSessionStatus>,
     outbound: Mutex<Option<RoutedUdpAssociation>>,
     uplink_tx: Mutex<mpsc::Sender<UdpPacket>>,
     downlink_tx: Mutex<mpsc::Sender<(VlessDestination, Bytes)>>,
-    tasks: Mutex<SessionTaskHandles>,
+    tasks: StdMutex<SessionTaskHandles>,
+    sessions: Weak<Mutex<HashMap<u16, Arc<MuxUdpSession>>>>,
+    idle_timeout: StdMutex<Duration>,
+    last_activity: StdMutex<Instant>,
+    activity: Notify,
+    response_events: MuxOutTx,
+    task_aborts: Weak<StdMutex<HashMap<u64, Vec<tokio::task::AbortHandle>>>>,
     stats: Option<StatsSession>,
 }
 
 struct SessionTaskHandles {
+    initializer: Option<JoinHandle<()>>,
     uplink: Option<JoinHandle<()>>,
     downlink: Option<JoinHandle<()>>,
     response: Option<JoinHandle<()>>,
+    idle: Option<JoinHandle<()>>,
 }
 
 pub struct MuxUdpSessionManager {
-    sessions: Mutex<HashMap<u16, Arc<MuxUdpSession>>>,
+    sessions: Arc<Mutex<HashMap<u16, Arc<MuxUdpSession>>>>,
+    task_aborts: Arc<StdMutex<HashMap<u64, Vec<tokio::task::AbortHandle>>>>,
+    next_generation: AtomicU64,
+    idle_timeout: Duration,
 }
+
+const MUX_UDP_CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 impl MuxUdpSessionManager {
     pub fn new() -> Self {
         Self {
-            sessions: Mutex::new(HashMap::new()),
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            task_aborts: Arc::new(StdMutex::new(HashMap::new())),
+            next_generation: AtomicU64::new(1),
+            idle_timeout: MUX_UDP_CONNECTION_IDLE_TIMEOUT,
+        }
+    }
+
+    pub(crate) fn with_idle_timeout(idle_timeout: Duration) -> Self {
+        Self {
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            task_aborts: Arc::new(StdMutex::new(HashMap::new())),
+            next_generation: AtomicU64::new(1),
+            idle_timeout,
         }
     }
 
@@ -54,24 +95,33 @@ impl MuxUdpSessionManager {
         drop(rx);
         *session.downlink_tx.lock().await = tx;
         abort_session_tasks(session).await;
+        session.outbound.lock().await.take();
+        unregister_session_tasks(session);
     }
 
     pub async fn handle_new(
         &self,
         mux_id: u16,
         destination: VlessDestination,
-        packet: Bytes,
+        packet: Option<Bytes>,
         route_env: Option<&MuxRouteEnv>,
         udp_tx: MuxOutTx,
     ) -> std::io::Result<MuxFrameActions> {
-        if packet.len() > XUDP_MAX_PACKET_LEN {
+        if packet
+            .as_ref()
+            .is_some_and(|packet| packet.len() > XUDP_MAX_PACKET_LEN)
+        {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                format!("mux udp packet too large: {}", packet.len()),
+                format!(
+                    "mux udp packet too large: {}",
+                    packet.as_ref().map_or(0, Bytes::len)
+                ),
             ));
         }
 
-        if let Some(replaced) = self.sessions.lock().await.remove(&mux_id) {
+        let replaced = { self.sessions.lock().await.remove(&mux_id) };
+        if let Some(replaced) = replaced {
             // Extract while holding the map lock, then stop workers after releasing it. Task
             // shutdown can await, and keeping the shared session map locked across that work
             // would stall unrelated UDP associations.
@@ -81,27 +131,64 @@ impl MuxUdpSessionManager {
 
         let (uplink_tx, uplink_rx) = mpsc::channel(MUX_UDP_ASSOCIATION_QUEUE_CAPACITY);
         let (downlink_tx, downlink_rx) = mpsc::channel(MUX_UDP_ASSOCIATION_QUEUE_CAPACITY);
+        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
         let session = Arc::new(MuxUdpSession {
             mux_id,
-            status: Mutex::new(MuxUdpSessionStatus::Active),
+            generation,
+            status: Mutex::new(MuxUdpSessionStatus::Initializing),
             outbound: Mutex::new(None),
             uplink_tx: Mutex::new(uplink_tx),
             downlink_tx: Mutex::new(downlink_tx),
-            tasks: Mutex::new(SessionTaskHandles {
+            tasks: StdMutex::new(SessionTaskHandles {
+                initializer: None,
                 uplink: None,
                 downlink: None,
                 response: None,
+                idle: None,
             }),
+            sessions: Arc::downgrade(&self.sessions),
+            idle_timeout: StdMutex::new(self.idle_timeout),
+            last_activity: StdMutex::new(Instant::now()),
+            activity: Notify::new(),
+            response_events: udp_tx.clone(),
+            task_aborts: Arc::downgrade(&self.task_aborts),
             stats: route_env.and_then(|env| env.stats.clone()),
         });
-        self.create_outbound(&session, &destination, route_env)
-            .await?;
-        start_session_workers(&session, uplink_rx, downlink_rx, udp_tx).await;
-        if !packet.is_empty() {
-            forward_packet(&session, Some(&destination), packet).await;
+        self.sessions
+            .lock()
+            .await
+            .insert(mux_id, Arc::clone(&session));
+        let initialize_session = Arc::clone(&session);
+        let setup_destination = destination.clone();
+        let route_env = route_env.cloned();
+        let initializer = tokio::spawn(async move {
+            initialize_udp_session(
+                initialize_session,
+                setup_destination,
+                route_env,
+                uplink_rx,
+                downlink_rx,
+                udp_tx,
+            )
+            .await;
+        });
+        {
+            let mut tasks = session
+                .tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            tasks.initializer = Some(initializer);
+            register_session_tasks(&session, tasks.initializer.iter());
         }
-        self.sessions.lock().await.insert(mux_id, session);
-        debug!(mux_id, "generic mux udp session active");
+        if let Some(packet) = packet {
+            if !forward_packet(&session, Some(&destination), packet).await {
+                self.close_session(mux_id).await;
+                return Ok(mux_actions(vec![crate::mux::encoder::encode_mux_end(
+                    mux_id,
+                )]));
+            }
+        }
+        debug!(mux_id, "generic mux udp session initialization started");
         Ok(mux_actions(Vec::new()))
     }
 
@@ -109,12 +196,18 @@ impl MuxUdpSessionManager {
         &self,
         mux_id: u16,
         destination: Option<&VlessDestination>,
-        packet: Bytes,
+        packet: Option<Bytes>,
     ) -> std::io::Result<bool> {
-        if packet.len() > XUDP_MAX_PACKET_LEN {
+        if packet
+            .as_ref()
+            .is_some_and(|packet| packet.len() > XUDP_MAX_PACKET_LEN)
+        {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                format!("mux udp packet too large: {}", packet.len()),
+                format!(
+                    "mux udp packet too large: {}",
+                    packet.as_ref().map_or(0, Bytes::len)
+                ),
             ));
         }
         let session = {
@@ -124,10 +217,10 @@ impl MuxUdpSessionManager {
         let Some(session) = session else {
             return Ok(false);
         };
-        if *session.status.lock().await != MuxUdpSessionStatus::Active {
+        if *session.status.lock().await == MuxUdpSessionStatus::Closing {
             return Ok(false);
         }
-        if !packet.is_empty() {
+        if let Some(packet) = packet {
             debug!(
                 path = "mux_udp",
                 mux_id,
@@ -135,13 +228,43 @@ impl MuxUdpSessionManager {
                 packet_len = packet.len(),
                 "mux keep routed to existing generic udp association"
             );
-            forward_packet(&session, destination, packet).await;
+            if !forward_packet(&session, destination, packet).await {
+                return Ok(false);
+            }
         }
         Ok(true)
     }
 
     pub(crate) async fn contains_session(&self, mux_id: u16) -> bool {
         self.sessions.lock().await.contains_key(&mux_id)
+    }
+
+    pub(crate) async fn is_current(&self, mux_id: u16, generation: u64) -> bool {
+        self.sessions
+            .lock()
+            .await
+            .get(&mux_id)
+            .is_some_and(|session| session.generation == generation)
+    }
+
+    pub(crate) async fn close_current(&self, mux_id: u16, generation: u64) -> bool {
+        let session = {
+            let mut map = self.sessions.lock().await;
+            if map
+                .get(&mux_id)
+                .is_some_and(|session| session.generation == generation)
+            {
+                map.remove(&mux_id)
+            } else {
+                None
+            }
+        };
+        let Some(session) = session else {
+            return false;
+        };
+        Self::shutdown_session(&session).await;
+        debug!(mux_id, generation, "generic mux udp session ended");
+        true
     }
 
     pub async fn handle_end(&self, mux_id: u16) -> bool {
@@ -167,20 +290,64 @@ impl MuxUdpSessionManager {
         debug!(mux_id, "generic mux udp session closed");
         true
     }
+}
 
-    async fn create_outbound(
-        &self,
-        session: &Arc<MuxUdpSession>,
-        destination: &VlessDestination,
-        route_env: Option<&MuxRouteEnv>,
-    ) -> std::io::Result<()> {
-        let outbound = RoutedUdpAssociation::connect(destination, route_env).await?;
-        let spawn_downlink = outbound.has_downlink();
-        *session.outbound.lock().await = Some(outbound);
-        if spawn_downlink {
-            ensure_downlink_task(session).await;
+impl Drop for MuxUdpSessionManager {
+    fn drop(&mut self) {
+        if let Ok(mut sessions) = self.sessions.try_lock() {
+            for session in sessions.values() {
+                abort_session_tasks_now(session);
+            }
+            sessions.clear();
         }
-        Ok(())
+        let mut task_aborts = self
+            .task_aborts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for handle in task_aborts.values().flatten() {
+            handle.abort();
+        }
+        task_aborts.clear();
+    }
+}
+
+async fn initialize_udp_session(
+    session: Arc<MuxUdpSession>,
+    destination: VlessDestination,
+    route_env: Option<MuxRouteEnv>,
+    uplink_rx: mpsc::Receiver<UdpPacket>,
+    downlink_rx: mpsc::Receiver<(VlessDestination, Bytes)>,
+    udp_tx: MuxOutTx,
+) {
+    let outbound = match RoutedUdpAssociation::connect(&destination, route_env.as_ref()).await {
+        Ok(outbound) => outbound,
+        Err(err) => {
+            warn!(
+                mux_id = session.mux_id,
+                destination = %crate::outbound::freedom::format_vless_destination(&destination),
+                error = %err,
+                "generic mux udp association initialization failed"
+            );
+            terminate_session(&session, SessionTaskKind::Initializer, true).await;
+            return;
+        }
+    };
+    let has_downlink = outbound.has_downlink();
+    session.set_idle_timeout(outbound.idle_timeout(session.idle_timeout()));
+    {
+        let mut status = session.status.lock().await;
+        if *status == MuxUdpSessionStatus::Closing {
+            return;
+        }
+        *session.outbound.lock().await = Some(outbound);
+        *status = MuxUdpSessionStatus::Active;
+    }
+    if let Ok(mut last_activity) = session.last_activity.lock() {
+        *last_activity = Instant::now();
+    }
+    start_session_workers(&session, uplink_rx, downlink_rx, udp_tx);
+    if has_downlink {
+        ensure_downlink_task(&session).await;
     }
 }
 
@@ -188,20 +355,56 @@ async fn forward_packet(
     session: &Arc<MuxUdpSession>,
     destination: Option<&VlessDestination>,
     packet: Bytes,
-) {
-    session
-        .uplink_tx
-        .lock()
-        .await
+) -> bool {
+    let payload_len = packet.len();
+    let tx = session.uplink_tx.lock().await.clone();
+    if tx
         .send(UdpPacket {
             destination: destination.cloned(),
             payload: packet,
         })
         .await
-        .ok();
+        .is_err()
+    {
+        return false;
+    }
+    session.record_activity();
+    if let Some(stats) = session.stats.as_ref() {
+        stats.record_uplink(payload_len as u64);
+    }
+    true
 }
 
-async fn start_session_workers(
+impl MuxUdpSession {
+    fn idle_timeout(&self) -> Duration {
+        *self
+            .idle_timeout
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn set_idle_timeout(&self, timeout: Duration) {
+        if let Ok(mut idle_timeout) = self.idle_timeout.lock() {
+            *idle_timeout = timeout;
+        }
+    }
+
+    fn record_activity(&self) {
+        if let Ok(mut last_activity) = self.last_activity.lock() {
+            *last_activity = Instant::now();
+        }
+        self.activity.notify_one();
+    }
+
+    fn last_activity(&self) -> Instant {
+        *self
+            .last_activity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+fn start_session_workers(
     session: &Arc<MuxUdpSession>,
     mut uplink_rx: mpsc::Receiver<UdpPacket>,
     mut downlink_rx: mpsc::Receiver<(VlessDestination, Bytes)>,
@@ -221,19 +424,16 @@ async fn start_session_workers(
                 .send_to(packet.destination.as_ref(), &packet.payload)
                 .await
             {
-                Ok(()) => {
-                    if let Some(stats) = uplink_session.stats.as_ref() {
-                        stats.record_uplink(packet.payload.len() as u64);
-                    }
-                }
+                Ok(()) => uplink_session.record_activity(),
                 Err(err) => {
-                    *uplink_session.status.lock().await = MuxUdpSessionStatus::Closing;
                     warn!(
                         mux_id = uplink_session.mux_id,
                         destination_override = packet.destination.is_some(),
                         error = %err,
                         "generic mux udp uplink send failed"
                     );
+                    terminate_session(&uplink_session, SessionTaskKind::Uplink, true).await;
+                    break;
                 }
             }
         }
@@ -245,20 +445,28 @@ async fn start_session_workers(
             if *response_session.status.lock().await != MuxUdpSessionStatus::Active {
                 break;
             }
-            let frame = match encode_mux_udp_packet(response_session.mux_id, &destination, &payload)
+            let frame =
+                match encode_mux_udp_datagram(response_session.mux_id, &destination, &payload) {
+                    Ok(frame) => frame,
+                    Err(err) => {
+                        warn!(
+                            mux_id = response_session.mux_id,
+                            error = %err,
+                            "generic mux udp response encode failed"
+                        );
+                        continue;
+                    }
+                };
+            match udp_tx
+                .send(mux_udp_response_actions(
+                    response_session.mux_id,
+                    response_session.generation,
+                    vec![frame],
+                ))
+                .await
             {
-                Ok(frame) => frame,
-                Err(err) => {
-                    warn!(
-                        mux_id = response_session.mux_id,
-                        error = %err,
-                        "generic mux udp response encode failed"
-                    );
-                    continue;
-                }
-            };
-            match udp_tx.send(mux_actions(vec![frame])).await {
                 Ok(()) => {
+                    response_session.record_activity();
                     if let Some(stats) = response_session.stats.as_ref() {
                         stats.record_downlink(payload.len() as u64);
                     }
@@ -269,21 +477,61 @@ async fn start_session_workers(
                         error = %err,
                         "generic mux udp response queue unavailable"
                     );
+                    terminate_session(&response_session, SessionTaskKind::Response, true).await;
                     break;
                 }
             }
         }
     });
 
-    let mut tasks = session.tasks.lock().await;
+    let idle_session = Arc::clone(session);
+    let idle = tokio::spawn(async move {
+        loop {
+            if *idle_session.status.lock().await != MuxUdpSessionStatus::Active {
+                break;
+            }
+            let deadline = idle_session.last_activity() + idle_session.idle_timeout();
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => {
+                    if idle_session.last_activity() + idle_session.idle_timeout() <= Instant::now() {
+                        terminate_session(&idle_session, SessionTaskKind::Idle, false).await;
+                        break;
+                    }
+                }
+                _ = idle_session.activity.notified() => {}
+            }
+        }
+    });
+
+    let mut tasks = session
+        .tasks
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     tasks.uplink = Some(uplink);
     tasks.response = Some(response);
+    tasks.idle = Some(idle);
+    register_session_tasks(
+        session,
+        [
+            tasks.uplink.as_ref(),
+            tasks.downlink.as_ref(),
+            tasks.response.as_ref(),
+            tasks.idle.as_ref(),
+        ]
+        .into_iter()
+        .flatten(),
+    );
 }
 
 async fn ensure_downlink_task(session: &Arc<MuxUdpSession>) {
-    let mut tasks = session.tasks.lock().await;
-    if tasks.downlink.is_some() {
-        return;
+    {
+        let tasks = session
+            .tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if tasks.downlink.is_some() {
+            return;
+        }
     }
     let outbound = session.outbound.lock().await.clone();
     let Some(outbound) = outbound.filter(RoutedUdpAssociation::has_downlink) else {
@@ -303,29 +551,43 @@ async fn ensure_downlink_task(session: &Arc<MuxUdpSession>) {
             match outbound.recv_from(&mut recv_buf).await {
                 Ok(Some((len, destination))) => {
                     let payload = recv_buf.split_to(len).freeze();
+                    status.record_activity();
                     if downlink_tx.send((destination, payload)).await.is_err() {
                         break;
                     }
                 }
-                Ok(None) => break,
+                Ok(None) => {
+                    terminate_session(&status, SessionTaskKind::Downlink, false).await;
+                    break;
+                }
                 Err(err) => {
                     warn!(mux_id, error = %err, "generic mux udp downlink recv failed");
-                    *status.status.lock().await = MuxUdpSessionStatus::Closing;
+                    terminate_session(&status, SessionTaskKind::Downlink, true).await;
                     break;
                 }
             }
         }
     });
+    let mut tasks = session
+        .tasks
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     tasks.downlink = Some(downlink);
+    register_session_tasks(session, tasks.downlink.iter());
 }
 
 async fn abort_session_tasks(session: &Arc<MuxUdpSession>) {
     let handles = {
-        let mut tasks = session.tasks.lock().await;
+        let mut tasks = session
+            .tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         [
+            tasks.initializer.take(),
             tasks.uplink.take(),
             tasks.downlink.take(),
             tasks.response.take(),
+            tasks.idle.take(),
         ]
     };
     for task in handles.iter().flatten() {
@@ -337,6 +599,124 @@ async fn abort_session_tasks(session: &Arc<MuxUdpSession>) {
     let (tx, rx) = mpsc::channel(1);
     drop(rx);
     *session.uplink_tx.lock().await = tx;
+    let (tx, rx) = mpsc::channel(1);
+    drop(rx);
+    *session.downlink_tx.lock().await = tx;
+}
+
+fn register_session_tasks<'a>(
+    session: &MuxUdpSession,
+    handles: impl Iterator<Item = &'a JoinHandle<()>>,
+) {
+    let Some(registry) = session.task_aborts.upgrade() else {
+        return;
+    };
+    let mut registry = registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    registry
+        .entry(session.generation)
+        .or_default()
+        .extend(handles.map(JoinHandle::abort_handle));
+}
+
+fn unregister_session_tasks(session: &MuxUdpSession) {
+    if let Some(registry) = session.task_aborts.upgrade() {
+        registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&session.generation);
+    }
+}
+
+fn abort_session_tasks_now(session: &Arc<MuxUdpSession>) {
+    let mut tasks = session
+        .tasks
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for task in [
+        tasks.initializer.take(),
+        tasks.uplink.take(),
+        tasks.downlink.take(),
+        tasks.response.take(),
+        tasks.idle.take(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        task.abort();
+    }
+}
+
+async fn terminate_session(
+    session: &Arc<MuxUdpSession>,
+    current_task: SessionTaskKind,
+    error: bool,
+) {
+    {
+        let mut status = session.status.lock().await;
+        if *status == MuxUdpSessionStatus::Closing {
+            return;
+        }
+        *status = MuxUdpSessionStatus::Closing;
+    }
+
+    let handles = {
+        let mut tasks = session
+            .tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        [
+            (SessionTaskKind::Initializer, tasks.initializer.take()),
+            (SessionTaskKind::Uplink, tasks.uplink.take()),
+            (SessionTaskKind::Downlink, tasks.downlink.take()),
+            (SessionTaskKind::Response, tasks.response.take()),
+            (SessionTaskKind::Idle, tasks.idle.take()),
+        ]
+    };
+    let mut sibling_tasks = Vec::new();
+    for (kind, task) in handles
+        .into_iter()
+        .filter_map(|(kind, task)| task.map(|task| (kind, task)))
+    {
+        if kind == current_task {
+            drop(task);
+        } else {
+            task.abort();
+            sibling_tasks.push(task);
+        }
+    }
+    for task in sibling_tasks {
+        let _ = task.await;
+    }
+
+    let (uplink_tx, uplink_rx) = mpsc::channel(1);
+    drop(uplink_rx);
+    *session.uplink_tx.lock().await = uplink_tx;
+    let (downlink_tx, downlink_rx) = mpsc::channel(1);
+    drop(downlink_rx);
+    *session.downlink_tx.lock().await = downlink_tx;
+    session.outbound.lock().await.take();
+
+    let current = if let Some(sessions) = session.sessions.upgrade() {
+        sessions
+            .lock()
+            .await
+            .get(&session.mux_id)
+            .is_some_and(|registered| Arc::ptr_eq(registered, session))
+    } else {
+        false
+    };
+    if current {
+        let _ = session
+            .response_events
+            .send(mux_udp_end_actions(
+                session.mux_id,
+                session.generation,
+                error,
+            ))
+            .await;
+    }
 }
 
 #[cfg(test)]
