@@ -7,6 +7,7 @@ use std::time::Duration;
 use tokio::io::{duplex, AsyncRead, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use crate::config::xray::raw::OutboundObject;
@@ -20,7 +21,9 @@ use crate::mux::parser::read_mux_frame;
 use crate::mux::route_env::MuxRouteEnv;
 use crate::mux::session::handle_mux_cool_inbound_with_env;
 use crate::mux::tcp;
-use crate::mux::xudp::{XudpManager, XudpManagerConfig, XudpStatus};
+use crate::mux::xudp::{
+    XudpManager, XudpManagerConfig, XudpMuxSessions, XudpParentAttachment, XudpStatus,
+};
 use crate::routing::{route_context_from_vless, NetworkKind, RouteSocketMeta, RuntimeRouter};
 use crate::runtime::RuntimeOutboundManager;
 use crate::stats::{StatsPolicy, StatsRegistry, StatsSession};
@@ -282,6 +285,97 @@ async fn xudp_different_global_ids_create_independent_associations() {
 }
 
 #[tokio::test]
+async fn xudp_concurrent_distinct_global_ids_create_independent_associations() {
+    let manager = short_expiry_manager();
+    let dispatches = Arc::new(AtomicUsize::new(0));
+    let route_env = test_route_env_with_dispatch_counter(
+        freedom_router(),
+        Arc::clone(&manager),
+        Arc::clone(&dispatches),
+    );
+    let target = bind_echo_udp().await;
+    let destination = VlessDestination::Ip(target.ip(), target.port());
+    let mut receivers = Vec::new();
+    let mut tasks = JoinSet::new();
+
+    for index in 0..12u8 {
+        let global_id = [index + 1; 8];
+        let (udp_tx, udp_rx) = mpsc::channel(64);
+        receivers.push(udp_rx);
+        let manager = Arc::clone(&manager);
+        let route_env = route_env.clone();
+        let destination = destination.clone();
+        tasks.spawn(async move {
+            manager
+                .handle_new(
+                    global_id,
+                    u16::from(index),
+                    destination,
+                    Bytes::from(vec![index; usize::from(index) + 1]),
+                    &route_env,
+                    udp_tx,
+                )
+                .await
+        });
+    }
+
+    while let Some(result) = tasks.join_next().await {
+        result
+            .expect("association task")
+            .expect("create association");
+    }
+    assert_eq!(manager.association_count().await, 12);
+    assert_eq!(receivers.len(), 12);
+    assert_eq!(dispatches.load(Ordering::SeqCst), 12);
+}
+
+#[tokio::test]
+async fn xudp_concurrent_same_global_id_creates_one_association() {
+    let manager = short_expiry_manager();
+    let dispatches = Arc::new(AtomicUsize::new(0));
+    let route_env = test_route_env_with_dispatch_counter(
+        freedom_router(),
+        Arc::clone(&manager),
+        Arc::clone(&dispatches),
+    );
+    let target = bind_echo_udp().await;
+    let destination = VlessDestination::Ip(target.ip(), target.port());
+    let global_id = [0xD5; 8];
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let mut tasks = JoinSet::new();
+
+    for (mux_id, owner_id, payload) in [(1, 201, b"one"), (2, 202, b"two")] {
+        let manager = Arc::clone(&manager);
+        let route_env = route_env.clone();
+        let destination = destination.clone();
+        let barrier = Arc::clone(&barrier);
+        let (udp_tx, _udp_rx) = mpsc::channel(16);
+        tasks.spawn(async move {
+            barrier.wait().await;
+            manager
+                .handle_new_with_owner(
+                    global_id,
+                    mux_id,
+                    owner_id,
+                    destination,
+                    Bytes::copy_from_slice(payload),
+                    &route_env,
+                    udp_tx,
+                )
+                .await
+        });
+    }
+
+    while let Some(result) = tasks.join_next().await {
+        result
+            .expect("association task")
+            .expect("concurrent same-ID New");
+    }
+    assert_eq!(manager.association_count().await, 1);
+    assert_eq!(dispatches.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn xudp_detach_marks_expiring_and_sweep_removes() {
     let manager = short_expiry_manager();
     let router = freedom_router();
@@ -306,7 +400,7 @@ async fn xudp_detach_marks_expiring_and_sweep_removes() {
         manager.status_of(global_id).await,
         Some(XudpStatus::Expiring)
     );
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    manager.force_expired_for_test(global_id).await;
     manager.sweep_expired_now().await;
     assert_eq!(manager.association_count().await, 0);
 }
@@ -347,6 +441,102 @@ async fn xudp_reattach_before_expiry_restores_active() {
 }
 
 #[tokio::test]
+async fn xudp_stale_initializer_cannot_remove_reconnected_owner() {
+    let manager = short_expiry_manager();
+    let route_env = test_route_env(freedom_router(), Arc::clone(&manager), false);
+    let target = bind_echo_udp().await;
+    let destination = VlessDestination::Ip(target.ip(), target.port());
+    let global_id = [0xD4; 8];
+    let (initial_tx, _initial_rx) = mpsc::channel(16);
+    manager
+        .handle_new_with_owner(
+            global_id,
+            1,
+            100,
+            destination.clone(),
+            Bytes::from_static(b"initial"),
+            &route_env,
+            initial_tx,
+        )
+        .await
+        .expect("initial association");
+
+    let association = manager
+        .inner
+        .lock()
+        .await
+        .get(&global_id)
+        .cloned()
+        .expect("association");
+    let outbound_guard = association.outbound.lock().await;
+
+    let first_manager = Arc::clone(&manager);
+    let first_route_env = route_env.clone();
+    let first_destination = destination.clone();
+    let (first_tx, _first_rx) = mpsc::channel(16);
+    let stale_initializer = tokio::spawn(async move {
+        first_manager
+            .handle_new_with_owner(
+                global_id,
+                2,
+                101,
+                first_destination,
+                Bytes::from_static(b"stale-initializer"),
+                &first_route_env,
+                first_tx,
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if association.state.lock().await.pending_owner == Some(101) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("first owner initialization timeout");
+
+    manager.detach_owned(global_id, 101).await;
+    let second_manager = Arc::clone(&manager);
+    let second_route_env = route_env.clone();
+    let (second_tx, _second_rx) = mpsc::channel(16);
+    let current_initializer = tokio::spawn(async move {
+        second_manager
+            .handle_new_with_owner(
+                global_id,
+                3,
+                102,
+                destination,
+                Bytes::from_static(b"current-initializer"),
+                &second_route_env,
+                second_tx,
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if association.state.lock().await.pending_owner == Some(102) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("replacement owner initialization timeout");
+
+    drop(outbound_guard);
+    let stale_result = stale_initializer.await.expect("stale initializer task");
+    let current_result = current_initializer.await.expect("current initializer task");
+    assert!(stale_result.is_err());
+    assert!(current_result.is_ok());
+    assert_eq!(manager.association_count().await, 1);
+    assert_eq!(manager.status_of(global_id).await, Some(XudpStatus::Active));
+    assert!(manager.owns_attachment(global_id, 102).await);
+}
+
+#[tokio::test]
 async fn xudp_stale_expiry_candidate_cannot_remove_reactivated_association() {
     let manager = short_expiry_manager();
     let router = freedom_router();
@@ -368,7 +558,6 @@ async fn xudp_stale_expiry_candidate_cannot_remove_reactivated_association() {
         .await
         .expect("new");
     manager.detach(global_id, 1).await;
-    tokio::time::sleep(Duration::from_millis(30)).await;
 
     manager
         .handle_new(
@@ -383,6 +572,107 @@ async fn xudp_stale_expiry_candidate_cannot_remove_reactivated_association() {
         .expect("reattach");
     manager.remove_expired_candidate_for_test(global_id).await;
 
+    assert_eq!(manager.association_count().await, 1);
+    assert_eq!(manager.status_of(global_id).await, Some(XudpStatus::Active));
+}
+
+#[tokio::test]
+async fn xudp_stale_sweeper_candidate_cannot_remove_replacement_global_id() {
+    let manager = short_expiry_manager();
+    let route_env = test_route_env(freedom_router(), Arc::clone(&manager), false);
+    let target = bind_echo_udp().await;
+    let destination = VlessDestination::Ip(target.ip(), target.port());
+    let global_id = [0xC9; 8];
+    let (old_tx, _old_rx) = mpsc::channel(16);
+    manager
+        .handle_new(
+            global_id,
+            1,
+            destination.clone(),
+            Bytes::from_static(b"old"),
+            &route_env,
+            old_tx,
+        )
+        .await
+        .expect("old association");
+    let old_association = manager
+        .inner
+        .lock()
+        .await
+        .get(&global_id)
+        .cloned()
+        .expect("old global entry");
+    manager.force_expired_for_test(global_id).await;
+    let stale_scan_time = std::time::Instant::now() + Duration::from_secs(1);
+    manager
+        .remove_association_if_expired(global_id, &old_association, stale_scan_time)
+        .await;
+    assert_eq!(manager.association_count().await, 0);
+
+    let (new_tx, _new_rx) = mpsc::channel(16);
+    manager
+        .handle_new(
+            global_id,
+            2,
+            destination,
+            Bytes::from_static(b"new"),
+            &route_env,
+            new_tx,
+        )
+        .await
+        .expect("replacement association");
+    manager
+        .remove_association_if_expired(global_id, &old_association, stale_scan_time)
+        .await;
+
+    assert_eq!(manager.association_count().await, 1);
+    assert_eq!(manager.status_of(global_id).await, Some(XudpStatus::Active));
+}
+
+#[tokio::test]
+async fn xudp_reconnect_after_expiration_creates_fresh_association() {
+    let manager = short_expiry_manager();
+    let dispatches = Arc::new(AtomicUsize::new(0));
+    let route_env = test_route_env_with_dispatch_counter(
+        freedom_router(),
+        Arc::clone(&manager),
+        Arc::clone(&dispatches),
+    );
+    let target = bind_echo_udp().await;
+    let destination = VlessDestination::Ip(target.ip(), target.port());
+    let global_id = [0xCB; 8];
+    let (first_tx, _first_rx) = mpsc::channel(16);
+    manager
+        .handle_new(
+            global_id,
+            1,
+            destination.clone(),
+            Bytes::from_static(b"before-expiry"),
+            &route_env,
+            first_tx,
+        )
+        .await
+        .expect("initial association");
+    assert_eq!(dispatches.load(Ordering::SeqCst), 1);
+
+    manager.detach(global_id, 1).await;
+    manager.force_expired_for_test(global_id).await;
+    manager.sweep_expired_now().await;
+    assert_eq!(manager.association_count().await, 0);
+
+    let (second_tx, _second_rx) = mpsc::channel(16);
+    manager
+        .handle_new(
+            global_id,
+            2,
+            destination,
+            Bytes::from_static(b"after-expiry"),
+            &route_env,
+            second_tx,
+        )
+        .await
+        .expect("fresh association after expiry");
+    assert_eq!(dispatches.load(Ordering::SeqCst), 2);
     assert_eq!(manager.association_count().await, 1);
     assert_eq!(manager.status_of(global_id).await, Some(XudpStatus::Active));
 }
@@ -674,6 +964,89 @@ async fn xudp_live_destinationless_keep_frames_reuse_association() {
 }
 
 #[tokio::test]
+async fn xudp_keep_absent_and_present_empty_preserve_frame_boundary_without_forwarding() {
+    let manager = short_expiry_manager();
+    let route_env = test_route_env(freedom_router(), Arc::clone(&manager), false);
+    let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind target");
+    let target_addr = socket.local_addr().expect("target addr");
+    let (observed_tx, mut observed_rx) = mpsc::channel(16);
+    let target_task = tokio::spawn(async move {
+        let mut packet = [0u8; 128];
+        while let Ok((len, peer)) = socket.recv_from(&mut packet).await {
+            let _ = observed_tx
+                .send(Bytes::copy_from_slice(&packet[..len]))
+                .await;
+            let _ = socket.send_to(&packet[..len], peer).await;
+        }
+    });
+    let global_id = [0xE1; 8];
+    let destination = VlessDestination::Ip(target_addr.ip(), target_addr.port());
+    let (mut client, mut server) = duplex(8192);
+    let server_task = tokio::spawn(async move {
+        handle_mux_cool_inbound_with_env(&mut server, DnsEngine::shared(), None, Some(route_env))
+            .await
+    });
+
+    client
+        .write_all(&encode_mux_new_udp_xudp(
+            29,
+            &destination,
+            &global_id,
+            b"seed",
+        ))
+        .await
+        .expect("XUDP New");
+    assert_eq!(read_udp_response(&mut client).await.as_ref(), b"seed");
+    assert_eq!(
+        observed_rx.recv().await.expect("initial datagram"),
+        Bytes::from_static(b"seed")
+    );
+
+    // Keep without OptionData has no datagram body.
+    client
+        .write_all(&[0, 4, 0, 29, 2, 0])
+        .await
+        .expect("destination-less Keep without data");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(40), observed_rx.recv())
+            .await
+            .is_err()
+    );
+
+    // A present zero-length packet is consumed as an empty MultiBuffer, as in Xray's
+    // mux PacketReader -> pipe -> buf.Copy path; it is not sent as an empty UDP datagram.
+    client
+        .write_all(&[0, 4, 0, 29, 2, 1, 0, 0])
+        .await
+        .expect("present empty datagram");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(40), observed_rx.recv())
+            .await
+            .is_err()
+    );
+
+    client
+        .write_all(&encode_mux_keep_data(29, b"after-empty").expect("nonempty Keep"))
+        .await
+        .expect("Keep after empty frame");
+    assert_eq!(
+        read_udp_response(&mut client).await.as_ref(),
+        b"after-empty"
+    );
+    assert_eq!(
+        observed_rx
+            .recv()
+            .await
+            .expect("datagram after empty frames"),
+        Bytes::from_static(b"after-empty")
+    );
+
+    drop(client);
+    server_task.await.expect("parent join").expect("mux relay");
+    target_task.abort();
+}
+
+#[tokio::test]
 async fn xudp_destinationless_keep_uses_initial_target_after_explicit_override() {
     let dispatch_count = Arc::new(AtomicUsize::new(0));
     let manager = short_expiry_manager();
@@ -810,6 +1183,375 @@ async fn xudp_cross_parent_reattach_reuses_association() {
         Some(XudpStatus::Expiring),
         "implicit parent shutdown detaches the reattached association"
     );
+}
+
+#[tokio::test]
+async fn xudp_stale_parent_owner_cannot_detach_or_send_on_reused_mux_id() {
+    let manager = short_expiry_manager();
+    let route_env = test_route_env(freedom_router(), Arc::clone(&manager), false);
+    let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind target");
+    let destination = VlessDestination::Ip(
+        socket.local_addr().expect("target addr").ip(),
+        socket.local_addr().expect("target addr").port(),
+    );
+    let (observed_tx, mut observed_rx) = mpsc::channel(16);
+    let target_task = tokio::spawn(async move {
+        let mut packet = [0u8; 128];
+        while let Ok((len, peer)) = socket.recv_from(&mut packet).await {
+            let _ = observed_tx
+                .send(Bytes::copy_from_slice(&packet[..len]))
+                .await;
+            let _ = socket.send_to(&packet[..len], peer).await;
+        }
+    });
+    let global_id = [0xA7; 8];
+    let (old_tx, _old_rx) = mpsc::channel(16);
+    let (new_tx, _new_rx) = mpsc::channel(16);
+
+    let (actions, accepted) = manager
+        .handle_new_with_owner(
+            global_id,
+            7,
+            700,
+            destination.clone(),
+            Bytes::from_static(b"old-parent-first"),
+            &route_env,
+            old_tx,
+        )
+        .await
+        .expect("old parent New");
+    assert!(accepted);
+    assert!(actions.frames.is_empty());
+    assert_eq!(
+        observed_rx.recv().await.expect("first target packet"),
+        Bytes::from_static(b"old-parent-first")
+    );
+
+    manager
+        .handle_new_with_owner(
+            global_id,
+            7,
+            701,
+            destination,
+            Bytes::from_static(b"new-parent-first"),
+            &route_env,
+            new_tx,
+        )
+        .await
+        .expect("new parent New");
+    assert_eq!(
+        observed_rx.recv().await.expect("second target packet"),
+        Bytes::from_static(b"new-parent-first")
+    );
+
+    manager.detach_owned(global_id, 700).await;
+    assert_eq!(manager.status_of(global_id).await, Some(XudpStatus::Active));
+    manager
+        .handle_keep_owned(
+            7,
+            global_id,
+            700,
+            None,
+            Bytes::from_static(b"stale-parent-keep"),
+        )
+        .await
+        .expect("stale Keep is ignored");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(40), observed_rx.recv())
+            .await
+            .is_err()
+    );
+
+    manager
+        .handle_keep_owned(
+            7,
+            global_id,
+            701,
+            None,
+            Bytes::from_static(b"new-parent-keep"),
+        )
+        .await
+        .expect("current parent Keep");
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), observed_rx.recv())
+            .await
+            .expect("new owner packet timeout")
+            .expect("new owner packet"),
+        Bytes::from_static(b"new-parent-keep")
+    );
+
+    target_task.abort();
+}
+
+#[tokio::test]
+async fn xudp_reassociation_removes_old_parent_from_idle_session_count() {
+    let manager = short_expiry_manager();
+    let route_env = test_route_env(freedom_router(), Arc::clone(&manager), false);
+    let target = bind_echo_udp().await;
+    let destination = VlessDestination::Ip(target.ip(), target.port());
+    let global_id = [0xF2; 8];
+    let parent_a = XudpMuxSessions::with_manager(Arc::clone(&manager));
+    let parent_b = XudpMuxSessions::with_manager(Arc::clone(&manager));
+    let owner_a = XudpManager::new_attachment_id();
+    let owner_b = XudpManager::new_attachment_id();
+    let (parent_a_tx, _parent_a_rx) = mpsc::channel(16);
+    let (parent_b_tx, _parent_b_rx) = mpsc::channel(16);
+
+    parent_a
+        .register(
+            4,
+            XudpParentAttachment {
+                global_id,
+                owner_id: owner_a,
+            },
+        )
+        .await;
+    manager
+        .handle_new_with_owner(
+            global_id,
+            4,
+            owner_a,
+            destination.clone(),
+            Bytes::from_static(b"parent-a"),
+            &route_env,
+            parent_a_tx,
+        )
+        .await
+        .expect("parent A attachment");
+    assert_eq!(parent_a.active_session_count().await, 1);
+
+    parent_b
+        .register(
+            4,
+            XudpParentAttachment {
+                global_id,
+                owner_id: owner_b,
+            },
+        )
+        .await;
+    manager
+        .handle_new_with_owner(
+            global_id,
+            4,
+            owner_b,
+            destination,
+            Bytes::from_static(b"parent-b"),
+            &route_env,
+            parent_b_tx,
+        )
+        .await
+        .expect("parent B reassociation");
+
+    assert_eq!(parent_a.active_session_count().await, 0);
+    assert_eq!(parent_b.active_session_count().await, 1);
+}
+
+#[tokio::test]
+async fn xudp_late_response_after_reattach_uses_current_parent_mux_id() {
+    let manager = short_expiry_manager();
+    let route_env = test_route_env(freedom_router(), Arc::clone(&manager), false);
+    let target = UdpSocket::bind("127.0.0.1:0").await.expect("bind target");
+    let target_addr = target.local_addr().expect("target addr");
+    let destination = VlessDestination::Ip(target_addr.ip(), target_addr.port());
+    let global_id = [0xF3; 8];
+    let (old_tx, mut old_rx) = mpsc::channel(16);
+    let (new_tx, mut new_rx) = mpsc::channel(16);
+
+    manager
+        .handle_new_with_owner(
+            global_id,
+            4,
+            800,
+            destination.clone(),
+            Bytes::from_static(b"old-request"),
+            &route_env,
+            old_tx,
+        )
+        .await
+        .expect("old parent New");
+    let mut buffer = [0u8; 128];
+    let (_, peer) = tokio::time::timeout(Duration::from_secs(1), target.recv_from(&mut buffer))
+        .await
+        .expect("old request timeout")
+        .expect("old request");
+    assert_eq!(&buffer[..11], b"old-request");
+    target
+        .send_to(b"queued-before-transfer", peer)
+        .await
+        .expect("queue old-parent response");
+    let queued_old_response = tokio::time::timeout(Duration::from_secs(1), old_rx.recv())
+        .await
+        .expect("old-parent response queue timeout")
+        .expect("old-parent response queued");
+    let queued_event = queued_old_response
+        .xudp_event
+        .expect("response carries XUDP owner identity");
+    assert_eq!(queued_event.owner_id, 800);
+
+    manager
+        .handle_new_with_owner(
+            global_id,
+            9,
+            801,
+            destination,
+            Bytes::from_static(b"new-request"),
+            &route_env,
+            new_tx,
+        )
+        .await
+        .expect("new parent reassociation");
+    assert!(
+        !manager
+            .owns_attachment(queued_event.global_id, queued_event.owner_id)
+            .await,
+        "queued old-parent response fails the dequeue-time owner check"
+    );
+    let (_, new_peer) = tokio::time::timeout(Duration::from_secs(1), target.recv_from(&mut buffer))
+        .await
+        .expect("new request timeout")
+        .expect("new request");
+    assert_eq!(
+        peer, new_peer,
+        "reassociation retains the routed UDP socket"
+    );
+    assert_eq!(&buffer[..11], b"new-request");
+
+    target
+        .send_to(b"late-response", peer)
+        .await
+        .expect("late response");
+    let actions = tokio::time::timeout(Duration::from_secs(1), new_rx.recv())
+        .await
+        .expect("new parent response timeout")
+        .expect("new parent response");
+    let raw = &actions.frames[0];
+    let metadata_len = u16::from_be_bytes([raw[0], raw[1]]) as usize;
+    let response =
+        crate::mux::parser::parse_mux_frame(&raw[2..2 + metadata_len], &raw[2 + metadata_len..])
+            .expect("decode response frame");
+    assert_eq!(response.mux_id, 9);
+    assert!(
+        matches!(response.command, MuxCommand::Udp { packet, .. } if packet == b"late-response"[..])
+    );
+    let old_parent_end = tokio::time::timeout(Duration::from_secs(1), old_rx.recv())
+        .await
+        .expect("old parent End timeout")
+        .expect("old parent End event");
+    let raw = &old_parent_end.frames[0];
+    let metadata_len = u16::from_be_bytes([raw[0], raw[1]]) as usize;
+    let end = crate::mux::parser::parse_mux_frame(&raw[2..2 + metadata_len], &[])
+        .expect("decode old parent End");
+    assert_eq!(end.mux_id, 4);
+    assert!(matches!(end.command, MuxCommand::Close { .. }));
+    assert!(
+        old_rx.try_recv().is_err(),
+        "old parent gets no stale UDP response"
+    );
+
+    manager.detach_owned(global_id, 801).await;
+    manager.force_expired_for_test(global_id).await;
+    manager.sweep_expired_now().await;
+}
+
+#[tokio::test]
+async fn xudp_parent_cancellation_detaches_and_expiry_releases_socket() {
+    let manager = short_expiry_manager();
+    let route_env = test_route_env(freedom_router(), Arc::clone(&manager), false);
+    let target = bind_echo_udp().await;
+    let destination = VlessDestination::Ip(target.ip(), target.port());
+    let global_id = [0xB8; 8];
+    let (mut client, mut server) = duplex(8192);
+    let server_task = tokio::spawn(async move {
+        handle_mux_cool_inbound_with_env(&mut server, DnsEngine::shared(), None, Some(route_env))
+            .await
+    });
+    client
+        .write_all(&encode_mux_new_udp_xudp(
+            12,
+            &destination,
+            &global_id,
+            b"cancel-lifecycle",
+        ))
+        .await
+        .expect("write XUDP New");
+    assert_eq!(
+        read_udp_response(&mut client).await.as_ref(),
+        b"cancel-lifecycle"
+    );
+    let local_addr = manager
+        .outbound_local_addr_for_test(global_id)
+        .await
+        .expect("association socket address");
+
+    server_task.abort();
+    assert!(server_task
+        .await
+        .expect_err("parent task cancelled")
+        .is_cancelled());
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if manager.status_of(global_id).await == Some(XudpStatus::Expiring) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("cancellation detach timeout");
+
+    manager.force_expired_for_test(global_id).await;
+    manager.sweep_expired_now().await;
+    assert_eq!(manager.association_count().await, 0);
+    UdpSocket::bind(local_addr)
+        .await
+        .expect("final XUDP cleanup releases its outbound socket");
+}
+
+#[tokio::test]
+async fn xudp_parent_eof_detaches_and_expiry_releases_socket() {
+    let manager = short_expiry_manager();
+    let route_env = test_route_env(freedom_router(), Arc::clone(&manager), false);
+    let target = bind_echo_udp().await;
+    let destination = VlessDestination::Ip(target.ip(), target.port());
+    let global_id = [0xDA; 8];
+    let (mut client, mut server) = duplex(8192);
+    let server_task = tokio::spawn(async move {
+        handle_mux_cool_inbound_with_env(&mut server, DnsEngine::shared(), None, Some(route_env))
+            .await
+    });
+    client
+        .write_all(&encode_mux_new_udp_xudp(
+            13,
+            &destination,
+            &global_id,
+            b"eof-lifecycle",
+        ))
+        .await
+        .expect("write XUDP New");
+    assert_eq!(
+        read_udp_response(&mut client).await.as_ref(),
+        b"eof-lifecycle"
+    );
+    let local_addr = manager
+        .outbound_local_addr_for_test(global_id)
+        .await
+        .expect("association socket address");
+
+    drop(client);
+    server_task
+        .await
+        .expect("parent task join")
+        .expect("parent EOF");
+    assert_eq!(
+        manager.status_of(global_id).await,
+        Some(XudpStatus::Expiring)
+    );
+    manager.force_expired_for_test(global_id).await;
+    manager.sweep_expired_now().await;
+    assert_eq!(manager.association_count().await, 0);
+    UdpSocket::bind(local_addr)
+        .await
+        .expect("final XUDP cleanup releases its outbound socket");
 }
 
 #[tokio::test]
@@ -975,6 +1717,65 @@ async fn xudp_broken_association_recreate_dispatches_twice() {
             .is_some(),
         "replacement association emits downstream response on new attachment"
     );
+}
+
+#[tokio::test]
+async fn xudp_keep_send_failure_expires_only_its_association() {
+    let manager = short_expiry_manager();
+    let route_env = test_route_env(freedom_router(), Arc::clone(&manager), false);
+    let target = bind_echo_udp().await;
+    let destination = VlessDestination::Ip(target.ip(), target.port());
+    let failed_id = [0xD6; 8];
+    let healthy_id = [0xD7; 8];
+    let (failed_tx, _failed_rx) = mpsc::channel(16);
+    let (healthy_tx, _healthy_rx) = mpsc::channel(16);
+    manager
+        .handle_new_with_owner(
+            failed_id,
+            1,
+            601,
+            destination.clone(),
+            Bytes::from_static(b"failed-seed"),
+            &route_env,
+            failed_tx,
+        )
+        .await
+        .expect("failed association seed");
+    manager
+        .handle_new_with_owner(
+            healthy_id,
+            2,
+            602,
+            destination,
+            Bytes::from_static(b"healthy-seed"),
+            &route_env,
+            healthy_tx,
+        )
+        .await
+        .expect("healthy association seed");
+
+    manager.break_uplink_for_test(failed_id).await;
+    manager
+        .handle_keep_owned(
+            1,
+            failed_id,
+            601,
+            None,
+            Bytes::from_static(b"fails-on-keep"),
+        )
+        .await
+        .expect("failed association Keep is session-local");
+
+    assert_eq!(
+        manager.status_of(failed_id).await,
+        Some(XudpStatus::Expiring)
+    );
+    assert_eq!(
+        manager.status_of(healthy_id).await,
+        Some(XudpStatus::Active)
+    );
+    assert!(!manager.owns_attachment(failed_id, 601).await);
+    assert!(manager.owns_attachment(healthy_id, 602).await);
 }
 
 #[tokio::test]

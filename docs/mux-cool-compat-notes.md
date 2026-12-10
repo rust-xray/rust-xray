@@ -24,6 +24,15 @@ can supply a destination override or reuse the existing association. Replies are
 encoded as UDP `Keep + Data` frames. `End` or session shutdown cleans up workers
 without stopping unrelated children.
 
+A Mux parent follows Xray's sampled empty-parent shutdown policy: a 60-second
+monitor closes it only after the current and prior session samples are empty
+and no new session was added between them. An initially empty parent closes at
+about 60 seconds; active TCP, generic UDP, or XUDP children keep it open, and
+the last child's termination is observed on a later check. This is not a fixed
+connection lifetime. See the [VLESS-4F.3C.3 closure
+record](development/vless-4f-closure.md#empty-mux-parent-timeout) for the
+pinned source comparison and deterministic regressions.
+
 XUDP associations are keyed by GlobalID rather than only the parent Mux ID. A
 detached association can reattach to a new parent, destination-less `Keep` is
 valid for the attached association, broken outbounds are rebuilt, and detached

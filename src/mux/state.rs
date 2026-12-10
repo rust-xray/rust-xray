@@ -4,6 +4,7 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tracing::debug;
 
+use crate::mux::frame::MuxGlobalId;
 use crate::mux::frame::MuxUdpDnsLatencyTrace;
 use crate::mux::routed_udp::MUX_UDP_RESPONSE_QUEUE_CAPACITY;
 
@@ -19,6 +20,13 @@ pub(crate) struct MuxFrameActions {
     pub dns_latency_trace: Option<MuxUdpDnsLatencyTrace>,
     pub ignore_write_error: bool,
     pub mux_udp_event: Option<MuxUdpEvent>,
+    pub xudp_event: Option<MuxXudpEvent>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MuxXudpEvent {
+    pub global_id: MuxGlobalId,
+    pub owner_id: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +48,7 @@ pub(crate) fn mux_actions(frames: Vec<Vec<u8>>) -> MuxFrameActions {
         dns_latency_trace: None,
         ignore_write_error: false,
         mux_udp_event: None,
+        xudp_event: None,
     }
 }
 
@@ -49,6 +58,7 @@ pub(crate) fn mux_terminal_actions(frames: Vec<Vec<u8>>) -> MuxFrameActions {
         dns_latency_trace: None,
         ignore_write_error: true,
         mux_udp_event: None,
+        xudp_event: None,
     }
 }
 
@@ -66,6 +76,7 @@ pub(crate) fn mux_dns_actions(
         dns_latency_trace: Some(trace),
         ignore_write_error: false,
         mux_udp_event: None,
+        xudp_event: None,
     }
 }
 
@@ -79,6 +90,7 @@ pub(crate) fn mux_udp_response_actions(
         dns_latency_trace: None,
         ignore_write_error: false,
         mux_udp_event: Some(MuxUdpEvent::Response { mux_id, generation }),
+        xudp_event: None,
     }
 }
 
@@ -91,6 +103,24 @@ pub(crate) fn mux_udp_end_actions(mux_id: u16, generation: u64, error: bool) -> 
             mux_id,
             generation,
             error,
+        }),
+        xudp_event: None,
+    }
+}
+
+pub(crate) fn mux_xudp_response_actions(
+    global_id: MuxGlobalId,
+    owner_id: u64,
+    frames: Vec<Vec<u8>>,
+) -> MuxFrameActions {
+    MuxFrameActions {
+        frames,
+        dns_latency_trace: None,
+        ignore_write_error: false,
+        mux_udp_event: None,
+        xudp_event: Some(MuxXudpEvent {
+            global_id,
+            owner_id,
         }),
     }
 }

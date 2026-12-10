@@ -1,4 +1,5 @@
 use std::io::ErrorKind;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -17,7 +18,10 @@ use crate::mux::state::{
 };
 use crate::mux::tcp::{handle_mux_tcp_command, MuxTcpSubstreams, TcpDownlinkEvent};
 use crate::mux::udp_dns;
-use crate::mux::xudp::XudpMuxSessions;
+use crate::mux::xudp::{XudpManager, XudpMuxSessions, XudpParentAttachment};
+
+const MUX_PARENT_IDLE_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+static NEXT_MUX_PARENT_ID: AtomicU64 = AtomicU64::new(1);
 
 pub async fn handle_mux_cool_inbound<S>(stream: &mut S) -> std::io::Result<()>
 where
@@ -59,7 +63,7 @@ where
 }
 
 pub async fn handle_mux_cool_inbound_with_dns_and_trace<S>(
-    mut stream: &mut S,
+    stream: &mut S,
     dns: Arc<DnsEngine>,
     trace: Option<MuxSessionTrace>,
     route_env: Option<MuxRouteEnv>,
@@ -67,8 +71,67 @@ pub async fn handle_mux_cool_inbound_with_dns_and_trace<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    handle_mux_cool_inbound_with_dns_trace_and_idle_interval(
+        stream,
+        dns,
+        trace,
+        route_env,
+        MUX_PARENT_IDLE_CHECK_INTERVAL,
+    )
+    .await
+}
+
+#[cfg(test)]
+pub(crate) async fn handle_mux_cool_inbound_with_idle_interval<S>(
+    stream: &mut S,
+    idle_interval: std::time::Duration,
+) -> std::io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    handle_mux_cool_inbound_with_dns_trace_and_idle_interval(
+        stream,
+        DnsEngine::shared(),
+        None,
+        None,
+        idle_interval,
+    )
+    .await
+}
+
+#[cfg(test)]
+pub(crate) async fn handle_mux_cool_inbound_with_env_and_idle_interval<S>(
+    stream: &mut S,
+    route_env: MuxRouteEnv,
+    idle_interval: std::time::Duration,
+) -> std::io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    handle_mux_cool_inbound_with_dns_trace_and_idle_interval(
+        stream,
+        DnsEngine::shared(),
+        None,
+        Some(route_env),
+        idle_interval,
+    )
+    .await
+}
+
+async fn handle_mux_cool_inbound_with_dns_trace_and_idle_interval<S>(
+    mut stream: &mut S,
+    dns: Arc<DnsEngine>,
+    trace: Option<MuxSessionTrace>,
+    route_env: Option<MuxRouteEnv>,
+    idle_interval: std::time::Duration,
+) -> std::io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let session_started = Instant::now();
+    let mux_parent_id = NEXT_MUX_PARENT_ID.fetch_add(1, Ordering::Relaxed);
     info!(
+        mux_parent_id,
         conn_id = trace.map(|trace| trace.conn_id),
         elapsed_ms_since_conn_start = trace.map(|trace| trace.conn_started.elapsed().as_millis()),
         "mux session started"
@@ -76,22 +139,60 @@ where
     let (tcp_downlink_tx, mut tcp_downlink_rx) = MuxTcpSubstreams::downlink_channel();
     let mut active_tcp = MuxTcpSubstreams::new(tcp_downlink_tx);
     let (udp_tx, mut udp_rx) = mux_response_channel();
-    let xudp_sessions = Arc::new(XudpMuxSessions::new());
+    let xudp_sessions = Arc::new(match route_env.as_ref() {
+        Some(env) => XudpMuxSessions::with_manager(Arc::clone(&env.xudp)),
+        None => XudpMuxSessions::new(),
+    });
     let packet_sessions = Arc::new(match route_env.as_ref() {
         Some(env) => MuxUdpSessionManager::with_idle_timeout(env.udp_idle_timeout),
         None => MuxUdpSessionManager::new(),
     });
     let mut frame_reader = MuxFrameReader::default();
+    let mut idle_check =
+        tokio::time::interval_at(tokio::time::Instant::now() + idle_interval, idle_interval);
+    idle_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut idle_snapshot = MuxParentIdleSnapshot::default();
+    let mut session_add_count = 0u64;
 
     let relay_result = async {
         loop {
             tokio::select! {
+                _ = idle_check.tick() => {
+                    let active_sessions = active_mux_session_count(
+                        active_tcp.len(),
+                        &packet_sessions,
+                        &xudp_sessions,
+                    )
+                    .await;
+                    if idle_snapshot.should_close(active_sessions, session_add_count) {
+                        info!(
+                            mux_parent_id,
+                            conn_id = trace.map(|trace| trace.conn_id),
+                            "empty mux parent idle timeout reached"
+                        );
+                        break;
+                    }
+                }
                 frame = frame_reader.read_frame(&mut stream) => {
                     match frame {
                         Ok(frame) => {
+                            let is_new_session = frame.status == MuxStatus::New;
+                            let (command_kind, xudp_global_id_present) = match &frame.command {
+                                MuxCommand::Tcp { .. } => ("tcp", false),
+                                MuxCommand::Udp { global_id, .. } => {
+                                    ("udp", global_id.is_some())
+                                }
+                                MuxCommand::Data { .. } => ("data", false),
+                                MuxCommand::Close { .. } => ("close", false),
+                                MuxCommand::KeepAlive => ("keepalive", false),
+                            };
                             debug!(
+                                mux_parent_id,
                                 conn_id = trace.map(|trace| trace.conn_id),
                                 mux_id = frame.id(),
+                                status = ?frame.status,
+                                command_kind,
+                                xudp_global_id_present,
                                 elapsed_ms_since_conn_start =
                                     trace.map(|trace| trace.conn_started.elapsed().as_millis()),
                                 "first/next mux frame received"
@@ -110,37 +211,52 @@ where
                             )
                             .await?;
                             write_mux_actions(&mut stream, &actions).await?;
+                            if is_new_session {
+                                session_add_count = session_add_count.wrapping_add(1);
+                            }
                         }
                         Err(err) if err.kind() == ErrorKind::UnexpectedEof => break,
                         Err(err) => return Err(err),
                     }
                 }
                 Some(actions) = udp_rx.recv() => {
-                    match actions.mux_udp_event {
-                        Some(MuxUdpEvent::Response { mux_id, generation }) => {
-                            if packet_sessions.is_current(mux_id, generation).await {
-                                write_mux_out_frames(&mut stream, &actions).await?;
-                            } else {
-                                debug!(mux_id, generation, "discarded stale generic mux udp response");
-                            }
+                    if let Some(event) = actions.xudp_event {
+                        let is_current = match route_env.as_ref() {
+                            Some(env) => env.xudp.owns_attachment(event.global_id, event.owner_id).await,
+                            None => false,
+                        };
+                        if is_current {
+                            write_mux_out_frames(&mut stream, &actions).await?;
+                        } else {
+                            debug!(global_id = ?event.global_id, owner_id = event.owner_id, "discarded stale xudp response");
                         }
-                        Some(MuxUdpEvent::End { mux_id, generation, error }) => {
-                            if packet_sessions.close_current(mux_id, generation).await {
-                                let frame = if error {
-                                    encode_mux_end_with_error(mux_id)
+                    } else {
+                        match actions.mux_udp_event {
+                            Some(MuxUdpEvent::Response { mux_id, generation }) => {
+                                if packet_sessions.is_current(mux_id, generation).await {
+                                    write_mux_out_frames(&mut stream, &actions).await?;
                                 } else {
-                                    encode_mux_end(mux_id)
-                                };
-                                write_mux_actions(
-                                    &mut stream,
-                                    &mux_terminal_actions(vec![frame]),
-                                )
-                                .await?;
-                            } else {
-                                debug!(mux_id, generation, "discarded stale generic mux udp end");
+                                    debug!(mux_id, generation, "discarded stale generic mux udp response");
+                                }
                             }
+                            Some(MuxUdpEvent::End { mux_id, generation, error }) => {
+                                if packet_sessions.close_current(mux_id, generation).await {
+                                    let frame = if error {
+                                        encode_mux_end_with_error(mux_id)
+                                    } else {
+                                        encode_mux_end(mux_id)
+                                    };
+                                    write_mux_actions(
+                                        &mut stream,
+                                        &mux_terminal_actions(vec![frame]),
+                                    )
+                                    .await?;
+                                } else {
+                                    debug!(mux_id, generation, "discarded stale generic mux udp end");
+                                }
+                            }
+                            None => write_mux_actions(&mut stream, &actions).await?,
                         }
-                        None => write_mux_out_frames(&mut stream, &actions).await?,
                     }
                 }
                 Some((mux_id, generation, event)) = tcp_downlink_rx.recv() => {
@@ -181,21 +297,59 @@ where
 
     packet_sessions.shutdown_all().await;
     if let Some(route_env) = route_env.as_ref() {
-        for (mux_id, global_id) in xudp_sessions.drain().await {
-            route_env.xudp.detach(global_id, mux_id).await;
+        for (mux_id, attachment) in xudp_sessions.entries().await {
+            route_env
+                .xudp
+                .detach_owned(attachment.global_id, attachment.owner_id)
+                .await;
+            xudp_sessions
+                .remove_if_current(mux_id, attachment.owner_id)
+                .await;
         }
     }
 
     if relay_result.is_ok() {
         debug!(
+            mux_parent_id,
             duration_ms = session_started.elapsed().as_millis(),
             conn_id = trace.map(|trace| trace.conn_id),
             "mux session completed"
         );
-        info!("mux session completed");
+        info!(mux_parent_id, "mux session completed");
     }
     relay_result
 }
+
+#[derive(Default)]
+struct MuxParentIdleSnapshot {
+    active_sessions: usize,
+    session_add_count: u64,
+}
+
+impl MuxParentIdleSnapshot {
+    fn should_close(&mut self, active_sessions: usize, session_add_count: u64) -> bool {
+        let close = active_sessions == 0
+            && self.active_sessions == 0
+            && self.session_add_count == session_add_count;
+        self.active_sessions = active_sessions;
+        self.session_add_count = session_add_count;
+        close
+    }
+}
+
+async fn active_mux_session_count(
+    tcp_sessions: usize,
+    packet_sessions: &MuxUdpSessionManager,
+    xudp_sessions: &XudpMuxSessions,
+) -> usize {
+    let packet_sessions = packet_sessions.session_count().await;
+    let xudp_sessions = xudp_sessions.active_session_count().await;
+    tcp_sessions + packet_sessions + xudp_sessions
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/mux/session.rs"]
+mod tests;
 
 async fn write_mux_actions<S>(stream: &mut S, actions: &MuxFrameActions) -> std::io::Result<()>
 where
@@ -254,12 +408,20 @@ async fn handle_client_frame(
 
     if frame.status == MuxStatus::Keep {
         if let MuxCommand::Data { payload } = frame.command {
-            if let Some(global_id) = xudp_sessions.global_id(id).await {
-                if let Some(route_env) = route_env {
-                    route_env
-                        .xudp
-                        .handle_keep(id, global_id, None, payload)
-                        .await?;
+            if let Some(attachment) = xudp_sessions.global_id(id).await {
+                if has_data {
+                    if let Some(route_env) = route_env {
+                        route_env
+                            .xudp
+                            .handle_keep_owned(
+                                id,
+                                attachment.global_id,
+                                attachment.owner_id,
+                                None,
+                                payload,
+                            )
+                            .await?;
+                    }
                 }
                 return Ok(mux_actions(Vec::new()));
             }
@@ -292,30 +454,61 @@ async fn handle_client_frame(
                     ));
                 };
                 debug!(mux_id = id, global_id = ?global_id, "mux xudp substream opened");
-                let actions = route_env
+                let owner_id = XudpManager::new_attachment_id();
+                let previous = xudp_sessions.global_id(id).await;
+                if let Some(previous) = previous {
+                    route_env
+                        .xudp
+                        .detach_owned(previous.global_id, previous.owner_id)
+                        .await;
+                }
+                xudp_sessions
+                    .register(
+                        id,
+                        XudpParentAttachment {
+                            global_id,
+                            owner_id,
+                        },
+                    )
+                    .await;
+                let (actions, accepted) = match route_env
                     .xudp
-                    .handle_new(
+                    .handle_new_with_owner(
                         global_id,
                         id,
+                        owner_id,
                         destination.destination,
                         packet,
                         route_env,
                         udp_tx.clone(),
                     )
-                    .await?;
-                if let Some(previous) = xudp_sessions.register(id, global_id).await {
-                    if previous != global_id {
-                        route_env.xudp.detach(previous, id).await;
+                    .await
+                {
+                    Ok(result) => result,
+                    Err(err) => {
+                        xudp_sessions.remove_if_current(id, owner_id).await;
+                        return Err(err);
                     }
+                };
+                if !accepted {
+                    xudp_sessions.remove_if_current(id, owner_id).await;
                 }
                 return Ok(actions);
             }
-            if let Some(global_id) = xudp_sessions.global_id(id).await {
-                if let Some(route_env) = route_env {
-                    route_env
-                        .xudp
-                        .handle_keep(id, global_id, Some(&destination.destination), packet)
-                        .await?;
+            if let Some(attachment) = xudp_sessions.global_id(id).await {
+                if has_data {
+                    if let Some(route_env) = route_env {
+                        route_env
+                            .xudp
+                            .handle_keep_owned(
+                                id,
+                                attachment.global_id,
+                                attachment.owner_id,
+                                Some(&destination.destination),
+                                packet,
+                            )
+                            .await?;
+                    }
                 }
                 return Ok(mux_actions(Vec::new()));
             }
@@ -379,10 +572,16 @@ async fn handle_client_frame(
             }
         }
         MuxCommand::Close { .. } => {
-            if let Some(global_id) = xudp_sessions.remove(id).await {
+            if let Some(attachment) = xudp_sessions.global_id(id).await {
                 if let Some(route_env) = route_env {
-                    route_env.xudp.detach(global_id, id).await;
+                    route_env
+                        .xudp
+                        .detach_owned(attachment.global_id, attachment.owner_id)
+                        .await;
                 }
+                xudp_sessions
+                    .remove_if_current(id, attachment.owner_id)
+                    .await;
                 return Ok(mux_actions(Vec::new()));
             }
             if packet_sessions.handle_end(id).await {

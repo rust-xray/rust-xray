@@ -1,5 +1,13 @@
 # VLESS-4F.0 closure and VLESS-4F.1 forward protocol parity
 
+## Latest closure status — VLESS-4F.3C.3 (2026-12-10)
+
+- VLESS-4F.3C.1: **READY**.
+- VLESS-4F.3C.2: **READY**.
+- VLESS-4F.3C.3: **READY**.
+- VLESS-4F.3C overall: **READY**. This latest closure supersedes the earlier
+  checkpoint statuses recorded below. VLESS-4F.3D has not been started.
+
 ## Status
 
 - VLESS-4F.0: **NOT_READY**. Acceptance aggregation is regression-tested and the
@@ -962,3 +970,600 @@ Known scoped limitation: Rust does not currently mirror Xray's empty-parent
 association timeout, End, EOF, malformed-parent cleanup, cancellation, and
 socket release are verified. No official-client live test or full workspace
 test was run. No commit or push was made.
+
+## VLESS-4F.3C.3 — Mux.Cool final parity and live closure
+
+**Status: READY.** VLESS-4F.3C.1 and VLESS-4F.3C.2 remain READY for their
+scopes; VLESS-4F.3C overall is READY. VLESS-4F.3D was not started.
+
+### Published baseline and worktree
+
+Task 0 ran against the published `experiment` branch, fetched from `origin`.
+The requested baseline and final local HEAD are both
+`979176742da0b1c62c703ef022247b6fa6178c6c`; `origin/experiment` is the same
+commit. `git rev-list --left-right --count HEAD...origin/experiment` returned
+`0 0` initially and finally. The branch is `experiment`; the remote is
+`git@github.com:rust-xray/rust-xray.git`. The initial worktree was clean and
+had no existing modifications. The final worktree contains only the files
+listed below. No commit, reset, rebase, merge, or push was performed.
+
+The supplied `/private/tmp/xray-core-pinned` checkout and
+`/tmp/xray-52a412d9` executable were absent. The other available Xray checkout
+was at `61fc41d27e4ec44d742e16100791be4884024f11` and was not used. I fetched
+the source archive for the requested Xray `v26.9.9` tag and checked the exact
+server functions at commit
+[`52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120`](https://github.com/XTLS/Xray-core/tree/52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120).
+The archive SHA-256 is
+`efb871a981690688191433a76beef7afdab6750d53cc1775cf8e9e995730ef22`.
+
+The official macOS arm64 release executable reports
+`Xray 26.9.9 ... 52a412d (go1.27.1 darwin/arm64)`. Its SHA-256 is
+`7616e4d8d5b8bedaee14ebe167954e24f35ccea58cdb941600e2ff76509fc31c`.
+The binary came from the official [`v26.9.9` release archive](https://github.com/XTLS/Xray-core/releases/download/v26.9.9/Xray-macos-arm64-v8a.zip);
+archive SHA-256 `b7cf765d60ccc703853d4218c49a1eacc5bca764543b9540bdeaf45c951afc7d`
+matches the [release `.dgst`](https://github.com/XTLS/Xray-core/releases/download/v26.9.9/Xray-macos-arm64-v8a.zip.dgst).
+This executable hash differs from the previously
+supplied `5426d5fd0c88d2e0bf31604b949421ec257e92883eaffc46c7fe073f1613aeb2`;
+the supplied client path was unavailable. The live tests used the verified
+official 26.9.9 release asset above and did not substitute a newer version.
+
+### Previous-stage fix presence
+
+The published baseline contains the previous-stage fixes and their regression
+coverage. This was a targeted presence check, not a repeat of the completed
+source audits:
+
+1. Native UDP drains buffered initial datagrams before waiting for more uplink;
+   `buffered_datagrams_are_sent_before_more_uplink_and_stats_survive_truncation`.
+2. Native UDP idle expiry and cancellation release the association socket;
+   `idle_association_expires_with_open_uplink` and
+   `cancelled_association_releases_its_socket`.
+3. VLESS protobuf Addons are decoded and malformed Addons rejected;
+   `request_addons_match_upstream_protobuf_semantics` and
+   `request_addons_reject_malformed_protobuf`.
+4. VLESS Encryption accepts an extensible PFS bundle;
+   `one_rtt_accepts_appended_future_client_pfs_material`.
+5. Unknown data-bearing TCP Keep returns End;
+   `keep_with_data_for_unknown_session_returns_end_but_empty_keep_does_not`.
+6. TCP End payload is consumed, not forwarded;
+   `end_payload_is_discarded_and_active_child_gets_end_response`.
+7. TCP child read/write failures are isolated;
+   `outbound_read_error_emits_terminal_event_for_child_cleanup`,
+   `outbound_read_error_end_sets_xray_error_option`, and
+   `failed_child_write_closes_only_that_child_and_keeps_sibling_usable`.
+8. A zero-length Mux data chunk parses as an empty chunk;
+   `mux_zero_length_data_option_is_an_empty_chunk`.
+9. Generic UDP parent cancellation releases sockets;
+   `generic_mux_udp_parent_cancel_releases_socket`.
+10. Generation-tagged responses cannot affect a replacement session;
+    `generic_mux_udp_duplicate_id_discards_queued_stale_response` and
+    `mux_tcp_replacement_rejects_stale_downlink_generation`.
+11. Generic UDP defaults follow authenticated idle policy;
+    `generic_mux_udp_blackhole_timeout_matches_xray_random_range` and the
+    authenticated `connection_idle_timeout_uses_the_authenticated_policy_level`
+    regression.
+12. Empty UDP datagrams are preserved when `OptionData` is present;
+    `generic_mux_udp_zero_length_datagram_and_unknown_keep_are_consumed`.
+13. Keep without `OptionData` is distinguished from a present empty datagram;
+    the same regression asserts both cases.
+
+### Empty Mux parent timeout
+
+The baseline lacked the empty-parent monitor. I added it in
+`src/mux/session.rs`, using a production 60-second Tokio interval and
+test-specific short/paused-time intervals. The implementation counts live TCP
+children, generic UDP sessions, and parent-owned XUDP sessions. It closes only
+after two consecutive idle samples with no session-count change. Existing
+manager ownership, UDP cancellation cleanup, and XUDP expiry/reattach behavior
+remain in their existing managers.
+
+Pinned source: [`common/mux/server.go`](https://github.com/XTLS/Xray-core/blob/52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120/common/mux/server.go)
+and [`common/mux/session.go`](https://github.com/XTLS/Xray-core/blob/52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120/common/mux/session.go).
+`NewServerWorker` creates a 60-second ticker when the parent is created. The
+monitor immediately snapshots current manager `Size()` and cumulative
+`Count()`, then waits for a tick. It closes the parent only when the current
+manager is empty, the previous sample was empty, and cumulative count has not
+changed. There is no activity-reset timer and no unconditional 60-second
+connection lifetime. An initially empty parent expires at its first tick,
+about 60 seconds after creation. If a child was present at a sample or a new
+child was added since that sample, closure is deferred; after the last child
+ends, expiration takes roughly 60 to 120 seconds depending on its position in
+the sampling interval. A New session that begins and ends between checks still
+changes `Count` and defers the close by one check. Active TCP, generic UDP, and
+XUDP sessions are all represented in the parent session manager. On expiry,
+upstream closes the worker and interrupts both sides of the parent link.
+
+The deterministic regressions cover empty-parent expiry, active sessions,
+session creation/churn, expiry after the last session, resource cleanup, XUDP
+continuity, and cancellation while the timer is active:
+`empty_mux_parent_expires_on_its_first_idle_check`,
+`empty_mux_parent_closes_on_first_idle_check`,
+`active_tcp_generic_udp_or_xudp_session_prevents_idle_close`,
+`newly_added_session_defers_empty_parent_close_by_one_check`,
+`session_churn_between_checks_defers_empty_parent_close`,
+`parent_closes_on_check_after_last_session_is_observed_gone`,
+`mixed_tcp_generic_udp_and_xudp_sessions_share_parent_and_expire_after_last_end`,
+and `parent_idle_timer_is_cancelled_with_parent_future`.
+
+Before/after evidence: with the idle-close predicate temporarily disabled,
+`cargo test --lib mux::tcp::tests::empty_mux_parent_expires_on_its_first_idle_check`
+failed as expected with `Elapsed(())` (exit 101), recorded in
+`/private/tmp/vless4f3c3/empty-parent-before-fix.log`. With the correction
+restored, the same test passed (exit 0), recorded in
+`/private/tmp/vless4f3c3/empty-parent-test.log`. The final five timer snapshot
+tests and complete Mux suite also pass.
+
+### Official-client Mux TCP and Generic UDP
+
+All live cases used `target/release/rust-xray` with SHA-256
+`36928eb340082a5e9d41a5e62a0aff0f342d5b13146d3045df55a3b7fa18c180`, and the
+official Xray 26.9.9 executable above. Deterministic TCP echo targets and UDP
+echo targets were created on loopback. `mux_parent_id`, session ID, command
+kind, and presence/absence of XUDP GlobalID are logged through the existing
+Mux trace logger; payloads are not logged.
+
+| Case | Parent/session evidence | Result |
+|---|---|---|
+| Plain VLESS Mux TCP over REALITY | `mux_parent_id=1`; two New TCP IDs in one parent | Two concurrent targets, exact independent payloads, one child ended while the other continued, both targets and parent cleaned up |
+| Encrypted VLESS Mux TCP over REALITY | `mux_parent_id=1`; two New TCP IDs in one parent | Same integrity, independent-end, survivor, and cleanup checks passed |
+| Plain Generic Mux UDP over REALITY | `mux_parent_id=1`; UDP IDs 1 and 2, both without GlobalID | Two associations, variable datagram lengths, exact payload/boundary checks, association isolation, one End while the other continued, close markers and parent cleanup passed |
+| Encrypted Generic Mux UDP over REALITY | `mux_parent_id=1`; UDP IDs 1 and 2, both without GlobalID | Same Generic UDP checks passed; generic open/Keep/close runtime markers present and XUDP markers absent |
+
+The pinned Xray client's `cone` mode rewrites non-DNS UDP into the XUDP path.
+For the Generic UDP and mixed cases, the harness therefore sets the client's
+documented `XRAY_CONE_DISABLED=true` environment setting. In the exact pinned
+source, [`proxy/vless/outbound/outbound.go`](https://github.com/XTLS/Xray-core/blob/52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120/proxy/vless/outbound/outbound.go)
+then leaves the request as UDP and
+[`app/proxyman/outbound/handler.go`](https://github.com/XTLS/Xray-core/blob/52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120/app/proxyman/outbound/handler.go)
+dispatches TCP and UDP through the same `h.mux` client manager when XUDP is
+not selected. This same-parent behavior was
+also observed directly in the server logs.
+
+Mixed live evidence: with Generic UDP selected, the official client opened TCP
+IDs 1 and 2 and Generic UDP IDs 3 and 4 under the same `mux_parent_id=1`.
+Both probes synchronized active traffic, verified exact payloads, ended one
+child/association independently, continued on its sibling, and completed
+parent cleanup. No XUDP GlobalID was present. A separate deterministic Rust
+regression exercises TCP, Generic UDP, and XUDP together under one parent and
+verifies idle expiry and worker cleanup.
+
+The official client's SOCKS UDP path did not deliver the attempted empty
+datagram to the echo target or return an empty echo. Its observed target packet
+lengths contained only the requested non-empty datagrams. The client interface
+limitation is recorded rather than counted as live empty-datagram coverage;
+`generic_mux_udp_zero_length_datagram_and_unknown_keep_are_consumed` provides
+deterministic regression coverage for empty UDP payload and absent `OptionData`.
+
+### XUDP regression boundary
+
+The complete `cargo test --lib mux::` run includes the existing focused XUDP
+unit regressions and passes. The existing official-client XUDP smoke case also
+passed against the new release binary. Its report records
+`global_ids=1 mux_ids=1 assoc_active=1 dispatch_hits=0`, and the UDP probe
+reported `echo ok rounds=3`. This is XUDP evidence, separate from the Generic
+UDP cases above. The XUDP case was run alone through the existing smoke runner
+using `SMOKE_ONLY_CASE=xudp`; the broader unrelated UDP matrix was not run.
+
+### Workspace and harness validation
+
+| Command | Exit | Result |
+|---|---:|---|
+| `cargo fmt --all -- --check` | 0 | Passed |
+| `cargo check --workspace --all-targets` | 0 | Passed |
+| `cargo clippy --workspace --all-targets -- -D warnings` | 0 | Passed |
+| `cargo test --lib mux::` | 0 | 131 passed, 0 failed, 1 ignored; 1638 filtered out |
+| `bash scripts/check-project-consistency.sh` | 0 | All repository checks passed; its `cargo test` is the single full workspace test run |
+| Full workspace test summaries from the consistency run | 0 | 2097 passed, 0 failed, 16 ignored across 42 test executables/suite summaries |
+| Release `cargo build --release` | 0 | Built `target/release/rust-xray`; SHA recorded above |
+| `bash -n` on changed live runners, smoke library, and consistency script | 0 | Passed |
+| `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/live_smoke -p 'test_*.py'` | 0 | 6 passed |
+| Python AST parse of `scripts/live_mux_smoke/mux-probe.py` | 0 | Passed |
+| `git diff --check` | 0 | Passed after this report update |
+
+The full workspace result is 36 more passing tests than the historical
+2061/0/16 baseline; the ignored count is unchanged. The one ignored Mux test,
+`mux_read_frame_benchmark_1kib`, is explicitly documented as the release-mode
+PERF-1D local benchmark. It is performance-only and not a correctness,
+environmental, or external-network test; it was not enabled. The other four
+library ignores are performance/benchmark cases, while the 11 ignored
+integration cases require `XRAY_UPSTREAM_BIN` and `GRPCURL_BIN`. No new ignore
+or unexpected test-count reduction was found.
+
+The inspected `scripts/check-project-consistency.sh` runs `cargo fmt --check`,
+`cargo check`, the full `cargo test`, and structural/document checks. Its full
+test execution was reused for the workspace result; the distinct all-target
+check and strict Clippy commands were run separately.
+
+### Commands, live artifacts, and cleanup
+
+The official Mux live run used:
+
+```bash
+XRAY_BIN=/private/tmp/vless4f3c3/xray-52a412d9 \
+RUST_XRAY_BIN=/Users/iphizic/code/rust-xray/target/release/rust-xray \
+SMOKE_WORK_DIR=/private/tmp/vless4f3c3/live-mux-final-3 \
+SMOKE_SKIP_BUILD=1 bash scripts/live_mux_smoke/run-live-mux-smoke.sh
+```
+
+It exited 0. The official XUDP smoke used the same executable paths, local UDP
+ports `39101`, `39102`, `39153`, and `39147`,
+`SMOKE_ONLY_CASE=xudp`, and `SMOKE_QUICK_URL=http://127.0.0.1:9`; it exited 0.
+Its complete report is `/private/tmp/vless4f3c3/live-udp-xudp/udp-report.txt`.
+Complete command logs are in `/private/tmp/vless4f3c3/`, including
+`check-project-consistency.log`, `cargo-test-lib-mux-final.log`,
+`cargo-check-all-targets.log`, `cargo-clippy-all-targets.log`,
+`live-mux-final-3.log`, `live-udp-xudp.log`, and `resource-cleanup.log`.
+The exact command/exit-code ledger is
+`/private/tmp/vless4f3c3/validation-exit-codes.txt`.
+Per-case live server and probe logs are under
+`/private/tmp/vless4f3c3/live-mux-final-3/` and
+`/private/tmp/vless4f3c3/live-udp-xudp/`.
+
+Live runner traps stopped their tracked client, server, probe, echo service,
+and REALITY target PIDs. A post-run check found no matching test-owned Xray or
+probe process; all 22 recorded TCP ports refused connections and all 12 UDP
+ports were rebound successfully. No unrelated process was terminated.
+
+### Final artifact, changed files, and remaining limits
+
+Final release artifact: `/Users/iphizic/code/rust-xray/target/release/rust-xray`,
+SHA-256 `36928eb340082a5e9d41a5e62a0aff0f342d5b13146d3045df55a3b7fa18c180`.
+Final local HEAD remains `979176742da0b1c62c703ef022247b6fa6178c6c`, aligned
+with `origin/experiment`; the final worktree contains these task changes:
+
+- `src/mux/session.rs`, `src/mux/tcp_substreams.rs`,
+  `src/mux/packet_udp.rs`, and `src/mux/xudp.rs` for idle monitoring,
+  session-count support, and parent/session-correlated non-payload logging.
+- `tests/unit/mux/session.rs` and `tests/unit/mux/tcp.rs` for deterministic
+  timeout, mixed-session, and cleanup regressions.
+- `scripts/live_mux_smoke/mux-probe.py` and
+  `scripts/live_mux_smoke/run-live-mux-smoke.sh` for official-client Mux
+  TCP/Generic UDP/mixed/XUDP cases.
+- `scripts/live_udp_smoke/run-live-udp-smoke.sh` and
+  `scripts/live_vless_encryption_smoke/run-live-vless-encryption-smoke.sh` for
+  exact client pinning and the actual generic-UDP activity marker.
+- `docs/mux-cool-compat-notes.md` and `docs/development/mux-xudp.md` for the
+  Mux parent idle-closure compatibility behavior.
+- `docs/development/vless-4f-closure.md` for this closure evidence.
+
+Remaining limitations are the absent supplied client path/hash match (the
+verified official release binary used here is recorded explicitly) and the
+official SOCKS client's inability to round-trip an empty UDP datagram. The
+deterministic empty-datagram test passes. No in-scope correctness defect or
+mandatory verification remains. VLESS-4F.3D can safely begin on this evidence.
+No commit or push was made.
+
+## VLESS-4F.3D — XUDP Association Lifecycle, Ownership and Concurrency Parity
+
+**Status: READY (2026-12-10).** The pinned XUDP lifecycle was audited at
+function level; the stale-initializer race was reproduced and fixed; deterministic
+XUDP, parent lifecycle, and adjacent UDP regressions pass; and official-client
+plain and encrypted XUDP runs pass with two concurrently active associations.
+
+### Current repository and pinned artifacts
+
+- Branch: `experiment`.
+- HEAD remains `979176742da0b1c62c703ef022247b6fa6178c6c`; it is still aligned
+  with `origin/experiment`. No reset, rebase, commit, or push was performed.
+- The pre-existing VLESS-4F.3C worktree edits were preserved. This section
+  records the combined worktree state and identifies the additional 3D changes
+  below.
+- Pinned upstream is Xray-core 26.9.9 at
+  `52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120`. The locally available source is
+  `/private/tmp/vless4f3c3/Xray-core-26.9.9`; its archive is
+  `/private/tmp/vless4f3c3/xray-core-v26.9.9.tar.gz`, SHA-256
+  `efb871a981690688191433a76beef7afdab6750d53cc1775cf8e9e995730ef22`.
+- The unmodified official client is
+  `/private/tmp/vless4f3c3/xray-52a412d9`, version
+  `Xray 26.9.9 ... 52a412d (go1.27.1 darwin/arm64)`, SHA-256
+  `7616e4d8d5b8bedaee14ebe167954e24f35ccea58cdb941600e2ff76509fc31c`.
+- Source links below are pinned to the same commit, including
+  [`common/mux/server.go`](https://github.com/XTLS/Xray-core/blob/52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120/common/mux/server.go),
+  [`common/mux/session.go`](https://github.com/XTLS/Xray-core/blob/52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120/common/mux/session.go),
+  [`common/mux/frame.go`](https://github.com/XTLS/Xray-core/blob/52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120/common/mux/frame.go),
+  [`common/mux/reader.go`](https://github.com/XTLS/Xray-core/blob/52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120/common/mux/reader.go),
+  [`common/mux/writer.go`](https://github.com/XTLS/Xray-core/blob/52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120/common/mux/writer.go),
+  and [`common/xudp/xudp.go`](https://github.com/XTLS/Xray-core/blob/52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120/common/xudp/xudp.go).
+
+### Function-level parity matrix
+
+| Upstream function | Rust function(s) | Observable behavior | Classification | Regression evidence |
+|---|---|---|---|---|
+| `common/mux/frame.go::FrameMetadata.UnmarshalFromBuffer`; `common/mux/server.go::handleStatusNew` | `src/mux/parser.rs::parse_xudp_global_id`; `src/mux/session.rs::handle_client_frame` | A New UDP frame carries the first eight trailing metadata bytes as GlobalID only with OptionData. All-zero ID is ignored by the Xray manager; Rust treats it as ordinary Generic UDP. | FUNCTIONAL_PARITY | `mux_parser_reads_xudp_global_id_on_new_udp`, zero/truncated/trailing-ID parser tests, and live server logs show two distinct IDs. |
+| `common/xudp/xudp.go::GetGlobalID` | Rust has no XUDP client ID generator; server-side parse is `parse_xudp_global_id` | Xray derives an eight-byte BLAKE3 ID from the inbound UDP source string when cone mode and an eligible inbound are active. Rust consumes the resulting ID. | PARTIAL | The pinned source establishes ID derivation; official-client runs prove IDs arrive and remain distinct. Rust does not claim Xray client-side ID generation. |
+| `common/mux/server.go::handleStatusNew` | `src/mux/session.rs::handle_client_frame`; `src/mux/xudp.rs::XudpManager::handle_new_with_owner` | First New atomically inserts one association. An existing Initializing ID is ignored. A later New reattaches the existing outbound association, sends End to the old parent-local session, and rebuilds only when the old outbound is broken. | FUNCTIONAL_PARITY | `xudp_first_global_id_creates_one_association`, `xudp_initializing_collision_does_not_duplicate_association`, `xudp_same_global_id_reuse_does_not_create_second_association`, `xudp_broken_association_recreate_dispatches_twice`, `xudp_late_response_after_reattach_uses_current_parent_mux_id`, plus live XUDP. |
+| `common/mux/session.go::Session.Close` and `common/mux/session.go::XUDP` | `XudpManager::detach_owned`; `XudpMuxSessions::drop`; parent cleanup in `src/mux/session.rs` | Closing a parent-local XUDP session detaches it while retaining the GlobalID association for reconnect. The association receives a one-minute expiration deadline. | FUNCTIONAL_PARITY | `xudp_parent_eof_detaches_and_expiry_releases_socket`, `xudp_parent_cancellation_detaches_and_expiry_releases_socket`, and `xudp_reattach_before_expiry_restores_active`. |
+| `common/mux/server.go::handleStatusKeep`; `common/mux/reader.go::PacketReader.ReadMultiBuffer`; `common/buf/copy.go::Copy` | `handle_client_frame`; `XudpManager::handle_keep_owned`; `src/mux/parser.rs` | Keep without OptionData has no payload. Present empty payload is not sent as an empty UDP datagram. A failed current-owner write closes only that XUDP session, marks it Expiring, and queues End. | FUNCTIONAL_PARITY | `xudp_keep_absent_and_present_empty_preserve_frame_boundary_without_forwarding`, `xudp_keep_send_failure_expires_only_its_association`; red runs are in `before/option-data.log`, `before/present-empty.log`, and the keep-failure artifact below. |
+| `common/mux/session.go::init` XUDP sweeper | `XudpManager::sweep_expired`; `remove_association_if_expired`; `abort_association_tasks` | Detached entries expire after 60 seconds and a 60-second periodic sweep removes them. Rust checks the deadline and map object identity before removal, then aborts and joins workers so the outbound socket drops. | FUNCTIONAL_PARITY | `xudp_detach_marks_expiring_and_sweep_removes`, `xudp_stale_expiry_candidate_cannot_remove_reactivated_association`, `xudp_stale_sweeper_candidate_cannot_remove_replacement_global_id`, and socket-rebind checks. |
+| `common/mux/server.go::handle` and `common/mux/writer.go::NewResponseWriter` / `writeMetaWithFrame` | `start_association_workers`; `mux_xudp_response_actions`; response dequeue in `src/mux/session.rs` | A response carries its destination metadata and datagram boundary to the currently attached parent. Rust tags the queued response with GlobalID and owner token, then checks the token again before writing. | FUNCTIONAL_PARITY | `xudp_late_response_after_reattach_uses_current_parent_mux_id` queues a response before transfer and verifies stale delivery is rejected; live exact-echo checks pass. |
+| `common/mux/server.go::monitor`; `common/mux/session.go::SessionManager::CloseIfNoSessionAndIdle` | `active_mux_session_count`; `XudpMuxSessions::active_session_count`; parent idle monitor in `src/mux/session.rs` | Parent-owned active or initializing XUDP sessions count toward the existing 60-second sampled parent idle policy. Detached or transferred associations do not keep the former parent alive. | FUNCTIONAL_PARITY | `active_tcp_generic_udp_or_xudp_session_prevents_idle_close`, `xudp_reassociation_removes_old_parent_from_idle_session_count`, and the mixed TCP/Generic UDP/XUDP parent regression. |
+| `common/mux/reader.go::PacketReader.ReadMultiBuffer` | `XUDP_MAX_PACKET_LEN`; `handle_new_with_owner`; `handle_keep_owned` | The Xray server accepts packet bodies up to 8192 bytes and rejects larger bodies. Rust uses the same server bound. Xray's client writer separately skips bodies above 7526 bytes (`length + 666 > 8192`). | EXACT_PARITY for the server receive bound; client-emitter parity is not claimed | `xudp_server_accepts_packet_at_server_capacity`, `xudp_server_rejects_packet_larger_than_server_capacity`, and `xudp_packet_size_semantics_document_upstream_client_and_server_bounds`. |
+| `common/xudp/xudp.go::PacketWriter.WriteMultiBuffer` and `PacketReader.ReadMultiBuffer` | Rust server parser, bounded `Bytes` queues, `RoutedUdpAssociation` | Xray's client skips zero-length source buffers; its reader yields only nonempty packets. Rust preserves OptionData presence and frame boundaries, forwards nonempty datagrams through bounded per-association queues, and retains `Bytes` payload ownership. | FUNCTIONAL_PARITY | `xudp_keep_absent_and_present_empty_preserve_frame_boundary_without_forwarding`, multiple downstream datagrams, packet-size tests, and the live exact-payload probes. |
+| Xray client `ClientManager::Dispatch` / `ClientWorker::monitor`; `GetGlobalID` | No test harness operation forces one SOCKS UDP source onto a replacement client parent | The source permits reuse when a New with the same ID reaches a new parent, but the stock SOCKS probe offers no control to reissue an in-flight source through a newly selected ClientWorker. | UNVERIFIED for that exact official-client sequence | Same-ID cross-parent behavior is verified by deterministic Rust runtime tests; official-client runs cover concurrent distinct IDs and cleanup, not same-ID parent migration. |
+
+### Association state machine and lifecycle
+
+The upstream states are `Initializing`, `Active`, and `Expiring`. `Expiring`
+is the detached-but-retained state; upstream has no fourth detached enum. Rust
+uses the same states, with an explicit pending owner during initialization and
+an attached owner while Active:
+
+```text
+Absent --New--> Initializing[pending owner] --success--> Active[attached owner]
+                      | collision while Initializing: ignore New
+                      | current-owner failure: remove GlobalID, stop workers
+                      | current-owner EOF/cancel: Expiring
+Active --New, same GlobalID--> End old parent; Initializing[new owner] --> Active
+Active --End/parent EOF/cancel--> Expiring[deadline = now + 60s]
+Active --current-owner Keep send failure--> End; Expiring[deadline = now + 60s]
+Expiring --New before sweep removal--> Initializing[same association/outbound] --> Active
+Expiring --deadline reached and sweep--> removed; workers joined; socket dropped
+Expiring --deadline reached and sweep--> Absent --later New--> fresh association
+```
+
+On reattach before expiration, the routed UDP socket and worker set remain with
+the GlobalID. A healthy association receives the New packet through its
+existing outbound pipe; if that outbound is broken, Rust rebuilds it. The
+new owner becomes Active and the deadline is cleared. A reattach after removal
+dispatches a new route and creates a fresh socket.
+
+The default expiration and sweep interval are both 60 seconds, matching
+`Session.Close` setting `Expire = now + time.Minute` and the Xray sweeper's
+`time.Sleep(time.Minute)`. Xray removes only when `now.After(Expire)`; Rust
+removes when its monotonic `Instant` reaches the deadline. The periodic sweep
+means removal occurs at or after the 60-second grace and can occur up to one
+sweep interval after the deadline. Attached activity does not refresh an
+expiration deadline because an Active association has no deadline; detaching
+starts one, and successful reattach clears it. Tests force the deadline using
+test-only controlled time helpers and do not wait for production timeouts.
+Xray sleeps a full minute before its first sweep; Rust's Tokio interval has an
+immediate first tick and then uses the configured minute cadence. Since a new
+detach is not eligible until its own 60-second deadline, that first scan cannot
+remove a newly detached association.
+
+### Ownership, concurrency, and stale-event findings
+
+The global Rust map is protected by one async mutex. New-association map
+insertion and same-ID lookup are atomic; the `Initializing` check happens while
+the map entry and its state are protected. Different IDs share only that brief
+map operation; route selection, socket creation, send, and receive do not run
+under the global map lock. Lock order is map then association state; no path
+acquires the map while holding association state.
+
+Each parent attachment gets a process-unique owner token separate from both
+GlobalID and parent-local `mux_id`. Keep, detach, parent EOF/cancellation,
+response events, and parent idle counting validate this owner. An old parent
+can remain alive after transfer, but it no longer counts as having an active
+XUDP session; its Keep and cleanup cannot affect the new owner. A response
+queued before transfer carries the old token and is rejected at dequeue if the
+association has since moved.
+
+The stale-initializer race was found during this audit. Before correction, an
+initializer could be detached while awaiting outbound setup, a replacement
+could claim the same GlobalID, and the older failed initializer could rebuild
+shared outbound state and remove the replacement's cache entry. The red
+reproduction `/private/tmp/vless4f3d-before-stale-initializer.log` failed with
+`association_count` equal to 0 instead of 1 (exit 101). The correction adds an
+association-local initialization mutex, rechecks pending ownership before an
+outbound rebuild, and removes a failed entry only when the same association is
+still Initializing under that failing owner's token. The matching test now
+passes in `/private/tmp/vless4f3d-after-stale-initializer.log` (exit 0).
+
+The per-association initializer mutex can remain held while routing or opening
+that association's outbound, but the global map and state locks are not held
+across network I/O. `forward_packet` waits for a bounded channel permit before
+checking ownership and enqueueing. The response worker holds the short-lived
+state lock only while constructing a frame and using nonblocking `try_send`;
+the parent performs a fresh owner check before writing. Different GlobalIDs
+continue independently.
+
+The same-ID concurrent-create regression starts two New operations at a
+barrier. It verifies one GlobalID entry and one routed dispatch. The distinct-ID
+test starts 12 associations together and verifies 12 entries and 12 routed
+dispatches. A separate stale-sweeper regression replaces a removed map entry
+with the same GlobalID and proves an old sweep candidate cannot remove the
+replacement (`Arc::ptr_eq` identity validation).
+
+### Parent lifecycle interaction
+
+The previously completed 60-second sampled parent monitor remains in place.
+`active_mux_session_count` samples TCP, Generic UDP, and only XUDP attachments
+whose owner token still belongs to this parent. A pending XUDP owner counts
+while setup is in progress. A detached GlobalID does not keep its old parent
+alive, and transfer to a second parent removes the first parent's XUDP count.
+
+Normal EOF and End cleanup await the token-checked detach before removing the
+parent-local entry. If the parent task is cancelled, `XudpMuxSessions::drop`
+schedules the same detach; its fallback list is consumed by the manager sweep
+if no Tokio handle is available at drop time. In both paths the global
+association remains Expiring for reconnection until final sweep. It does not
+close the routed socket at parent EOF. Final expiration removes the global map
+entry, aborts and joins uplink/downlink/response tasks, and drops the socket.
+
+The existing live runner verifies parent cleanup after client termination.
+Final global expiration is verified deterministically rather than by keeping a
+live server open for the production minute: the EOF and cancellation tests
+capture the association's local socket address, force the controlled deadline,
+sweep it, and bind that same local address again successfully.
+
+### Datagram semantics
+
+- The first New packet's destination selects the routed association. Keep may
+  omit a destination or carry a per-packet override; Rust forwards the override
+  with that datagram and returns the actual response destination in UDP frame
+  metadata, matching the upstream packet pipe.
+- Each Mux UDP packet frame remains one datagram. The shared Mux reader handles
+  partial writes/reads and multiple coalesced frames; the XUDP tests exercise
+  multiple packets on one GlobalID, and shared reader regressions cover
+  fragmented and coalesced Mux frames.
+- Xray's server `PacketReader` accepts up to 8192 payload bytes. Its XUDP client
+  writer emits only nonempty payloads up to 7526 bytes because of its framing
+  overhead. Rust retains the server's 8192-byte receive limit and rejects
+  larger bodies before dispatch.
+- Missing OptionData and a present empty UDP body remain distinct in parsed
+  frames. Upstream's pipe copy does not send an empty MultiBuffer as a UDP
+  packet; Rust skips the empty payload while retaining the consumed frame
+  boundary. The official SOCKS client did not round-trip an empty UDP datagram,
+  so empty-packet parity is backed by the deterministic regression, not live
+  client evidence.
+- Per-association uplink and downlink queues are bounded at 64 packets. A single
+  uplink worker preserves send order; the response worker preserves receive
+  order into the single parent writer queue. Payloads remain `Bytes`; no
+  unnecessary payload copy was introduced. Stats are recorded once after
+  successful uplink send and once after response queueing.
+
+### Discrepancies and corrections
+
+1. **Stale parent ownership:** modeling the earlier ID-only detach allowed an
+   old parent with a reused mux ID to expire the replacement. The approved red
+   reproduction is `/private/tmp/vless4f3d/before/stale-owner-approved.log`
+   (exit 101; observed `Some(Expiring)` instead of `Some(Active)`). Owner-token
+   checks now reject the old detach and Keep; the final Mux suite passes the
+   regression.
+2. **Cancellation cleanup:** with parent Drop cleanup temporarily disabled,
+   `xudp_parent_cancellation_detaches_and_expiry_releases_socket` timed out
+   waiting for Expiring in `/private/tmp/vless4f3d/before/parent-cancel.log`
+   (exit 101). The Drop path now schedules token-checked detaches; the
+   cancellation regression passes and verifies final socket release.
+3. **OptionData and empty body:** temporary unconditional Keep forwarding made
+   absent OptionData and present empty-body regressions fail in
+   `/private/tmp/vless4f3d/before/option-data.log` and
+   `/private/tmp/vless4f3d/before/present-empty.log` (exit 101). The parent now
+   forwards only when OptionData is present, and the association ignores the
+   empty body as the upstream pipe does.
+4. **Stale initializer cleanup:** described above; before/after logs are
+   `/private/tmp/vless4f3d-before-stale-initializer.log` and
+   `/private/tmp/vless4f3d-after-stale-initializer.log` (101 -> 0).
+5. **Old-parent close on reattach:** pinned `handleStatusNew` calls
+   `x.Mux.Close(false)`, whose response writer emits End on the old parent.
+   The added assertion failed before the fix because the old parent received no
+   End (`/private/tmp/vless4f3d-before-reconnect-end.log`, exit 101). Rust now
+   queues a terminal End for the replaced parent attachment; the same regression
+   passes in `/private/tmp/vless4f3d-after-reconnect-end.log` (exit 0), while
+   stale UDP response events are still rejected.
+6. **Keep send failure isolation:** pinned `handleStatusKeep` closes a session
+   after a pipe write error. Before correction, the new deterministic regression
+   observed the failed GlobalID remain Active instead of Expiring
+   (`/private/tmp/vless4f3d-before-keep-failure.log`, exit 101). Rust now
+   detaches only that owner, queues End, and leaves a second GlobalID Active;
+   the after result is `/private/tmp/vless4f3d-after-keep-failure.log` (exit 0).
+
+### Official-client live evidence
+
+The targeted run used the pinned official client and the newly built release:
+
+```bash
+XRAY_BIN=/private/tmp/vless4f3c3/xray-52a412d9 \
+RUST_XRAY_BIN=/Users/iphizic/code/rust-xray/target/release/rust-xray \
+SMOKE_WORK_DIR=/private/tmp/vless4f3d/live-xudp-final \
+SMOKE_SKIP_BUILD=1 SMOKE_ONLY_CASE=xudp \
+bash scripts/live_mux_smoke/run-live-mux-smoke.sh
+```
+
+Exit 0. Both plain VLESS over REALITY and encrypted VLESS over REALITY used
+XUDP packet encoding. For each case, the two synchronized UDP workers sent
+three variable-length datagrams each over two distinct GlobalIDs under one
+parent; the probe verified exact echo bytes and boundaries. It then ended one
+association, verified the other still relayed a survivor datagram, and checked
+parent cleanup. Runtime logs correlated mux IDs 1 and 2, distinct GlobalIDs,
+and `xudp association active`. Target receive lengths were `[1, 17, 128]` and
+`[3, 33, 255, 26]`; payload contents were not logged. The stock client did not
+return an empty-datagram echo in either mode, which is recorded as a client
+limitation rather than a passing live empty-datagram check.
+
+The stock client probe does not expose a way to move one in-flight SOCKS UDP
+source through a replacement ClientWorker/parent. The pinned source derives
+GlobalID from `inbound.Source.String()` and its client manager assigns new
+sessions to available workers; it does not offer a probe command to force this
+same-source parent transition. Same-ID cross-parent reuse is therefore
+demonstrated by deterministic Rust runtime regressions, including
+`xudp_cross_parent_reattach_reuses_association`,
+`xudp_stale_parent_owner_cannot_detach_or_send_on_reused_mux_id`,
+`xudp_late_response_after_reattach_uses_current_parent_mux_id`, and
+`xudp_stale_initializer_cannot_remove_reconnected_owner`. This runtime
+evidence is not represented as official-client reconnection evidence.
+
+### Validation and artifacts
+
+| Command | Exit | Result |
+|---|---:|---|
+| `cargo test --lib mux::xudp::tests` | 0 | 39 passed, 0 failed, 0 ignored |
+| `cargo test --lib mux::` | 0 | 143 passed, 0 failed, 1 ignored |
+| `cargo test --lib mux::session::tests` | 0 | 5 passed, 0 failed, 0 ignored |
+| `cargo test --lib mux::packet_udp::tests` | 0 | 29 passed, 0 failed, 0 ignored |
+| `cargo test --lib vless::udp_relay` | 0 | 16 passed, 0 failed, 0 ignored |
+| `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/live_smoke -p 'test_*.py'` | 0 | 6 passed |
+| `cargo fmt --all -- --check` | 0 | Passed |
+| `cargo check --workspace --all-targets` | 0 | Passed without warnings |
+| `cargo clippy --workspace --all-targets -- -D warnings` | 0 | Passed |
+| `bash scripts/check-project-consistency.sh` | 0 | All repository checks passed; its single full test run is below |
+| Full workspace test summaries from consistency | 0 | 2109 passed, 0 failed, 16 ignored across 42 test executables |
+| `cargo build --release` | 0 | Built the release binary below |
+| Official Xray 26.9.9 plain/encrypted XUDP live run | 0 | Both concurrent XUDP cases passed |
+| `bash -n scripts/live_mux_smoke/run-live-mux-smoke.sh` | 0 | Passed |
+| Python AST parse of `scripts/live_mux_smoke/mux-probe.py` | 0 | Passed |
+| `git diff --check` | 0 | Passed after report edit |
+
+Compared with the supplied published baseline, the workspace has 12 additional
+passing tests and the same 16 ignored tests. The Mux filter is 12 tests above
+the supplied 131/0/1 result; nine were already present in the preserved 3C
+worktree, and this stage adds stale-initializer, same-ID concurrency, and
+current-owner Keep-failure regressions. No new test was ignored and no failure
+was converted to a skip.
+
+Primary artifacts:
+
+- Before/after stale initializer logs:
+  `/private/tmp/vless4f3d-before-stale-initializer.log`,
+  `/private/tmp/vless4f3d-after-stale-initializer.log`.
+- Before/after reconnect End and Keep-failure logs:
+  `/private/tmp/vless4f3d-before-reconnect-end.log`,
+  `/private/tmp/vless4f3d-after-reconnect-end.log`,
+  `/private/tmp/vless4f3d-before-keep-failure.log`,
+  `/private/tmp/vless4f3d-after-keep-failure.log`.
+- Approved stale-owner red result and prior red regressions:
+  `/private/tmp/vless4f3d/before/stale-owner-approved.log`,
+  `/private/tmp/vless4f3d/before/parent-cancel.log`,
+  `/private/tmp/vless4f3d/before/option-data.log`,
+  `/private/tmp/vless4f3d/before/present-empty.log`.
+- Final live runner output: `/private/tmp/vless4f3d-live-xudp-final.log`.
+  Per-case client, server, probe, and loopback target logs/configs are in
+  `/private/tmp/vless4f3d/live-xudp-final/`.
+- Final validation logs are `/private/tmp/vless4f3d-mux-tests-final.log`,
+  `/private/tmp/vless4f3d-xudp-tests-final.log`,
+  `/private/tmp/vless4f3d-parent-idle-tests-final.log`,
+  `/private/tmp/vless4f3d-generic-udp-tests-final.log`,
+  `/private/tmp/vless4f3d-native-udp-tests-final.log`,
+  `/private/tmp/vless4f3d-harness-tests-final.log`,
+  `/private/tmp/vless4f3d-project-consistency-final.log`,
+  `/private/tmp/vless4f3d-cargo-check-final.log`,
+  `/private/tmp/vless4f3d-clippy-final.log`, and
+  `/private/tmp/vless4f3d-release-build.log`.
+- Release artifact:
+  `/Users/iphizic/code/rust-xray/target/release/rust-xray`, SHA-256
+  `cfcab8eb52730131eee06120b065a1e432f5eb4a3c48fda1ad5baf6dfaff6271`.
+- Client artifact and SHA-256 are listed in the pinned artifacts section.
+
+The live runner stopped its tracked client, server, UDP probes, echo targets,
+and REALITY target on exit. Post-run inspection found no remaining client,
+server, or probe child and no open UDP sockets on the four reported echo-target
+ports. Deterministic EOF/cancellation tests also rebound the exact outbound
+UDP address after final association expiration.
+
+### Changed files and remaining limits
+
+3D-specific edits are in `src/mux/xudp.rs`, `src/mux/session.rs`,
+`src/mux/state.rs`, `src/mux/routed_udp.rs`, `tests/unit/mux/xudp.rs`,
+`tests/unit/mux/tcp.rs`,
+`scripts/live_mux_smoke/mux-probe.py`,
+`scripts/live_mux_smoke/run-live-mux-smoke.sh`,
+`docs/development/mux-xudp.md`, and this report. Existing uncommitted 3C work
+in the parent monitor, Generic UDP, Mux TCP, earlier smoke scripts, and their
+tests was preserved; the worktree remains uncommitted.
+
+The only live interoperability gap is forcing the stock client to reconnect
+one same-source GlobalID onto a new parent. The pinned source behavior and
+deterministic Rust regressions cover that transition. The client also does not
+round-trip an empty UDP datagram; Rust's upstream-compatible empty behavior is
+covered deterministically. No in-scope correctness defect or mandatory
+validation remains. VLESS-4F.3E has not been started.

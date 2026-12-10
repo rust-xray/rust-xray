@@ -12,7 +12,8 @@ use bytes::Bytes;
 use crate::config::xray::raw::OutboundObject;
 use crate::dns::DnsEngine;
 use crate::mux::encoder::{
-    encode_mux_end, encode_mux_keep_data, encode_mux_new_tcp, encode_mux_new_udp,
+    encode_mux_end, encode_mux_keep_data, encode_mux_keep_udp, encode_mux_new_tcp,
+    encode_mux_new_udp, encode_mux_new_udp_xudp,
 };
 use crate::mux::frame::{
     MuxCommand, MuxDestination, MuxFrame, MuxNetwork, MuxOption, MuxStatus,
@@ -20,8 +21,10 @@ use crate::mux::frame::{
 };
 use crate::mux::parser::read_mux_frame;
 use crate::mux::route_env::MuxRouteEnv;
-use crate::mux::session::handle_mux_cool_inbound;
-use crate::mux::session::handle_mux_cool_inbound_with_env;
+use crate::mux::session::{
+    handle_mux_cool_inbound, handle_mux_cool_inbound_with_env,
+    handle_mux_cool_inbound_with_env_and_idle_interval, handle_mux_cool_inbound_with_idle_interval,
+};
 use crate::mux::tcp_substreams::{handle_mux_tcp_command, MuxTcpSubstreams};
 use crate::mux::xudp::{XudpManager, XudpManagerConfig};
 use crate::routing::{RouteSocketMeta, RuntimeRouter};
@@ -221,6 +224,13 @@ where
 }
 
 fn freedom_route_env() -> MuxRouteEnv {
+    freedom_route_env_with_xudp(XudpManager::new_for_test(XudpManagerConfig {
+        expiry: Duration::from_secs(60),
+        sweep_interval: Duration::from_secs(3600),
+    }))
+}
+
+fn freedom_route_env_with_xudp(xudp: Arc<XudpManager>) -> MuxRouteEnv {
     let outbound = RuntimeOutboundManager::new();
     outbound
         .register_startup_outbound(&OutboundObject {
@@ -254,12 +264,67 @@ fn freedom_route_env() -> MuxRouteEnv {
         vision_mux_udp_only: false,
         udp_idle_timeout: Duration::from_secs(300),
         stats: None,
-        xudp: XudpManager::new_for_test(XudpManagerConfig {
-            expiry: Duration::from_secs(60),
-            sweep_interval: Duration::from_secs(3600),
-        }),
+        xudp,
         test_dispatch_counter: None,
     }
+}
+
+async fn read_mux_payload_for_id<R>(reader: &mut R, mux_id: u16) -> Bytes
+where
+    R: AsyncRead + Unpin,
+{
+    loop {
+        let frame = read_mux_frame_timeout(reader, Duration::from_secs(2))
+            .await
+            .expect("read response frame");
+        if frame.id() != mux_id {
+            continue;
+        }
+        assert_eq!(frame.status, MuxStatus::Keep);
+        return match frame.command {
+            MuxCommand::Data { payload } => payload,
+            MuxCommand::Udp { packet, .. } => packet,
+            other => panic!("expected data response, got {other:?}"),
+        };
+    }
+}
+
+async fn bind_mux_idle_tcp_echo() -> (
+    u16,
+    tokio::sync::oneshot::Receiver<bool>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind tcp echo");
+    let port = listener.local_addr().expect("tcp echo addr").port();
+    let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            let _ = closed_tx.send(false);
+            return;
+        };
+        let mut buf = [0u8; 1024];
+        loop {
+            match socket.read(&mut buf).await {
+                Ok(0) => {
+                    let _ = closed_tx.send(true);
+                    break;
+                }
+                Ok(len) => {
+                    if socket.write_all(&buf[..len]).await.is_err() {
+                        let _ = closed_tx.send(false);
+                        break;
+                    }
+                }
+                Err(_) => {
+                    let _ = closed_tx.send(false);
+                    break;
+                }
+            }
+        }
+    });
+    (port, closed_rx, task)
 }
 
 #[test]
@@ -644,6 +709,240 @@ fn failed_new_connection_closes_existing_children_with_parent() {
             .expect("existing child socket closes")
             .expect("probe close result"));
         drop(client);
+    });
+}
+
+#[tokio::test(start_paused = true)]
+async fn empty_mux_parent_expires_on_its_first_idle_check() {
+    let (mut client, mut server) = tokio::io::duplex(1024);
+    let mut task = tokio::spawn(async move {
+        handle_mux_cool_inbound_with_idle_interval(&mut server, Duration::from_secs(60)).await
+    });
+
+    tokio::task::yield_now().await;
+    assert!(!task.is_finished());
+    tokio::time::advance(Duration::from_secs(59)).await;
+    tokio::task::yield_now().await;
+    assert!(!task.is_finished());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::time::timeout(Duration::from_millis(1), &mut task)
+        .await
+        .expect("empty parent should expire")
+        .expect("join idle parent")
+        .expect("idle close");
+
+    let mut byte = [0; 1];
+    assert_eq!(client.read(&mut byte).await.expect("read parent EOF"), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn parent_idle_timer_is_cancelled_with_parent_future() {
+    let (_client, mut server) = tokio::io::duplex(1024);
+    let task = tokio::spawn(async move {
+        handle_mux_cool_inbound_with_idle_interval(&mut server, Duration::from_secs(60)).await
+    });
+    tokio::task::yield_now().await;
+    task.abort();
+    assert!(task.await.expect_err("cancelled parent").is_cancelled());
+}
+
+async fn bind_mux_idle_udp_echo(
+    prefix: &'static [u8],
+) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind UDP echo");
+    let address = socket.local_addr().expect("UDP echo addr");
+    let task = tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        loop {
+            let Ok((len, peer)) = socket.recv_from(&mut buf).await else {
+                break;
+            };
+            let mut response = Vec::with_capacity(prefix.len() + len);
+            response.extend_from_slice(prefix);
+            response.extend_from_slice(&buf[..len]);
+            if socket.send_to(&response, peer).await.is_err() {
+                break;
+            }
+        }
+    });
+    (address, task)
+}
+
+#[test]
+fn mixed_tcp_generic_udp_and_xudp_sessions_share_parent_and_expire_after_last_end() {
+    block_on(async {
+        let _udp_mode = EnvVarGuard::set(ENV_MUX_UDP_SEND_CLOSE_AFTER_RESPONSE, "0").await;
+        let (tcp_port, tcp_closed, tcp_task) = bind_mux_idle_tcp_echo().await;
+        let (generic_udp_address, generic_udp_task) = bind_mux_idle_udp_echo(b"generic:").await;
+        let (xudp_address, xudp_task) = bind_mux_idle_udp_echo(b"xudp:").await;
+        let xudp = XudpManager::new(XudpManagerConfig {
+            expiry: Duration::from_millis(100),
+            sweep_interval: Duration::from_millis(10),
+        });
+        let route_env = freedom_route_env_with_xudp(Arc::clone(&xudp));
+        let (mut client, mut server) = tokio::io::duplex(16 * 1024);
+        let idle_interval = Duration::from_millis(30);
+        let server_task = tokio::spawn(async move {
+            handle_mux_cool_inbound_with_env_and_idle_interval(
+                &mut server,
+                route_env,
+                idle_interval,
+            )
+            .await
+        });
+
+        let tcp_destination = VlessDestination::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST), tcp_port);
+        client
+            .write_all(&encode_mux_new_tcp(1, &tcp_destination, b"tcp-first"))
+            .await
+            .expect("open TCP session");
+        assert_eq!(
+            read_mux_payload_for_id(&mut client, 1).await.as_ref(),
+            b"tcp-first"
+        );
+
+        let generic_destination =
+            VlessDestination::Ip(generic_udp_address.ip(), generic_udp_address.port());
+        client
+            .write_all(&encode_mux_new_udp(2, &generic_destination, b"udp-first"))
+            .await
+            .expect("open generic UDP session");
+        assert_eq!(
+            read_mux_payload_for_id(&mut client, 2).await.as_ref(),
+            b"generic:udp-first"
+        );
+
+        let xudp_destination = VlessDestination::Ip(xudp_address.ip(), xudp_address.port());
+        let global_id = [41, 42, 43, 44, 45, 46, 47, 48];
+        client
+            .write_all(&encode_mux_new_udp_xudp(
+                3,
+                &xudp_destination,
+                &global_id,
+                b"xudp-first",
+            ))
+            .await
+            .expect("open XUDP session");
+        assert_eq!(
+            read_mux_payload_for_id(&mut client, 3).await.as_ref(),
+            b"xudp:xudp-first"
+        );
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !server_task.is_finished(),
+            "active TCP, generic UDP, and XUDP children must keep the parent open"
+        );
+
+        client
+            .write_all(&encode_mux_keep_data(1, b"tcp-continues").expect("TCP keep"))
+            .await
+            .expect("write TCP keep");
+        assert_eq!(
+            read_mux_payload_for_id(&mut client, 1).await.as_ref(),
+            b"tcp-continues"
+        );
+        client
+            .write_all(&encode_mux_keep_udp(
+                2,
+                &generic_destination,
+                b"udp-continues",
+            ))
+            .await
+            .expect("write generic UDP keep");
+        assert_eq!(
+            read_mux_payload_for_id(&mut client, 2).await.as_ref(),
+            b"generic:udp-continues"
+        );
+        client
+            .write_all(&encode_mux_keep_data(3, b"xudp-continues").expect("XUDP keep"))
+            .await
+            .expect("write XUDP keep");
+        assert_eq!(
+            read_mux_payload_for_id(&mut client, 3).await.as_ref(),
+            b"xudp:xudp-continues"
+        );
+
+        client
+            .write_all(&encode_mux_end(1))
+            .await
+            .expect("end TCP child");
+        assert!(tokio::time::timeout(Duration::from_secs(1), tcp_closed)
+            .await
+            .expect("TCP target closure deadline")
+            .expect("TCP close result"));
+        client
+            .write_all(&encode_mux_keep_udp(
+                2,
+                &generic_destination,
+                b"udp-survives-tcp",
+            ))
+            .await
+            .expect("keep generic UDP after TCP End");
+        assert_eq!(
+            read_mux_payload_for_id(&mut client, 2).await.as_ref(),
+            b"generic:udp-survives-tcp"
+        );
+        client
+            .write_all(&encode_mux_keep_data(3, b"xudp-survives-tcp").expect("XUDP keep"))
+            .await
+            .expect("keep XUDP after TCP End");
+        assert_eq!(
+            read_mux_payload_for_id(&mut client, 3).await.as_ref(),
+            b"xudp:xudp-survives-tcp"
+        );
+
+        client
+            .write_all(&encode_mux_end(2))
+            .await
+            .expect("end generic UDP child");
+        client
+            .write_all(&encode_mux_keep_data(3, b"xudp-survives-udp").expect("XUDP keep"))
+            .await
+            .expect("keep XUDP after generic UDP End");
+        assert_eq!(
+            read_mux_payload_for_id(&mut client, 3).await.as_ref(),
+            b"xudp:xudp-survives-udp"
+        );
+        client
+            .write_all(&encode_mux_end(3))
+            .await
+            .expect("end XUDP child");
+        let xudp_end =
+            tokio::time::timeout(Duration::from_millis(100), read_mux_frame(&mut client))
+                .await
+                .expect("XUDP End response deadline")
+                .expect("XUDP End response");
+        assert_eq!(xudp_end.mux_id, 3);
+        assert_eq!(xudp_end.status, MuxStatus::End);
+
+        let mut byte = [0; 1];
+        assert_eq!(
+            tokio::time::timeout(Duration::from_millis(500), client.read(&mut byte))
+                .await
+                .expect("empty parent expiration")
+                .expect("read parent EOF"),
+            0
+        );
+        server_task
+            .await
+            .expect("join parent relay")
+            .expect("relay");
+
+        tokio::time::timeout(Duration::from_millis(500), async {
+            while xudp.association_count().await != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("detached XUDP association expires and releases workers");
+        generic_udp_task.abort();
+        xudp_task.abort();
+        generic_udp_task
+            .await
+            .expect_err("generic UDP echo cancelled");
+        xudp_task.await.expect_err("XUDP echo cancelled");
+        tcp_task.await.expect("join TCP echo target");
     });
 }
 

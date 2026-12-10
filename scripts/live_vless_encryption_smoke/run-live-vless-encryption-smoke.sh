@@ -442,14 +442,14 @@ run_encrypted_generic_mux_udp_case() {
   local evidence=""
   server_log_contains "${server_log}" "VLESS mux relay started" && evidence+="vless_mux "
   server_log_contains "${server_log}" "generic mux udp session opened" && evidence+="generic_udp_open "
-  server_log_contains "${server_log}" "generic mux udp session active" && evidence+="generic_udp_active "
+  server_log_contains "${server_log}" "mux keep routed to existing generic udp association" && evidence+="generic_udp_active "
   if server_log_contains "${server_log}" "mux xudp substream opened|xudp association active"; then
     evidence+="xudp_detected "
   fi
 
   if [[ "${probe_ok}" -eq 1 ]] &&
     server_log_contains "${server_log}" "VLESS mux relay started" &&
-    server_log_contains "${server_log}" "generic mux udp session active" &&
+    server_log_contains "${server_log}" "mux keep routed to existing generic udp association" &&
     server_log_contains "${server_log}" "generic mux udp session closed" &&
     ! server_log_contains "${server_log}" "mux xudp substream opened|xudp association active"; then
     echo "PASS encrypted live generic Mux UDP"

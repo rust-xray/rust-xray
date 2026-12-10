@@ -63,6 +63,10 @@ impl MuxTcpSubstreams {
         mpsc::channel(TCP_DOWNLINK_QUEUE)
     }
 
+    pub fn len(&self) -> usize {
+        self.streams.len()
+    }
+
     #[cfg(test)]
     pub fn contains(&self, mux_id: u16) -> bool {
         self.streams.contains_key(&mux_id)

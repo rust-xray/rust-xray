@@ -34,6 +34,14 @@ pub(crate) enum RoutedUdpAssociation {
 }
 
 impl RoutedUdpAssociation {
+    #[cfg(test)]
+    pub(crate) fn local_addr_for_test(&self) -> Option<SocketAddr> {
+        match self {
+            Self::Freedom { socket, .. } => socket.local_addr().ok(),
+            Self::Vless(_) | Self::Blackhole => None,
+        }
+    }
+
     pub(crate) fn idle_timeout(&self, default: Duration) -> Duration {
         match self {
             Self::Blackhole => Duration::from_secs(rand::thread_rng().gen_range(30..=90)),

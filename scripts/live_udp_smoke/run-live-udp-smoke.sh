@@ -25,6 +25,7 @@ UDP_BLOCK_PORT="${UDP_BLOCK_PORT:-37999}"
 SMOKE_SERVER_LOG="${SMOKE_WORK_DIR}/server.log"
 SMOKE_CLIENT_LOG="${SMOKE_WORK_DIR}/client.log"
 SMOKE_RUST_XRAY_BIN="${SMOKE_RUST_XRAY_BIN:-${RUST_XRAY_BIN:-${REPO_ROOT}/target/release/rust-xray}}"
+SMOKE_XRAY_BIN="${SMOKE_XRAY_BIN:-${XRAY_BIN:-xray}}"
 SMOKE_UDP_SERVICES_PID=""
 SMOKE_REALITY_TARGET_PID=""
 SMOKE_FAILED=0
@@ -511,13 +512,14 @@ write_report() {
     else
       echo "WORKING TREE: clean"
     fi
-    echo "XRAY CLIENT: $(xray version 2>/dev/null | head -1 || echo unknown)"
-    echo "XRAY UPSTREAM MAIN: 5e245b082e6be8c8899c34410f488e8ab001aaba"
-    echo "TEST ENVIRONMENT: darwin loopback + local UDP services + Xray 26.3.27 client"
+    echo "XRAY CLIENT: $("${SMOKE_XRAY_BIN}" version 2>/dev/null | head -1 || echo unknown)"
+    echo "XRAY CLIENT SHA-256: $(smoke_binary_sha256 "${SMOKE_XRAY_BIN}")"
+    echo "XRAY UPSTREAM PIN: 52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120"
+    echo "TEST ENVIRONMENT: local loopback + pinned Xray 26.9.9 client"
     echo
     echo "LIVE INTEROP MATRIX"
     printf '%s\n' "${MATRIX_ROWS[@]}" | while IFS='|' read -r status path transport target notes evidence; do
-      printf '| %s | %s | %s | %s | Xray 26.3.27 | %s | %s | %s |\n' \
+      printf '| %s | %s | %s | %s | pinned Xray 26.9.9 | %s | %s | %s |\n' \
         "${path}" "${transport}" "${target}" "SOCKS→rust-xray" "${status}" "${evidence}" "${notes}"
     done
     echo
@@ -526,10 +528,25 @@ write_report() {
 }
 
 main() {
-  smoke_require_commands cargo python3 xray curl
+  smoke_require_commands cargo python3 curl
+  if [[ ! -x "${SMOKE_XRAY_BIN}" ]]; then
+    echo "error: official Xray client missing or not executable: ${SMOKE_XRAY_BIN}" >&2
+    return 1
+  fi
+  local xray_version
+  xray_version="$("${SMOKE_XRAY_BIN}" version 2>/dev/null | head -n1)"
+  if [[ "${xray_version}" != Xray\ 26.9.9\ * ]]; then
+    echo "error: expected pinned Xray 26.9.9 client, got: ${xray_version}" >&2
+    return 1
+  fi
   prepare_workspace
   build_rust_xray
   start_local_udp_services
+  if [[ "${SMOKE_ONLY_CASE:-}" == "xudp" ]]; then
+    matrix_xudp_raw
+    write_report
+    exit "${SMOKE_FAILED}"
+  fi
   matrix_native_udp_raw
   matrix_native_udp_domain
   matrix_generic_mux_dns

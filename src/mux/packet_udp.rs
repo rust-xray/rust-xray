@@ -239,6 +239,10 @@ impl MuxUdpSessionManager {
         self.sessions.lock().await.contains_key(&mux_id)
     }
 
+    pub(crate) async fn session_count(&self) -> usize {
+        self.sessions.lock().await.len()
+    }
+
     pub(crate) async fn is_current(&self, mux_id: u16, generation: u64) -> bool {
         self.sessions
             .lock()
