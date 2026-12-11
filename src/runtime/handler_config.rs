@@ -1054,6 +1054,34 @@ pub fn encode_outbound_from_startup(
         let dial = vless_outbound_dial_from_startup_object(outbound)?;
         return Ok(encode_vless_outbound_handler_config(&tag, &dial));
     }
+    if protocol == OutboundProtocol::Freedom {
+        let user_level = outbound
+            .extra
+            .get("settings")
+            .and_then(|settings| settings.get("userLevel"))
+            .map(|value| {
+                value
+                    .as_u64()
+                    .and_then(|level| u32::try_from(level).ok())
+                    .ok_or_else(|| {
+                        HandlerConfigError::invalid(
+                            "freedom outbound settings.userLevel must be a uint32",
+                        )
+                    })
+            })
+            .transpose()?
+            .unwrap_or_default();
+        let freedom = FreedomConfig {
+            user_level,
+            ..Default::default()
+        };
+        return Ok(OutboundHandlerConfig {
+            tag,
+            sender_settings: None,
+            proxy_settings: Some(encode_typed(&freedom, FREEDOM_CONFIG_TYPE)),
+            ..Default::default()
+        });
+    }
     Ok(encode_outbound_handler_config(&tag, protocol))
 }
 

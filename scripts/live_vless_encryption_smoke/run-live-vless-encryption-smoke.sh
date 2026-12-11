@@ -17,6 +17,7 @@ SMOKE_RUST_XRAY_BIN="${SMOKE_RUST_XRAY_BIN:-${RUST_XRAY_BIN:-${REPO_ROOT}/target
 SMOKE_SKIP_BUILD="${SMOKE_SKIP_BUILD:-0}"
 SMOKE_SKIP_LIVE="${SMOKE_SKIP_LIVE:-0}"
 SMOKE_UDP_ECHO_PORT="${SMOKE_ENC_UDP_ECHO_PORT:-38001}"
+SMOKE_ENC_HTTP_PATH="${SMOKE_ENC_HTTP_PATH:-/}"
 
 HTTP_LOG="${SMOKE_WORK_DIR}/http.log"
 UDP_SERVICES_LOG="${SMOKE_WORK_DIR}/udp-services.log"
@@ -176,7 +177,7 @@ run_encrypted_case() {
   SMOKE_CLIENT_PID="${client_pid}"
   smoke_wait_port 127.0.0.1 "${SMOKE_SOCKS_PORT}" "xray socks inbound (${label})" 40
 
-  local target_url="http://127.0.0.1:${SMOKE_LOCAL_HTTP_PORT}/"
+  local target_url="http://127.0.0.1:${SMOKE_LOCAL_HTTP_PORT}${SMOKE_ENC_HTTP_PATH}"
   local http_code
   http_code="$(curl -sS -o "${SMOKE_WORK_DIR}/curl-${label}.body" -w '%{http_code}' \
     -x "socks5h://127.0.0.1:${SMOKE_SOCKS_PORT}" -m 30 "${target_url}" || echo 000)"
@@ -231,7 +232,7 @@ run_encrypted_mux_tcp_case() {
   local http_code
   http_code="$(curl -sS -o "${SMOKE_WORK_DIR}/curl-${label}.body" -w '%{http_code}' \
     -x "socks5h://127.0.0.1:${SMOKE_SOCKS_PORT}" -m 30 \
-    "http://127.0.0.1:${SMOKE_LOCAL_HTTP_PORT}/" || echo 000)"
+    "http://127.0.0.1:${SMOKE_LOCAL_HTTP_PORT}${SMOKE_ENC_HTTP_PATH}" || echo 000)"
 
   smoke_stop_process "${client_pid}"
   smoke_stop_process "${server_pid}"
@@ -602,10 +603,14 @@ run_encrypted_vision_sequential() {
   SMOKE_CLIENT_PID="${client_pid}"
   smoke_wait_port 127.0.0.1 "${SMOKE_SOCKS_PORT}" "xray socks inbound (vision sequential)" 40
 
-  local target_url="http://127.0.0.1:${SMOKE_LOCAL_HTTP_PORT}/"
+  local target_url="http://127.0.0.1:${SMOKE_LOCAL_HTTP_PORT}${SMOKE_ENC_HTTP_PATH}"
+  local response_body="/dev/null"
+  if [[ "${SMOKE_ENC_CAPTURE_HTTP_BODY:-0}" == "1" ]]; then
+    response_body="${SMOKE_WORK_DIR}/curl-${label}.body"
+  fi
   for i in $(seq 1 "${SMOKE_VISION_SEQ_COUNT}"); do
     local http_code
-    http_code="$(curl -sS -o /dev/null -w '%{http_code}' \
+    http_code="$(curl -sS -o "${response_body}" -w '%{http_code}' \
       -x "socks5h://127.0.0.1:${SMOKE_SOCKS_PORT}" -m 30 "${target_url}" || echo 000)"
     if [[ "${http_code}" == "200" ]]; then
       pass=$((pass + 1))

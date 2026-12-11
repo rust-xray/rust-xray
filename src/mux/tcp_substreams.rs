@@ -1,5 +1,8 @@
 use std::collections::HashMap;
 use std::io::{Error, ErrorKind};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -38,6 +41,8 @@ struct MuxTcpEntry {
     writer: tokio::io::WriteHalf<crate::routing::RoutedProxyStream>,
     generation: u64,
     reader_task: JoinHandle<()>,
+    idle_task: Option<JoinHandle<()>>,
+    activity: Arc<AtomicBool>,
 }
 
 /// Parallel mux TCP substreams keyed by mux session id.
@@ -77,6 +82,9 @@ impl MuxTcpSubstreams {
             // The map entry owns its reader task. Abort on retirement so a disconnected child
             // cannot retain its socket or keep producing events after its mux_id is reused.
             entry.reader_task.abort();
+            if let Some(task) = entry.idle_task {
+                task.abort();
+            }
         }
     }
 
@@ -108,6 +116,9 @@ impl Drop for MuxTcpSubstreams {
     fn drop(&mut self) {
         for entry in self.streams.values() {
             entry.reader_task.abort();
+            if let Some(task) = &entry.idle_task {
+                task.abort();
+            }
         }
     }
 }
@@ -121,6 +132,7 @@ fn spawn_tcp_downlink_reader<R>(
     generation: u64,
     mut reader: R,
     downlink_tx: mpsc::Sender<(u16, u64, TcpDownlinkEvent)>,
+    activity: Arc<AtomicBool>,
 ) -> JoinHandle<()>
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
@@ -138,6 +150,7 @@ where
                 }
                 Ok(0) => continue,
                 Ok(_) => {
+                    activity.store(true, Ordering::Release);
                     if downlink_tx
                         .send((
                             mux_id,
@@ -161,11 +174,38 @@ where
     })
 }
 
+fn spawn_tcp_idle_monitor(
+    mux_id: u16,
+    generation: u64,
+    idle_timeout: Duration,
+    activity: Arc<AtomicBool>,
+    downlink_tx: mpsc::Sender<(u16, u64, TcpDownlinkEvent)>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        if idle_timeout.is_zero() {
+            let _ = downlink_tx
+                .send((mux_id, generation, TcpDownlinkEvent::Error))
+                .await;
+            return;
+        }
+        loop {
+            tokio::time::sleep(idle_timeout).await;
+            if !activity.swap(false, Ordering::AcqRel) {
+                let _ = downlink_tx
+                    .send((mux_id, generation, TcpDownlinkEvent::Error))
+                    .await;
+                return;
+            }
+        }
+    })
+}
+
 async fn open_tcp_child(
     active: &mut MuxTcpSubstreams,
     mux_id: u16,
     outbound: RoutedProxyStream,
     initial_payload: Bytes,
+    idle_timeout: Option<Duration>,
 ) -> MuxFrameActions {
     let (reader, mut writer) = tokio::io::split(outbound);
     if !initial_payload.is_empty() {
@@ -176,14 +216,31 @@ async fn open_tcp_child(
     }
 
     let generation = active.next_generation();
-    let reader_task =
-        spawn_tcp_downlink_reader(mux_id, generation, reader, active.downlink_tx.clone());
+    let activity = Arc::new(AtomicBool::new(!initial_payload.is_empty()));
+    let reader_task = spawn_tcp_downlink_reader(
+        mux_id,
+        generation,
+        reader,
+        active.downlink_tx.clone(),
+        Arc::clone(&activity),
+    );
+    let idle_task = idle_timeout.map(|timeout| {
+        spawn_tcp_idle_monitor(
+            mux_id,
+            generation,
+            timeout,
+            Arc::clone(&activity),
+            active.downlink_tx.clone(),
+        )
+    });
     active.streams.insert(
         mux_id,
         MuxTcpEntry {
             writer,
             generation,
             reader_task,
+            idle_task,
+            activity,
         },
     );
     debug!(mux_id, "mux substream opened");
@@ -222,7 +279,7 @@ pub(crate) async fn handle_mux_tcp_command(
                 destination = %destination_label,
                 "mux substream destination parsed"
             );
-            let outbound = if let Some(env) = route_env {
+            let (outbound, idle_timeout) = if let Some(env) = route_env {
                 let route_ctx = route_context_from_vless(
                     &env.inbound_tag,
                     &env.auth,
@@ -238,6 +295,11 @@ pub(crate) async fn handle_mux_tcp_command(
                     .await
                     .map_err(|err| Error::other(err.to_string()))?;
                 env.router.publish_route(&decision);
+                let idle_timeout = env
+                    .router
+                    .outbound_manager()
+                    .freedom_user_level(&decision.outbound_tag)
+                    .map(|level| env.policy.freedom_timeouts_for_level(level).connection_idle);
                 match connect_routed_outbound(
                     &decision.outbound_tag,
                     &destination.destination,
@@ -247,10 +309,11 @@ pub(crate) async fn handle_mux_tcp_command(
                 )
                 .await?
                 {
-                    RoutedOutbound::Tcp(stream) => {
-                        Box::new(stream) as crate::routing::RoutedProxyStream
-                    }
-                    RoutedOutbound::Stream(stream) => stream,
+                    RoutedOutbound::Tcp(stream) => (
+                        Box::new(stream) as crate::routing::RoutedProxyStream,
+                        idle_timeout,
+                    ),
+                    RoutedOutbound::Stream(stream) => (stream, idle_timeout),
                     RoutedOutbound::Blackhole => {
                         debug!(
                             mux_id = id,
@@ -279,10 +342,13 @@ pub(crate) async fn handle_mux_tcp_command(
                     }
                 }
             } else {
-                Box::new(connect_tcp_destination(&destination.destination).await?)
-                    as crate::routing::RoutedProxyStream
+                (
+                    Box::new(connect_tcp_destination(&destination.destination).await?)
+                        as crate::routing::RoutedProxyStream,
+                    Some(Duration::from_secs(300)),
+                )
             };
-            let actions = open_tcp_child(active, id, outbound, initial_payload).await;
+            let actions = open_tcp_child(active, id, outbound, initial_payload, idle_timeout).await;
             debug!(mux_id = id, destination = %destination_label, "mux substream open handled");
             return Ok(actions);
         }
@@ -298,6 +364,9 @@ pub(crate) async fn handle_mux_tcp_command(
                 warn!(mux_id = id, error = %err, "closing mux child after uplink write failure");
                 active.remove(id);
                 return Ok(mux_terminal_actions(vec![encode_mux_end(id)]));
+            }
+            if !payload.is_empty() {
+                entry.activity.store(true, Ordering::Release);
             }
         }
         MuxCommand::Close { .. } => {

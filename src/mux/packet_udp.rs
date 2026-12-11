@@ -1,12 +1,11 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use tokio::sync::{mpsc, Mutex, Notify};
+use tokio::sync::{mpsc, Mutex};
 use tokio::task::JoinHandle;
-use tokio::time::Instant;
 use tracing::{debug, warn};
 
 use crate::mux::encoder::encode_mux_udp_datagram;
@@ -46,8 +45,7 @@ struct MuxUdpSession {
     tasks: StdMutex<SessionTaskHandles>,
     sessions: Weak<Mutex<HashMap<u16, Arc<MuxUdpSession>>>>,
     idle_timeout: StdMutex<Duration>,
-    last_activity: StdMutex<Instant>,
-    activity: Notify,
+    activity_window: AtomicBool,
     response_events: MuxOutTx,
     task_aborts: Weak<StdMutex<HashMap<u64, Vec<tokio::task::AbortHandle>>>>,
     stats: Option<StatsSession>,
@@ -69,6 +67,10 @@ pub struct MuxUdpSessionManager {
 }
 
 const MUX_UDP_CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+fn activity_window_expired(activity_window: &AtomicBool) -> bool {
+    !activity_window.swap(false, Ordering::AcqRel)
+}
 
 impl MuxUdpSessionManager {
     pub fn new() -> Self {
@@ -148,8 +150,7 @@ impl MuxUdpSessionManager {
             }),
             sessions: Arc::downgrade(&self.sessions),
             idle_timeout: StdMutex::new(self.idle_timeout),
-            last_activity: StdMutex::new(Instant::now()),
-            activity: Notify::new(),
+            activity_window: AtomicBool::new(false),
             response_events: udp_tx.clone(),
             task_aborts: Arc::downgrade(&self.task_aborts),
             stats: route_env.and_then(|env| env.stats.clone()),
@@ -346,9 +347,6 @@ async fn initialize_udp_session(
         *session.outbound.lock().await = Some(outbound);
         *status = MuxUdpSessionStatus::Active;
     }
-    if let Ok(mut last_activity) = session.last_activity.lock() {
-        *last_activity = Instant::now();
-    }
     start_session_workers(&session, uplink_rx, downlink_rx, udp_tx);
     if has_downlink {
         ensure_downlink_task(&session).await;
@@ -394,17 +392,7 @@ impl MuxUdpSession {
     }
 
     fn record_activity(&self) {
-        if let Ok(mut last_activity) = self.last_activity.lock() {
-            *last_activity = Instant::now();
-        }
-        self.activity.notify_one();
-    }
-
-    fn last_activity(&self) -> Instant {
-        *self
-            .last_activity
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.activity_window.store(true, Ordering::Release);
     }
 }
 
@@ -490,19 +478,19 @@ fn start_session_workers(
 
     let idle_session = Arc::clone(session);
     let idle = tokio::spawn(async move {
+        let timeout = idle_session.idle_timeout();
+        if timeout.is_zero() {
+            terminate_session(&idle_session, SessionTaskKind::Idle, false).await;
+            return;
+        }
         loop {
             if *idle_session.status.lock().await != MuxUdpSessionStatus::Active {
                 break;
             }
-            let deadline = idle_session.last_activity() + idle_session.idle_timeout();
-            tokio::select! {
-                _ = tokio::time::sleep_until(deadline) => {
-                    if idle_session.last_activity() + idle_session.idle_timeout() <= Instant::now() {
-                        terminate_session(&idle_session, SessionTaskKind::Idle, false).await;
-                        break;
-                    }
-                }
-                _ = idle_session.activity.notified() => {}
+            tokio::time::sleep(timeout).await;
+            if activity_window_expired(&idle_session.activity_window) {
+                terminate_session(&idle_session, SessionTaskKind::Idle, false).await;
+                break;
             }
         }
     });

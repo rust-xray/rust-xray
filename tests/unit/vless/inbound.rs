@@ -4,6 +4,36 @@ use crate::vless::config::VlessClient;
 use crate::vless::protocol::{VlessCommand, VlessDestination};
 use std::net::{IpAddr, Ipv4Addr};
 
+#[tokio::test(start_paused = true)]
+async fn routed_non_freedom_tcp_relay_does_not_apply_freedom_idle_timeout() {
+    let (mut client, relay_client) = tokio::io::duplex(128);
+    let (mut target, relay_target) = tokio::io::duplex(128);
+    let task = tokio::spawn(async move {
+        let mut outbound: crate::routing::RoutedProxyStream = Box::new(relay_target);
+        super::relay_vless_tcp_bidirectional(
+            relay_client,
+            &mut outbound,
+            None,
+            VisionDirectCapability::blocked_by_vless_encryption(),
+            None,
+            false,
+            None,
+        )
+        .await
+    });
+
+    tokio::time::sleep(std::time::Duration::from_secs(301)).await;
+    assert!(!task.is_finished());
+
+    client.write_all(b"still-open").await.unwrap();
+    let mut received = [0; 10];
+    target.read_exact(&mut received).await.unwrap();
+    assert_eq!(&received, b"still-open");
+
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+}
+
 const USER_ID: uuid::Uuid =
     uuid::Uuid::from_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
 
@@ -233,7 +263,7 @@ async fn mux_route_environment_keeps_authenticated_connection_stats() {
         Some(&stats),
         &RouteSocketMeta::default(),
         false,
-        std::time::Duration::from_secs(300),
+        crate::vless::VlessInboundPolicy::default(),
     )
     .expect("mux route env");
 

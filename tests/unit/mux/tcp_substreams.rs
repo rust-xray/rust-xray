@@ -40,14 +40,22 @@ fn install_duplex_child(active: &mut MuxTcpSubstreams, mux_id: u16, stream: Dupl
     let stream: RoutedProxyStream = Box::new(stream);
     let (reader, writer) = tokio::io::split(stream);
     let generation = active.next_generation();
-    let reader_task =
-        spawn_tcp_downlink_reader(mux_id, generation, reader, active.downlink_tx.clone());
+    let activity = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reader_task = spawn_tcp_downlink_reader(
+        mux_id,
+        generation,
+        reader,
+        active.downlink_tx.clone(),
+        Arc::clone(&activity),
+    );
     active.streams.insert(
         mux_id,
         MuxTcpEntry {
             writer,
             generation,
             reader_task,
+            idle_task: None,
+            activity,
         },
     );
     generation
@@ -132,6 +140,7 @@ fn failed_initial_payload_write_returns_end_without_registering_child() {
             48,
             Box::new(stream),
             Bytes::from_static(b"initial"),
+            None,
         )
         .await;
 
@@ -220,7 +229,13 @@ fn tcp_downlink_queue_applies_backpressure_without_losing_chunks() {
             polls: Arc::clone(&polls),
         };
         let (downlink_tx, mut downlink_rx) = tokio::sync::mpsc::channel(1);
-        let reader_task = spawn_tcp_downlink_reader(49, 9, reader, downlink_tx);
+        let reader_task = spawn_tcp_downlink_reader(
+            49,
+            9,
+            reader,
+            downlink_tx,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
 
         tokio::time::timeout(Duration::from_secs(1), async {
             while polls.load(Ordering::SeqCst) < 2 {
@@ -257,7 +272,13 @@ fn tcp_downlink_queue_applies_backpressure_without_losing_chunks() {
 fn outbound_read_error_emits_terminal_event_for_child_cleanup() {
     block_on(async {
         let (downlink_tx, mut downlink_rx) = tokio::sync::mpsc::channel(1);
-        let reader_task = spawn_tcp_downlink_reader(46, 7, FailingReader, downlink_tx);
+        let reader_task = spawn_tcp_downlink_reader(
+            46,
+            7,
+            FailingReader,
+            downlink_tx,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
         reader_task.await.expect("reader task joins");
 
         assert_eq!(
@@ -265,6 +286,36 @@ fn outbound_read_error_emits_terminal_event_for_child_cleanup() {
             (46, 7, TcpDownlinkEvent::Error)
         );
     });
+}
+
+#[tokio::test(start_paused = true)]
+async fn mux_tcp_child_uses_resolved_freedom_idle_timeout() {
+    let (downlink_tx, mut downlink_rx) = MuxTcpSubstreams::downlink_channel();
+    let mut active = MuxTcpSubstreams::new(downlink_tx);
+    let (stream, _peer) = tokio::io::duplex(128);
+    let actions = open_tcp_child(
+        &mut active,
+        52,
+        Box::new(stream),
+        Bytes::new(),
+        Some(Duration::from_millis(5)),
+    )
+    .await;
+    assert!(actions.frames.is_empty());
+
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_millis(5)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        downlink_rx.try_recv().expect("idle child timeout event"),
+        (
+            52,
+            active.streams.get(&52).unwrap().generation,
+            TcpDownlinkEvent::Error
+        )
+    );
+    active.remove(52);
+    assert!(!active.contains(52));
 }
 
 #[test]

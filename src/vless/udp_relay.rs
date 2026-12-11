@@ -14,9 +14,7 @@ use crate::stats::StatsConnection;
 use crate::vless::udp_framing::{
     encode_vless_udp_packet, VlessUdpPacketDecoder, VLESS_UDP_MAX_PACKET_LEN,
 };
-use crate::vless::udp_session::{
-    VlessUdpRelayOptions, DEFAULT_VLESS_UDP_CONNECTION_IDLE, DEFAULT_VLESS_UDP_UPLINK_ONLY,
-};
+use crate::vless::udp_session::{random_blackhole_inactivity_timeout, VlessUdpRelayOptions};
 
 const UDP_RELAY_READ_BUF: usize = 16 * 1024;
 
@@ -132,6 +130,13 @@ where
     let mut uplink_bytes = 0;
     let mut downlink_bytes = 0;
     let has_downlink = !blackhole && (udp.is_some() || vless.is_some());
+    let connection_idle = if blackhole {
+        options
+            .blackhole_inactivity_timeout
+            .unwrap_or_else(random_blackhole_inactivity_timeout)
+    } else {
+        options.connection_idle
+    };
 
     // Keep both directions in the relay future. Cancellation and errors drop
     // pending socket I/O along with the association.
@@ -203,12 +208,19 @@ where
             }
         };
         tokio::pin!(uplink, downlink);
+        let inactivity = wait_for_inactivity(&activity, connection_idle);
+        tokio::pin!(inactivity);
 
         tokio::select! {
-            _ = wait_for_inactivity(&activity, DEFAULT_VLESS_UDP_CONNECTION_IDLE) => {}
+            _ = &mut inactivity => {}
             result = &mut uplink => {
                 result?;
-                if has_downlink {
+                if blackhole {
+                    // Xray's Blackhole keeps draining until its randomized
+                    // ActivityTimer window is quiet. Keep the existing sampled
+                    // window across uplink EOF instead of restarting its clock.
+                    inactivity.as_mut().await;
+                } else if has_downlink {
                     activity.store(false, Ordering::Relaxed);
                     tokio::select! {
                         _ = wait_for_inactivity(&activity, options.downlink_grace_after_uplink_eof) => {}
@@ -220,7 +232,7 @@ where
                 result?;
                 activity.store(false, Ordering::Relaxed);
                 tokio::select! {
-                    _ = wait_for_inactivity(&activity, DEFAULT_VLESS_UDP_UPLINK_ONLY) => {}
+                        _ = wait_for_inactivity(&activity, options.uplink_only) => {}
                     result = &mut uplink => result?,
                 }
             }

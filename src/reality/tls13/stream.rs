@@ -1688,6 +1688,22 @@ where
     relay_split_bidirectional_with_overflow_alert(reader, writer, outbound).await
 }
 
+/// REALITY split relay using the routed Freedom timeout policy while retaining
+/// the useless-record overflow alert path and directional half-close behavior.
+pub async fn relay_tls13_split_bidirectional_with_timeouts<S, T>(
+    reader: RealityTls13ClientReader<ReadHalf<S>>,
+    writer: RealityTls13ClientWriter<WriteHalf<S>>,
+    outbound: T,
+    timeouts: crate::vless::policy::VlessTimeoutPolicy,
+) -> io::Result<(u64, u64)>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    T: AsyncRead + AsyncWrite + Unpin,
+{
+    relay_split_bidirectional_with_overflow_alert_and_timeouts(reader, writer, outbound, timeouts)
+        .await
+}
+
 /// Split reader/writer relay with useless-record overflow alert emission on the alert writer.
 pub async fn relay_split_bidirectional_with_overflow_alert<R, W, T>(
     mut reader: R,
@@ -1720,6 +1736,117 @@ where
             };
             Ok((client_to_dest, dest_to_client))
         }
+    }
+}
+
+pub async fn relay_split_bidirectional_with_overflow_alert_and_timeouts<R, W, T>(
+    mut reader: R,
+    mut writer: W,
+    outbound: T,
+    timeouts: crate::vless::policy::VlessTimeoutPolicy,
+) -> io::Result<(u64, u64)>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin + Tls13OverflowAlertWriter,
+    T: AsyncRead + AsyncWrite + Unpin,
+{
+    if timeouts.connection_idle.is_zero() {
+        return Err(io::Error::new(
+            ErrorKind::TimedOut,
+            "freedom connection idle timeout",
+        ));
+    }
+
+    let activity = Arc::new(AtomicBool::new(false));
+    let (mut outbound_reader, mut outbound_writer) = split(outbound);
+    let uplink_activity = Arc::clone(&activity);
+    let downlink_activity = Arc::clone(&activity);
+    let mut uplink = Box::pin(copy_with_activity(
+        &mut reader,
+        &mut outbound_writer,
+        uplink_activity,
+    ));
+    let mut downlink = Box::pin(copy_with_activity(
+        &mut outbound_reader,
+        &mut writer,
+        downlink_activity,
+    ));
+    let mut uplink_active = true;
+    let mut downlink_active = true;
+    let mut timeout = timeouts.connection_idle;
+    let mut deadline = tokio::time::Instant::now() + timeout;
+    let mut uplink_bytes = 0;
+    let mut downlink_bytes = 0;
+
+    loop {
+        if !uplink_active && !downlink_active {
+            return Ok((uplink_bytes, downlink_bytes));
+        }
+        tokio::select! {
+            result = &mut uplink, if uplink_active => {
+                match result {
+                    Ok(bytes) => {
+                        uplink_bytes = bytes;
+                        uplink_active = false;
+                        if downlink_active {
+                            timeout = timeouts.downlink_only;
+                            if timeout.is_zero() {
+                                return Err(io::Error::new(ErrorKind::TimedOut, "freedom downlink-only timeout"));
+                            }
+                            activity.store(false, Ordering::Release);
+                            deadline = tokio::time::Instant::now() + timeout;
+                        }
+                    }
+                    Err(err) => {
+                        drop(uplink);
+                        drop(downlink);
+                        return handle_split_relay_reader_overflow(&mut writer, err).await;
+                    }
+                }
+            }
+            result = &mut downlink, if downlink_active => {
+                downlink_bytes = result?;
+                downlink_active = false;
+                if uplink_active {
+                    timeout = timeouts.uplink_only;
+                    if timeout.is_zero() {
+                        return Err(io::Error::new(ErrorKind::TimedOut, "freedom uplink-only timeout"));
+                    }
+                    activity.store(false, Ordering::Release);
+                    deadline = tokio::time::Instant::now() + timeout;
+                }
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                if activity.swap(false, Ordering::AcqRel) {
+                    deadline += timeout;
+                } else {
+                    return Err(io::Error::new(ErrorKind::TimedOut, "freedom connection idle timeout"));
+                }
+            }
+        }
+    }
+}
+
+async fn copy_with_activity<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    activity: Arc<AtomicBool>,
+) -> io::Result<u64>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut buffer = [0u8; 8192];
+    let mut copied = 0u64;
+    loop {
+        let read = reader.read(&mut buffer).await?;
+        if read == 0 {
+            writer.shutdown().await?;
+            return Ok(copied);
+        }
+        writer.write_all(&buffer[..read]).await?;
+        copied += read as u64;
+        activity.store(true, Ordering::Release);
     }
 }
 

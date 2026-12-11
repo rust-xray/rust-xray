@@ -3,7 +3,10 @@
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
+use prost::Message;
+
 use crate::api::proto::core::OutboundHandlerConfig;
+use crate::api::proto::proxy::freedom::Config as FreedomConfig;
 use crate::config::xray::raw::OutboundObject;
 use crate::runtime::commander_listener::CommanderOutboundListener;
 use crate::runtime::handler_config::{
@@ -266,6 +269,23 @@ impl RuntimeOutboundManager {
             .entries
             .get(tag)
             .map(|entry| entry.protocol.clone())
+    }
+
+    /// Xray Freedom chooses timeout policy by its configured `settings.userLevel`.
+    /// Omitted settings and omitted userLevel both resolve to level zero.
+    pub fn freedom_user_level(&self, tag: &str) -> Option<u32> {
+        let registry = self.registry.read().expect("outbound registry lock");
+        let entry = registry.entries.get(tag)?;
+        if entry.protocol != OutboundProtocol::Freedom {
+            return None;
+        }
+        let typed = entry.handler_config.proxy_settings.as_ref()?;
+        if typed.r#type != crate::runtime::handler_config::FREEDOM_CONFIG_TYPE {
+            return None;
+        }
+        FreedomConfig::decode(typed.value.as_slice())
+            .ok()
+            .map(|config| config.user_level)
     }
 
     /// Stored proto config for a registered outbound (dial-time decoding).

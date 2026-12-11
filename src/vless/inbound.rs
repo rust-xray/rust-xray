@@ -9,14 +9,16 @@ use crate::mux::{
 };
 use crate::outbound::freedom::{
     connect_tcp_destination, connect_udp_destination_with_runtime, format_vless_destination,
-    forward_tcp_initial_payload, relay_tcp_bidirectional,
+    forward_tcp_initial_payload, relay_tcp_bidirectional, relay_tcp_bidirectional_with_timeouts,
 };
 use crate::outbound::runtime::OutboundConnectRuntime;
 use crate::reality::stages::{self, stage_error, RealityAcceptedStage};
 use crate::reality::tls13::{
-    relay_split_bidirectional_with_overflow_alert, relay_tls13_split_bidirectional,
-    useless_record_overflow_limit, ApplicationStreamDirectRelay, RealityTls13ApplicationStream,
-    RealityTls13RelaySplit, SplitMuxInbound,
+    relay_split_bidirectional_with_overflow_alert,
+    relay_split_bidirectional_with_overflow_alert_and_timeouts, relay_tls13_split_bidirectional,
+    relay_tls13_split_bidirectional_with_timeouts, useless_record_overflow_limit,
+    ApplicationStreamDirectRelay, RealityTls13ApplicationStream, RealityTls13RelaySplit,
+    SplitMuxInbound,
 };
 use crate::routing::{connect_routed_outbound, NetworkKind, RouteSocketMeta, RuntimeRouter};
 use crate::runtime::VlessInboundAuthContext;
@@ -356,6 +358,8 @@ async fn relay_vless_tcp_bidirectional<S>(
     outbound: &mut crate::routing::RoutedProxyStream,
     vision: Option<(SharedTrafficState, [u8; 16])>,
     vision_direct: VisionDirectCapability,
+    timeouts: Option<crate::vless::policy::VlessTimeoutPolicy>,
+    initial_activity: bool,
     _stats: Option<&StatsConnection>,
 ) -> std::io::Result<(u64, u64)>
 where
@@ -363,12 +367,35 @@ where
 {
     let direct_relay = vision_direct.direct_relay();
     let probed_client = RelayClientWriteProbe::new(client_stream);
-    let relay_result = if let Some((traffic, user_uuid)) = vision {
-        let vision_client =
-            VisionRelayStream::new(probed_client, traffic, user_uuid, direct_relay.clone());
-        relay_tcp_bidirectional(vision_client, outbound, None).await
-    } else {
-        relay_tcp_bidirectional(probed_client, outbound, None).await
+    let relay_result = match vision {
+        Some((traffic, user_uuid)) => {
+            let vision_client =
+                VisionRelayStream::new(probed_client, traffic, user_uuid, direct_relay.clone());
+            match timeouts {
+                Some(timeouts) => {
+                    relay_tcp_bidirectional_with_timeouts(
+                        vision_client,
+                        outbound,
+                        timeouts,
+                        initial_activity,
+                    )
+                    .await
+                }
+                None => relay_tcp_bidirectional(vision_client, outbound, None).await,
+            }
+        }
+        None => match timeouts {
+            Some(timeouts) => {
+                relay_tcp_bidirectional_with_timeouts(
+                    probed_client,
+                    outbound,
+                    timeouts,
+                    initial_activity,
+                )
+                .await
+            }
+            None => relay_tcp_bidirectional(probed_client, outbound, None).await,
+        },
     };
 
     if direct_relay
@@ -393,6 +420,8 @@ struct VlessTcpRelayPrepared<S> {
     stream: S,
     outbound: crate::routing::RoutedProxyStream,
     vision: Option<(SharedTrafficState, [u8; 16])>,
+    timeouts: Option<crate::vless::policy::VlessTimeoutPolicy>,
+    initial_activity: bool,
     auth: VlessAuthenticatedClient,
     destination: String,
     command: VlessCommand,
@@ -404,6 +433,7 @@ struct VlessUdpRelayPrepared<S> {
     target: Option<std::net::SocketAddr>,
     udp_vless: Option<Arc<crate::vless::outbound::VlessOutboundUdpAssociation>>,
     blackhole: bool,
+    relay_options: VlessUdpRelayOptions,
     initial_payload: Vec<u8>,
     auth: VlessAuthenticatedClient,
     destination: String,
@@ -638,6 +668,7 @@ where
     } else {
         legacy_stats.cloned().map(Arc::new)
     };
+    let inbound_policy = inbound_policy_from_sources(auth_ctx, stats_state.as_deref());
     debug!(
         stage = stages::VLESS_AUTH_OK,
         duration_ms = vless_started.elapsed().as_millis(),
@@ -802,6 +833,16 @@ where
         let mut udp_target = None;
         let mut udp_vless: Option<Arc<crate::vless::outbound::VlessOutboundUdpAssociation>> = None;
         let mut blackhole = false;
+        // Keep the historical relay defaults for a routed non-Freedom UDP
+        // association; this Freedom policy applies only to direct or selected
+        // Freedom routes.
+        let mut relay_options = if router.is_none() {
+            VlessUdpRelayOptions::from_env_with_policy(
+                &inbound_policy.freedom_timeouts_for_level(0),
+            )
+        } else {
+            VlessUdpRelayOptions::from_env()
+        };
 
         if let Some(router) = router {
             let route_ctx = crate::routing::route_context_from_vless(
@@ -824,6 +865,11 @@ where
                         "VLESS UDP route selected"
                     );
                     let outbound_manager = router.outbound_manager();
+                    if let Some(level) = outbound_manager.freedom_user_level(&decision.outbound_tag)
+                    {
+                        let timeouts = inbound_policy.freedom_timeouts_for_level(level);
+                        relay_options = VlessUdpRelayOptions::from_env_with_policy(&timeouts);
+                    }
                     if outbound_manager.is_commander_outbound(&decision.outbound_tag) {
                         return Err(stage_error(
                             RealityAcceptedStage::Vless,
@@ -922,6 +968,7 @@ where
                 target: udp_target,
                 udp_vless,
                 blackhole,
+                relay_options,
                 initial_payload,
                 auth,
                 destination,
@@ -941,6 +988,14 @@ where
         ));
     }
 
+    // Without a router this handler dials the default Freedom path directly.
+    // With routing enabled, only a selected Freedom outbound supplies this
+    // stage's timeout; other outbound protocols own their own policy.
+    let mut freedom_timeouts = if router.is_none() {
+        inbound_policy.routed_freedom_timeouts(Some(0))
+    } else {
+        None
+    };
     let mut outbound = if let Some(router) = router {
         let route_ctx = crate::routing::route_context_from_vless(
             &auth.inbound_tag,
@@ -962,6 +1017,9 @@ where
                     "VLESS route selected"
                 );
                 let outbound_manager = router.outbound_manager();
+                if let Some(level) = outbound_manager.freedom_user_level(&decision.outbound_tag) {
+                    freedom_timeouts = inbound_policy.routed_freedom_timeouts(Some(level));
+                }
                 if outbound_manager.is_commander_outbound(&decision.outbound_tag) {
                     on_ready_to_respond()
                         .await
@@ -1136,6 +1194,8 @@ where
             stream,
             outbound,
             vision,
+            timeouts: freedom_timeouts,
+            initial_activity: !initial_payload.is_empty(),
             auth,
             destination,
             command: inbound.request.command,
@@ -1246,6 +1306,7 @@ where
         target,
         udp_vless,
         blackhole,
+        relay_options,
         initial_payload,
         auth,
         destination,
@@ -1258,7 +1319,7 @@ where
             association,
             initial_payload,
             stats,
-            VlessUdpRelayOptions::from_env(),
+            relay_options,
         )
         .await
     } else {
@@ -1269,7 +1330,7 @@ where
             blackhole,
             initial_payload,
             stats,
-            VlessUdpRelayOptions::from_env(),
+            relay_options,
         )
         .await
     };
@@ -1301,6 +1362,7 @@ where
         target,
         udp_vless,
         blackhole,
+        relay_options,
         initial_payload,
         auth,
         destination,
@@ -1315,7 +1377,7 @@ where
             association,
             initial_payload,
             stats,
-            VlessUdpRelayOptions::from_env(),
+            relay_options,
         )
         .await
     } else {
@@ -1327,7 +1389,7 @@ where
             blackhole,
             initial_payload,
             stats,
-            VlessUdpRelayOptions::from_env(),
+            relay_options,
         )
         .await
     };
@@ -1405,9 +1467,7 @@ where
                 stats.as_ref(),
                 socket_meta,
                 sniffing,
-                auth_ctx
-                    .vless_policy()
-                    .connection_idle_timeout_for_level(prepared.auth.level),
+                auth_ctx.vless_policy(),
             );
             return run_prepared_mux_relay(
                 prepared,
@@ -1433,6 +1493,8 @@ where
         stream,
         mut outbound,
         vision,
+        timeouts,
+        initial_activity,
         auth,
         destination,
         command,
@@ -1444,6 +1506,8 @@ where
         &mut outbound,
         vision,
         VisionDirectCapability::blocked_by_vless_encryption(),
+        timeouts,
+        initial_activity,
         stats.as_ref(),
     )
     .await;
@@ -1494,10 +1558,7 @@ where
                 stats.as_ref(),
                 socket_meta,
                 users.sniffing_enabled(),
-                mux_udp_idle_timeout_from_policy(
-                    stats_state.and_then(|state| state.policy_config.as_deref()),
-                    prepared.auth.level,
-                ),
+                inbound_policy_from_sources(None, stats_state),
             );
             return run_prepared_mux_relay(
                 prepared,
@@ -1523,6 +1584,8 @@ where
         stream,
         mut outbound,
         vision,
+        timeouts,
+        initial_activity,
         auth,
         destination,
         command,
@@ -1534,6 +1597,8 @@ where
         &mut outbound,
         vision,
         VisionDirectCapability::blocked_by_vless_encryption(),
+        timeouts,
+        initial_activity,
         stats.as_ref(),
     )
     .await;
@@ -1622,10 +1687,7 @@ where
                 stats.as_ref(),
                 socket_meta,
                 users.sniffing_enabled(),
-                mux_udp_idle_timeout_from_policy(
-                    stats_state.and_then(|state| state.policy_config.as_deref()),
-                    prepared.auth.level,
-                ),
+                inbound_policy_from_sources(None, stats_state),
             );
             return run_prepared_mux_relay(
                 prepared,
@@ -1650,6 +1712,8 @@ where
         stream,
         mut outbound,
         vision,
+        timeouts,
+        initial_activity,
         auth,
         destination,
         command,
@@ -1661,6 +1725,8 @@ where
         &mut outbound,
         vision,
         VisionDirectCapability::blocked_by_vless_encryption(),
+        timeouts,
+        initial_activity,
         stats.as_ref(),
     )
     .await;
@@ -1807,18 +1873,7 @@ where
                 stats.as_ref(),
                 socket_meta,
                 sniffing,
-                auth_ctx
-                    .map(|context| {
-                        context
-                            .vless_policy()
-                            .connection_idle_timeout_for_level(prepared.auth.level)
-                    })
-                    .unwrap_or_else(|| {
-                        mux_udp_idle_timeout_from_policy(
-                            stats_state.and_then(|state| state.policy_config.as_deref()),
-                            prepared.auth.level,
-                        )
-                    }),
+                inbound_policy_from_sources(auth_ctx, stats_state),
             );
             return run_prepared_reality_mux_relay(prepared, stats.as_ref(), mux_trace, route_env)
                 .await;
@@ -1837,9 +1892,11 @@ where
         stream,
         outbound,
         vision,
+        timeouts,
         auth,
         destination,
         command,
+        ..
     } = prepared;
 
     let RealityTls13RelaySplit {
@@ -1849,14 +1906,39 @@ where
     } = stream.split_for_relay()?;
     let relay_started = Instant::now();
     let vision_direct = VisionDirectCapability::from_reality_tls_split(direct_relay);
-    let relay_result = if let Some((traffic, user_uuid)) = vision {
-        let vision_reader =
-            VisionRelayReader::new(reader, Arc::clone(&traffic), vision_direct.direct_relay());
-        let vision_writer =
-            VisionRelayWriter::new(writer, traffic, user_uuid, vision_direct.direct_relay());
-        relay_split_bidirectional_with_overflow_alert(vision_reader, vision_writer, outbound).await
-    } else {
-        relay_tls13_split_bidirectional(reader, writer, outbound).await
+    let relay_result = match vision {
+        Some((traffic, user_uuid)) => {
+            let vision_reader =
+                VisionRelayReader::new(reader, Arc::clone(&traffic), vision_direct.direct_relay());
+            let vision_writer =
+                VisionRelayWriter::new(writer, traffic, user_uuid, vision_direct.direct_relay());
+            match timeouts {
+                Some(timeouts) => {
+                    relay_split_bidirectional_with_overflow_alert_and_timeouts(
+                        vision_reader,
+                        vision_writer,
+                        outbound,
+                        timeouts,
+                    )
+                    .await
+                }
+                None => {
+                    relay_split_bidirectional_with_overflow_alert(
+                        vision_reader,
+                        vision_writer,
+                        outbound,
+                    )
+                    .await
+                }
+            }
+        }
+        None => match timeouts {
+            Some(timeouts) => {
+                relay_tls13_split_bidirectional_with_timeouts(reader, writer, outbound, timeouts)
+                    .await
+            }
+            None => relay_tls13_split_bidirectional(reader, writer, outbound).await,
+        },
     };
 
     finish_vless_tcp_relay(
@@ -2131,6 +2213,24 @@ where
     Ok(())
 }
 
+fn inbound_policy_from_sources(
+    auth_ctx: Option<&VlessInboundAuthContext>,
+    stats_state: Option<&StatsState>,
+) -> VlessInboundPolicy {
+    auth_ctx
+        .map(VlessInboundAuthContext::vless_policy)
+        .or_else(|| {
+            stats_state.map(|state| {
+                state
+                    .policy_config
+                    .as_deref()
+                    .map(VlessInboundPolicy::from_policy_config_level_zero)
+                    .unwrap_or_default()
+            })
+        })
+        .unwrap_or_default()
+}
+
 fn mux_route_env(
     router: Option<&Arc<RuntimeRouter>>,
     auth: &VlessAuthenticatedClient,
@@ -2138,7 +2238,7 @@ fn mux_route_env(
     stats: Option<&StatsConnection>,
     socket_meta: &RouteSocketMeta,
     sniffing_enabled: bool,
-    udp_idle_timeout: std::time::Duration,
+    policy: VlessInboundPolicy,
 ) -> Option<MuxRouteEnv> {
     router.map(|router| MuxRouteEnv {
         router: Arc::clone(router),
@@ -2147,22 +2247,13 @@ fn mux_route_env(
         socket_meta: socket_meta.clone(),
         sniffing_enabled,
         vision_mux_udp_only,
-        udp_idle_timeout,
+        udp_idle_timeout: policy.connection_idle_timeout_for_level(Some(0)),
+        policy,
         stats: stats.map(|connection| connection.session().clone()),
         xudp: XudpManager::shared(),
         #[cfg(test)]
         test_dispatch_counter: None,
     })
-}
-
-fn mux_udp_idle_timeout_from_policy(
-    policy: Option<&crate::config::PolicyConfig>,
-    level: Option<u32>,
-) -> std::time::Duration {
-    policy
-        .map(crate::vless::VlessInboundPolicy::from_policy_config_level_zero)
-        .unwrap_or_default()
-        .connection_idle_timeout_for_level(level)
 }
 
 /// Placeholder entry point for future VLESS inbound handling.

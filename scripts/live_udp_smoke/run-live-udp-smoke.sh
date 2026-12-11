@@ -207,7 +207,11 @@ warm_stack() {
   : >"${SMOKE_CLIENT_LOG}"
   smoke_start_server "${server_config}"
   wait_for_server_listener
-  smoke_start_client "${client_config}"
+  if [[ "${SMOKE_ONLY_CASE:-}" == "native-udp" ]]; then
+    XRAY_CONE_DISABLED=true smoke_start_client "${client_config}"
+  else
+    smoke_start_client "${client_config}"
+  fi
   curl -sS -o /dev/null -m 30 \
     -x "socks5h://127.0.0.1:${SMOKE_SOCKS_PORT}" \
     "${SMOKE_QUICK_URL}" >>"${SMOKE_WORK_DIR}/warmup.log" 2>&1 || true
@@ -234,9 +238,11 @@ matrix_native_udp_raw() {
   local client="${SMOKE_WORK_DIR}/client-native-udp.json"
   write_client_config "${client}" "" 0
   if run_case "native-udp-raw" "${SERVER_EMPTY}" "${client}" \
-    python3 "${SCRIPT_DIR}/udp-probes.py" echo "${SMOKE_SOCKS_PORT}" "127.0.0.1" "${UDP_ECHO_PORT}" 3; then
+      python3 "${SCRIPT_DIR}/udp-probes.py" echo "${SMOKE_SOCKS_PORT}" "127.0.0.1" "${UDP_ECHO_PORT}" 3 &&
+    grep -Fq 'command=Udp' "${SMOKE_SERVER_LOG}" &&
+    grep -Fq 'VLESS UDP route selected' "${SMOKE_SERVER_LOG}"; then
     record_row "PASS" "Native UDP" "raw/REALITY" "127.0.0.1:${UDP_ECHO_PORT}" \
-      "3 echo datagrams" "vless udp relay completed=$(count_log 'vless udp relay completed')"
+      "3 exact echo datagrams" "command=Udp; VLESS UDP route selected"
   else
     record_row "FAIL" "Native UDP" "raw/REALITY" "127.0.0.1:${UDP_ECHO_PORT}" \
       "echo probe failed" "see ${SMOKE_WORK_DIR}/native-udp-raw.log"
@@ -544,6 +550,11 @@ main() {
   start_local_udp_services
   if [[ "${SMOKE_ONLY_CASE:-}" == "xudp" ]]; then
     matrix_xudp_raw
+    write_report
+    exit "${SMOKE_FAILED}"
+  fi
+  if [[ "${SMOKE_ONLY_CASE:-}" == "native-udp" ]]; then
+    matrix_native_udp_raw
     write_report
     exit "${SMOKE_FAILED}"
   fi

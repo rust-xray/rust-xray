@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
-use crate::config::xray::raw::OutboundObject;
+use crate::config::xray::raw::{OutboundObject, PolicyConfig, PolicyLevel};
 use crate::dns::DnsEngine;
 use crate::mux::encoder::{
     encode_mux_end, encode_mux_keep_data, encode_mux_keep_udp, encode_mux_new_tcp,
@@ -69,6 +69,28 @@ fn freedom_router() -> Arc<RuntimeRouter> {
     .expect("router")
 }
 
+fn freedom_router_with_user_level(user_level: u32) -> Arc<RuntimeRouter> {
+    let outbound = RuntimeOutboundManager::new();
+    outbound
+        .register_startup_outbound(&OutboundObject {
+            tag: Some("direct".to_string()),
+            protocol: Some("freedom".to_string()),
+            extra: std::collections::BTreeMap::from([(
+                "settings".to_string(),
+                serde_json::json!({"userLevel": user_level}),
+            )]),
+        })
+        .expect("freedom outbound");
+    RuntimeRouter::new(
+        None,
+        outbound,
+        Arc::new(DnsEngine::with_mux_defaults()),
+        false,
+        None,
+    )
+    .expect("router")
+}
+
 fn blackhole_router() -> Arc<RuntimeRouter> {
     let outbound = RuntimeOutboundManager::new();
     outbound
@@ -112,6 +134,7 @@ fn test_route_env(
         sniffing_enabled: false,
         vision_mux_udp_only,
         udp_idle_timeout: std::time::Duration::from_secs(300),
+        policy: crate::vless::VlessInboundPolicy::default(),
         stats: None,
         xudp,
         test_dispatch_counter: None,
@@ -131,6 +154,7 @@ fn test_route_env_with_dispatch_counter(
         sniffing_enabled: false,
         vision_mux_udp_only: false,
         udp_idle_timeout: std::time::Duration::from_secs(300),
+        policy: crate::vless::VlessInboundPolicy::default(),
         stats: None,
         xudp,
         test_dispatch_counter: Some(dispatch_counter),
@@ -403,6 +427,88 @@ async fn xudp_detach_marks_expiring_and_sweep_removes() {
     manager.force_expired_for_test(global_id).await;
     manager.sweep_expired_now().await;
     assert_eq!(manager.association_count().await, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn xudp_freedom_idle_policy_expires_route_but_preserves_global_grace() {
+    let manager = short_expiry_manager();
+    let router = freedom_router_with_user_level(9);
+    let mut route_env = test_route_env(router, Arc::clone(&manager), false);
+    route_env.policy =
+        crate::vless::VlessInboundPolicy::from_policy_config_level_zero(&PolicyConfig {
+            levels: std::collections::BTreeMap::from([
+                (
+                    "0".to_string(),
+                    PolicyLevel {
+                        extra: std::collections::BTreeMap::from([(
+                            "connIdle".to_string(),
+                            serde_json::Value::from(5),
+                        )]),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "9".to_string(),
+                    PolicyLevel {
+                        extra: std::collections::BTreeMap::from([(
+                            "connIdle".to_string(),
+                            serde_json::Value::from(1),
+                        )]),
+                        ..Default::default()
+                    },
+                ),
+            ]),
+            ..Default::default()
+        });
+    route_env.auth.level = Some(42);
+    route_env.udp_idle_timeout = Duration::from_secs(5);
+    let global_id = [8, 8, 8, 8, 8, 8, 8, 8];
+    let destination = VlessDestination::Ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)), 9);
+    let (udp_tx, mut udp_rx) = mpsc::channel(64);
+    manager
+        .handle_new(global_id, 4, destination, Bytes::new(), &route_env, udp_tx)
+        .await
+        .expect("new association");
+    assert!(manager
+        .outbound_local_addr_for_test(global_id)
+        .await
+        .is_some());
+
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::advance(Duration::from_millis(900)).await;
+    manager
+        .handle_keep(
+            4,
+            global_id,
+            None,
+            Bytes::from_static(b"activity before idle window"),
+        )
+        .await
+        .expect("keep before idle window");
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_millis(100)).await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(manager.status_of(global_id).await, Some(XudpStatus::Active));
+
+    tokio::time::advance(Duration::from_secs(1)).await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        manager.status_of(global_id).await,
+        Some(XudpStatus::Expiring)
+    );
+    assert_eq!(manager.association_count().await, 1);
+    assert!(manager
+        .outbound_local_addr_for_test(global_id)
+        .await
+        .is_none());
+    let end = udp_rx.recv().await.expect("idle timeout sends parent End");
+    assert!(!end.frames.is_empty());
 }
 
 #[tokio::test]

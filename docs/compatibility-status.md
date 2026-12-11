@@ -1,7 +1,7 @@
 # Compatibility status
 
 **Branch:** `experiment`<br>
-**rust-xray baseline:** `22123cb1faaf79d70c37a07f19d7f998fb31b43a`<br>
+**rust-xray verified closure baseline:** `71580426ab6e7bda9e93c331bc18eb69fe175a57`<br>
 **Xray-core reference:** [XTLS/Xray-core](https://github.com/XTLS/Xray-core)
 `main` at `52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120` (v26.9.9)<br>
 **REALITY reference:** [XTLS/REALITY](https://github.com/XTLS/REALITY)
@@ -35,9 +35,12 @@ coverage only. `REJECTED BY PROTOCOL` is an intentional validated rejection.
 | DNS fast path | Working | LIVE PASS + unit | Numeric Mux `:53` handled by `DnsEngine` |
 | HandlerService dynamic users | Working | unit + API | Add/remove VLESS users without config rewrite |
 
-Forward VLESS inbound is substantially implemented; final parity closure remains
-pending. The current known exceptions are listed below rather than hidden behind
-a broad parity claim.
+Forward VLESS data-plane closure (VLESS-4F.3) and VLESS-4F.4A Freedom
+timeout-policy closure are READY on the verified baseline above. These close
+their scoped stages with pinned-client live runs and deterministic regressions;
+they do not claim complete Xray parity. VLESS-4F.4 overall remains NOT_READY
+while statistics/accounting and later integration stages are open. Known
+implementation and upstream-client limits are listed below.
 
 ## VLESS Encryption
 
@@ -56,12 +59,54 @@ a broad parity claim.
 
 ## UDP, Mux, and XUDP
 
-Native VLESS UDP uses the Xray Freedom default 300-second activity window and
-switches to a one-second downlink activity window after uplink EOF. The
-`RUST_XRAY_VLESS_UDP_DOWNLINK_GRACE_MS` override remains available. Native UDP
-tracks payload bytes during the relay and releases the association on timeout,
-cancellation, or error. Generic Mux UDP uses persistent associations and routes
-each opening destination through the runtime router.
+VLESS-4F.4A applies configured Freedom timeout policy to the supported forward
+paths. A routed Freedom outbound selects `policy.levels[settings.userLevel]`;
+the authenticated VLESS user level does not select Freedom's relay timeout.
+Omitted Freedom `userLevel` is 0. With no `app/policy` section, default level 1
+has a 600-second `ConnectionIdle`; level 0 and other default levels use 300
+seconds. When `app/policy` is configured, explicit levels start from the
+300-second/1-second `SessionDefault`, partial fields retain those defaults,
+and missing levels also use `SessionDefault`. Explicit zero values are retained.
+
+Ordinary TCP and Vision TCP use the selected Freedom level's sampled
+`ConnectionIdle`, `UplinkOnly`, and `DownlinkOnly` windows. Native VLESS UDP
+uses the selected level's `connIdle` and directional settings when routed
+directly or through Freedom. Routed non-Freedom TCP streams do not receive a
+Freedom timeout. Their outbound-specific timeout rules are separate; Rust
+VLESS outbound user-level parity remains partial. Routed non-Freedom Native
+UDP retains its existing relay defaults pending that outbound-specific work.
+The legacy
+`RUST_XRAY_VLESS_UDP_DOWNLINK_GRACE_MS` override fills `downlinkOnly` only when
+the selected policy level omits that field; explicit configuration, including
+zero, takes precedence. Native UDP releases its socket on timeout,
+cancellation, or error.
+
+Mux TCP children use the routed Freedom level's sampled `ConnectionIdle`; a
+Mux End closes the child. Generic Mux UDP uses the routed Freedom level's
+`ConnectionIdle` and refreshes the sampled window on uplink and downlink
+traffic. XUDP applies that timeout to its active routed outbound, while its
+detached GlobalID grace and the Mux parent idle monitor retain their separate
+lifetimes. Blackhole UDP retains Xray's separate randomized 30–90 second
+inactivity timeout. These paths preserve their protocol-specific lifecycle
+rules; no single timer is shared across them.
+
+The upstream comparison, red/green regressions, live cases, and validation are
+recorded in [VLESS-4F.4A](development/vless-4f-closure.md#vless-4f4a--freedom-policy-and-timeout-parity).
+
+Native UDP tracks payload bytes during the relay and releases the association
+on timeout, cancellation, or error. Generic Mux UDP uses persistent
+associations and routes each opening destination through the runtime router.
+
+Native UDP framing has a two-byte length prefix and the Rust decoder is bounded
+to 65,535 payload bytes. Actual datagrams remain limited by the host UDP stack.
+On the verified macOS loopback host, IPv4 and IPv6 accepted 9,216-byte
+datagrams and rejected 9,217 bytes. Pinned Xray 26.9.9's VLESS client writer
+emits at most 8,190-byte payloads; its packet reader uses an 8,192-byte buffer,
+and its length reader divides larger frames into 8,192-byte chunks. Therefore
+the Rust path's larger payload support is an implementation extension, not a
+claim of symmetric large-datagram interoperability with that client. The live
+client matrix covers the shared tested range; larger boundaries are verified
+by deterministic Rust loopback tests.
 
 XUDP tracks associations by GlobalID, permits cross-parent reattach, accepts a
 destination-less `Keep` for an attached association, rebuilds a broken outbound,
@@ -80,6 +125,21 @@ bytes through the active stats session.
 
 Vision rejects native UDP. Vision Mux permits the XUDP form but rejects ordinary
 Mux at the VLESS flow validation layer, matching the implemented restrictions.
+
+The Rust Vision relay propagates directional TCP EOF: after draining buffered
+Vision data it shuts down the opposite write half and continues the surviving
+direction. Pinned Xray 26.9.9's Freedom relay uses `buf.Copy` and does not
+propagate EOF with `CloseWrite`; the SOCKS client path also did not expose a
+successful application half-close in the live probe. Rust's deterministic
+padded, direct, and padded-to-direct half-close regressions pass. The stronger
+Rust half-close behavior is a verified extension; no claim is made that the
+stock client preserves this application operation end to end.
+
+Generic Mux UDP and XUDP retain their separate empty-payload behavior. A present
+zero-length Generic Mux `OptionData` is a zero-length UDP datagram. XUDP follows
+the pinned Xray packet-reader behavior: absent and present-empty payloads do
+not emit a UDP datagram. The official SOCKS client did not round-trip an empty
+datagram; these cases are covered by protocol-specific deterministic tests.
 
 ## Vision
 
@@ -201,9 +261,12 @@ client-harness limitations and deterministic-only rows are identified in
   parity.
 - **PROTOCOL GAP:** remaining outbound protocol ecosystem, FakeDNS, DNS
   inbound/dokodemo hijack, and full Xray DNS behavior.
-- **PROTOCOL GAP:** full Vision splice/zero-copy parity; REALITY accepted-path
-  resumption; exact uTLS probe fingerprint/timing parity; complete remote
-  process/attribute metadata extraction.
+- **PERFORMANCE DIFFERENCE / DEFERRED:** Vision kernel splice/zero-copy parity;
+  the current accepted DIRECT relay preserves payloads but does not implement
+  Xray's platform-specific splice path.
+- **PROTOCOL GAP:** REALITY accepted-path resumption; exact uTLS probe
+  fingerprint/timing parity; complete remote process/attribute metadata
+  extraction.
 - **TRANSPORT GAP:** the unavailable XHTTP/gRPC/WebSocket forms listed above.
 - **DEFERRED:** domain-name Mux `:53` DNS fast path; DoH/hostname DNS servers;
   general logging configuration fields such as `dnsLog` and `maskAddress`.

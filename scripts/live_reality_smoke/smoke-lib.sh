@@ -267,17 +267,21 @@ smoke_stop_stack() {
 }
 
 smoke_verify_server_started() {
-  if ! kill -0 "${SMOKE_SERVER_PID}" >/dev/null 2>&1; then
-    echo "error: rust-xray server process exited during startup" >&2
-    tail -20 "${SMOKE_SERVER_LOG}" >&2 || true
-    return 1
-  fi
-  if ! smoke_log_contains "REALITY listener started"; then
-    echo "error: rust-xray server log missing REALITY listener started" >&2
-    tail -20 "${SMOKE_SERVER_LOG}" >&2 || true
-    return 1
-  fi
-  return 0
+  local attempt
+  for ((attempt = 0; attempt < 30; attempt++)); do
+    if ! kill -0 "${SMOKE_SERVER_PID}" >/dev/null 2>&1; then
+      echo "error: rust-xray server process exited during startup" >&2
+      tail -20 "${SMOKE_SERVER_LOG}" >&2 || true
+      return 1
+    fi
+    if smoke_log_contains "REALITY listener started"; then
+      return 0
+    fi
+    sleep 0.1
+  done
+  echo "error: rust-xray server log missing REALITY listener started" >&2
+  tail -20 "${SMOKE_SERVER_LOG}" >&2 || true
+  return 1
 }
 
 smoke_start_server() {
@@ -289,7 +293,6 @@ smoke_start_server() {
   : >>"${SMOKE_SERVER_LOG}"
   RUST_LOG="${SMOKE_RUST_LOG:-info}" "${SMOKE_RUST_XRAY_BIN}" "${runtime_config}" >>"${SMOKE_SERVER_LOG}" 2>&1 &
   SMOKE_SERVER_PID=$!
-  sleep 0.1
   smoke_verify_server_started &&
     smoke_wait_port 127.0.0.1 "${SMOKE_SERVER_PORT}" "rust-xray server"
 }
@@ -541,7 +544,8 @@ smoke_expect_unsupported_vless_probe() {
 }
 
 smoke_curl_socks() {
-  curl -sS -o /dev/null -w '%{http_code}' \
+  local output_path="${SMOKE_CURL_OUTPUT_PATH:-/dev/null}"
+  curl -sS -o "${output_path}" -w '%{http_code}' \
     -x "socks5h://127.0.0.1:${SMOKE_SOCKS_PORT}" \
     "$@"
 }

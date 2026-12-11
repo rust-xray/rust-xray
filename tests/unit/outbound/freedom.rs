@@ -148,3 +148,92 @@ async fn no_dns_records_returns_error() {
     .unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
 }
+
+#[tokio::test(start_paused = true)]
+async fn freedom_tcp_connection_idle_timeout_is_sampled_and_cancels_both_sides() {
+    let (client, server) = tokio::io::duplex(64);
+    let (mut outbound, _target) = tokio::io::duplex(64);
+    let mut timeouts = crate::vless::policy::VlessTimeoutPolicy::defaults_for_level(0);
+    timeouts.connection_idle = std::time::Duration::from_millis(10);
+    let relay = relay_tcp_bidirectional_with_timeouts(server, &mut outbound, timeouts, false);
+    tokio::pin!(relay);
+    tokio::task::yield_now().await;
+    tokio::time::advance(std::time::Duration::from_millis(10)).await;
+    tokio::task::yield_now().await;
+    let err = tokio::time::timeout(std::time::Duration::from_millis(20), &mut relay)
+        .await
+        .expect("idle timer completes the relay")
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    drop(client);
+}
+
+#[tokio::test(start_paused = true)]
+async fn freedom_tcp_directional_timeout_keeps_half_closed_response_window() {
+    let (mut client, server) = tokio::io::duplex(64);
+    let (mut outbound, mut target) = tokio::io::duplex(64);
+    let mut timeouts = crate::vless::policy::VlessTimeoutPolicy::defaults_for_level(0);
+    timeouts.connection_idle = std::time::Duration::from_secs(30);
+    timeouts.downlink_only = std::time::Duration::from_millis(10);
+    let relay = tokio::spawn(async move {
+        relay_tcp_bidirectional_with_timeouts(server, &mut outbound, timeouts, false).await
+    });
+
+    client.write_all(b"request").await.unwrap();
+    client.shutdown().await.unwrap();
+    let mut request = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(&mut target, &mut request)
+        .await
+        .unwrap();
+    assert_eq!(request, b"request");
+
+    tokio::time::advance(std::time::Duration::from_millis(10)).await;
+    tokio::task::yield_now().await;
+    let err = relay.await.unwrap().unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+}
+
+#[tokio::test(start_paused = true)]
+async fn freedom_tcp_uplink_only_timeout_applies_after_response_eof() {
+    let (_client, server) = tokio::io::duplex(64);
+    let (mut outbound, mut target) = tokio::io::duplex(64);
+    let mut timeouts = crate::vless::policy::VlessTimeoutPolicy::defaults_for_level(0);
+    timeouts.connection_idle = std::time::Duration::from_secs(30);
+    timeouts.uplink_only = std::time::Duration::from_millis(10);
+    let relay = tokio::spawn(async move {
+        relay_tcp_bidirectional_with_timeouts(server, &mut outbound, timeouts, false).await
+    });
+
+    target.shutdown().await.unwrap();
+    tokio::task::yield_now().await;
+    tokio::time::advance(std::time::Duration::from_millis(10)).await;
+    tokio::task::yield_now().await;
+    let err = relay.await.unwrap().unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+}
+
+#[tokio::test(start_paused = true)]
+async fn freedom_tcp_counts_previously_forwarded_initial_payload_as_activity() {
+    let (_client, server) = tokio::io::duplex(64);
+    let (mut outbound, _target) = tokio::io::duplex(64);
+    let mut timeouts = crate::vless::policy::VlessTimeoutPolicy::defaults_for_level(0);
+    timeouts.connection_idle = std::time::Duration::from_secs(10);
+    let relay = tokio::spawn(async move {
+        relay_tcp_bidirectional_with_timeouts(server, &mut outbound, timeouts, true).await
+    });
+
+    tokio::task::yield_now().await;
+    tokio::time::advance(std::time::Duration::from_secs(10)).await;
+    tokio::task::yield_now().await;
+    assert!(
+        !relay.is_finished(),
+        "the initial payload refreshes the first sampled activity window"
+    );
+
+    tokio::time::advance(std::time::Duration::from_secs(10)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        relay.await.unwrap().unwrap_err().kind(),
+        std::io::ErrorKind::TimedOut
+    );
+}

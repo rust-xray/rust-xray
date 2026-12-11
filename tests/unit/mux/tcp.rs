@@ -263,6 +263,7 @@ fn freedom_route_env_with_xudp(xudp: Arc<XudpManager>) -> MuxRouteEnv {
         sniffing_enabled: false,
         vision_mux_udp_only: false,
         udp_idle_timeout: Duration::from_secs(300),
+        policy: crate::vless::VlessInboundPolicy::default(),
         stats: None,
         xudp,
         test_dispatch_counter: None,

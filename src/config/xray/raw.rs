@@ -55,11 +55,23 @@ impl PolicyLevel {
     }
 
     pub fn connection_idle_secs(&self) -> Option<u32> {
-        self.extra
-            .get("connIdle")
-            .and_then(Value::as_u64)
-            .and_then(|seconds| u32::try_from(seconds).ok())
+        value_u32(&self.extra, "connIdle")
     }
+
+    pub fn uplink_only_secs(&self) -> Option<u32> {
+        value_u32(&self.extra, "uplinkOnly")
+    }
+
+    pub fn downlink_only_secs(&self) -> Option<u32> {
+        value_u32(&self.extra, "downlinkOnly")
+    }
+}
+
+fn value_u32(extra: &BTreeMap<String, Value>, key: &str) -> Option<u32> {
+    extra
+        .get(key)
+        .and_then(Value::as_u64)
+        .and_then(|seconds| u32::try_from(seconds).ok())
 }
 
 #[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]

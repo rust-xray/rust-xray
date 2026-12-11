@@ -1049,6 +1049,9 @@ run_smoke_case() {
     flow-empty)
       run_phase "regression flow=\"\" (default minClientVer)" phase_regression_empty_flow
       ;;
+    vision-flow)
+      run_phase "regression flow=xtls-rprx-vision" phase_regression_vision_flow
+      ;;
     openssl-fallback)
       run_phase "regression openssl fallback" phase_regression_openssl_fallback
       ;;

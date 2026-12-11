@@ -86,6 +86,7 @@ pub async fn run_reverse_bridge_parent(
         sniffing_enabled: false,
         vision_mux_udp_only: false,
         udp_idle_timeout: std::time::Duration::from_secs(300),
+        policy: crate::vless::VlessInboundPolicy::default(),
         stats: None,
         xudp: XudpManager::shared(),
         #[cfg(test)]

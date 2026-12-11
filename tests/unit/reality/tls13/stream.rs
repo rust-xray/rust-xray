@@ -1,4 +1,5 @@
 use std::future::Future;
+use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
@@ -20,6 +21,32 @@ use crate::reality::tls13::stream::ClientFinishedReadError;
 
 use crate::vless::inbound::{read_vless_request, VlessRequestRead};
 use crate::vless::protocol::{build_vless_domain_address, build_vless_request_wire};
+
+struct TestOverflowAlertWriter<W>(W);
+
+impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for TestOverflowAlertWriter<W> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+impl<W> Tls13OverflowAlertWriter for TestOverflowAlertWriter<W> {
+    async fn send_useless_overflow_fatal_alert(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 fn aes128_keys(seed: u8) -> Tls13TrafficKeys {
     Tls13TrafficKeys {
@@ -1545,4 +1572,28 @@ fn partial_tls_record_before_direct_enable_still_rejected() {
         assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
         assert!(!split.direct_relay.is_reader_enabled());
     });
+}
+
+#[tokio::test(start_paused = true)]
+async fn split_reality_relay_applies_idle_policy_and_drops_pending_io() {
+    let (mut client, server) = duplex(64);
+    let (outbound, mut target) = duplex(64);
+    let (reader, writer) = tokio::io::split(server);
+    let writer = TestOverflowAlertWriter(writer);
+    let mut timeouts = crate::vless::policy::VlessTimeoutPolicy::defaults_for_level(0);
+    timeouts.connection_idle = std::time::Duration::from_millis(10);
+    let relay = tokio::spawn(async move {
+        relay_split_bidirectional_with_overflow_alert_and_timeouts(
+            reader, writer, outbound, timeouts,
+        )
+        .await
+    });
+
+    tokio::task::yield_now().await;
+    tokio::time::advance(std::time::Duration::from_millis(10)).await;
+    tokio::task::yield_now().await;
+    let err = relay.await.unwrap().unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::TimedOut);
+    assert!(client.read_u8().await.is_err(), "client half is released");
+    assert!(target.read_u8().await.is_err(), "outbound half is released");
 }

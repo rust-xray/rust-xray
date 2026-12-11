@@ -9,6 +9,48 @@ fn add_freedom(manager: &Arc<RuntimeOutboundManager>, tag: &str) {
 }
 
 #[test]
+fn freedom_policy_level_is_read_from_the_selected_outbound_config() {
+    let manager = RuntimeOutboundManager::new();
+    let outbound = crate::config::xray::raw::OutboundObject {
+        tag: Some("high".to_string()),
+        protocol: Some("freedom".to_string()),
+        extra: std::collections::BTreeMap::from([(
+            "settings".to_string(),
+            serde_json::json!({"userLevel": 9}),
+        )]),
+    };
+    manager
+        .register_startup_outbound(&outbound)
+        .expect("register");
+    assert_eq!(manager.freedom_user_level("high"), Some(9));
+    add_freedom(&manager, "default-level");
+    assert_eq!(manager.freedom_user_level("default-level"), Some(0));
+    assert_eq!(manager.freedom_user_level("missing"), None);
+}
+
+#[test]
+fn dynamic_freedom_handler_preserves_configured_user_level() {
+    use prost::Message;
+
+    let manager = RuntimeOutboundManager::new();
+    let freedom = crate::api::proto::proxy::freedom::Config {
+        user_level: 12,
+        ..Default::default()
+    };
+    manager
+        .add_outbound(crate::api::proto::core::OutboundHandlerConfig {
+            tag: "dynamic-freedom".to_string(),
+            proxy_settings: Some(crate::api::proto::common::serial::TypedMessage {
+                r#type: crate::runtime::handler_config::FREEDOM_CONFIG_TYPE.to_string(),
+                value: freedom.encode_to_vec(),
+            }),
+            ..Default::default()
+        })
+        .expect("add dynamic Freedom outbound");
+    assert_eq!(manager.freedom_user_level("dynamic-freedom"), Some(12));
+}
+
+#[test]
 fn first_inserted_becomes_default() {
     let manager = RuntimeOutboundManager::new();
     add_freedom(&manager, "A");

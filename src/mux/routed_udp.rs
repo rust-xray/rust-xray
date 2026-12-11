@@ -28,6 +28,7 @@ pub(crate) enum RoutedUdpAssociation {
         socket: Arc<UdpSocket>,
         runtime: Arc<OutboundConnectRuntime>,
         default_target: SocketAddr,
+        idle_timeout: Option<Duration>,
     },
     Vless(Arc<crate::vless::outbound::VlessOutboundUdpAssociation>),
     Blackhole,
@@ -45,7 +46,8 @@ impl RoutedUdpAssociation {
     pub(crate) fn idle_timeout(&self, default: Duration) -> Duration {
         match self {
             Self::Blackhole => Duration::from_secs(rand::thread_rng().gen_range(30..=90)),
-            Self::Freedom { .. } | Self::Vless(_) => default,
+            Self::Freedom { idle_timeout, .. } => idle_timeout.unwrap_or(default),
+            Self::Vless(_) => default,
         }
     }
 
@@ -76,6 +78,10 @@ impl RoutedUdpAssociation {
             }
 
             let runtime = OutboundConnectRuntime::shared();
+            let freedom_user_level = route_env
+                .router
+                .outbound_manager()
+                .freedom_user_level(&decision.outbound_tag);
             return match connect_routed_outbound(
                 &decision.outbound_tag,
                 destination,
@@ -89,6 +95,12 @@ impl RoutedUdpAssociation {
                     socket: Arc::new(socket),
                     runtime,
                     default_target: target,
+                    idle_timeout: Some(
+                        route_env
+                            .policy
+                            .freedom_timeouts_for_level(freedom_user_level.unwrap_or(0))
+                            .connection_idle,
+                    ),
                 }),
                 RoutedOutbound::UdpVless(association) => Ok(Self::Vless(Arc::new(association))),
                 RoutedOutbound::Blackhole => Ok(Self::Blackhole),
@@ -114,6 +126,7 @@ impl RoutedUdpAssociation {
             socket: Arc::new(socket),
             runtime,
             default_target,
+            idle_timeout: None,
         })
     }
 
@@ -145,6 +158,7 @@ impl RoutedUdpAssociation {
                 socket,
                 runtime,
                 default_target,
+                ..
             } => {
                 // Xray's packet writer uses the association's connected target when
                 // a Keep frame has no UDP destination metadata. An explicit packet

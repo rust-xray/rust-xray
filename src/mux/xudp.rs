@@ -42,6 +42,7 @@ struct XudpAssociationState {
 
 struct XudpAssociation {
     global_id: MuxGlobalId,
+    manager: std::sync::Weak<XudpManager>,
     state: Mutex<XudpAssociationState>,
     initialization: Mutex<()>,
     outbound: Mutex<Option<RoutedUdpAssociation>>,
@@ -50,12 +51,15 @@ struct XudpAssociation {
     tasks: StdMutex<XudpTaskHandles>,
     stats: Option<StatsSession>,
     healthy: AtomicBool,
+    activity_window: AtomicBool,
+    idle_timeout: StdMutex<Duration>,
 }
 
 struct XudpTaskHandles {
     uplink: Option<JoinHandle<()>>,
     downlink: Option<JoinHandle<()>>,
     response: Option<JoinHandle<()>>,
+    idle: Option<JoinHandle<()>>,
 }
 
 #[derive(Clone)]
@@ -193,6 +197,7 @@ impl XudpManager {
                 let (downlink_tx, downlink_rx) = mpsc::channel(MUX_UDP_ASSOCIATION_QUEUE_CAPACITY);
                 let association = Arc::new(XudpAssociation {
                     global_id,
+                    manager: Arc::downgrade(self),
                     state: Mutex::new(XudpAssociationState {
                         status: XudpStatus::Initializing,
                         attached: None,
@@ -207,9 +212,12 @@ impl XudpManager {
                         uplink: None,
                         downlink: None,
                         response: None,
+                        idle: None,
                     }),
                     stats: route_env.stats.clone(),
                     healthy: AtomicBool::new(true),
+                    activity_window: AtomicBool::new(false),
+                    idle_timeout: StdMutex::new(route_env.udp_idle_timeout),
                 });
                 map.insert(global_id, Arc::clone(&association));
                 (association, Some((uplink_rx, downlink_rx)), None)
@@ -238,9 +246,13 @@ impl XudpManager {
         // cleanup scoped to the owner that actually failed.
         let _initialization = association.initialization.lock().await;
         let first_open = association.outbound.lock().await.is_none();
+        let rebuild = !association.healthy.load(Ordering::Acquire);
 
         let initialize = async {
-            if first_open {
+            if rebuild {
+                self.rebuild_outbound(&association, &destination, route_env)
+                    .await?;
+            } else if first_open {
                 self.create_routed_outbound(&association, &destination, route_env)
                     .await?;
             }
@@ -562,11 +574,46 @@ impl XudpManager {
     ) -> std::io::Result<()> {
         let outbound = RoutedUdpAssociation::connect(destination, Some(route_env)).await?;
         let spawn_downlink = outbound.has_downlink();
+        let idle_timeout = outbound.idle_timeout(route_env.udp_idle_timeout);
+        if let Ok(mut timeout) = association.idle_timeout.lock() {
+            *timeout = idle_timeout;
+        }
         *association.outbound.lock().await = Some(outbound);
+        association.healthy.store(true, Ordering::Release);
         if spawn_downlink {
             ensure_downlink_task(association).await;
         }
+        start_xudp_idle_monitor(association, idle_timeout);
         Ok(())
+    }
+
+    async fn expire_idle_association(
+        &self,
+        association: &Arc<XudpAssociation>,
+        immediate: bool,
+    ) -> bool {
+        // Serialize expiration with reattachment. A stale idle tick must not
+        // retire an association while its replacement owner is initializing.
+        let _initialization = association.initialization.lock().await;
+        let owner_id = {
+            let state = association.state.lock().await;
+            if state.status == XudpStatus::Initializing {
+                association.activity_window.store(true, Ordering::Release);
+                return false;
+            }
+            if !immediate && association.activity_window.swap(false, Ordering::AcqRel) {
+                return false;
+            }
+            association.healthy.store(false, Ordering::Release);
+            state.attached.as_ref().map(|attached| attached.owner_id)
+        };
+
+        if let Some(owner_id) = owner_id {
+            self.detach_owned(association.global_id, owner_id).await;
+        }
+        abort_association_io_tasks(association).await;
+        association.outbound.lock().await.take();
+        true
     }
 
     async fn forward_packet(
@@ -595,6 +642,7 @@ impl XudpManager {
             destination: destination.cloned(),
             payload: packet,
         });
+        association.activity_window.store(true, Ordering::Release);
         true
     }
 
@@ -691,6 +739,9 @@ fn start_association_workers(
                 .await
             {
                 Ok(()) => {
+                    uplink_association
+                        .activity_window
+                        .store(true, Ordering::Release);
                     if let Some(stats) = uplink_association.stats.as_ref() {
                         stats.record_uplink(packet.payload.len() as u64);
                     }
@@ -737,6 +788,9 @@ fn start_association_workers(
                 vec![frame],
             )) {
                 Ok(()) => {
+                    response_association
+                        .activity_window
+                        .store(true, Ordering::Release);
                     if let Some(stats) = response_association.stats.as_ref() {
                         stats.record_downlink(payload.len() as u64);
                     }
@@ -784,6 +838,9 @@ async fn ensure_downlink_task(association: &Arc<XudpAssociation>) {
             match outbound.recv_from(&mut recv_buf).await {
                 Ok(Some((len, destination))) => {
                     let payload = recv_buf.split_to(len).freeze();
+                    association_health
+                        .activity_window
+                        .store(true, Ordering::Release);
                     if downlink_tx.send((destination, payload)).await.is_err() {
                         association_health.healthy.store(false, Ordering::Release);
                         break;
@@ -809,6 +866,56 @@ async fn ensure_downlink_task(association: &Arc<XudpAssociation>) {
     }
 }
 
+fn start_xudp_idle_monitor(association: &Arc<XudpAssociation>, idle_timeout: Duration) {
+    let monitor_association = Arc::clone(association);
+    let monitor = tokio::spawn(async move {
+        loop {
+            if idle_timeout.is_zero() {
+                tokio::task::yield_now().await;
+            } else {
+                tokio::time::sleep(idle_timeout).await;
+            }
+            let Some(manager) = monitor_association.manager.upgrade() else {
+                break;
+            };
+            if manager
+                .expire_idle_association(&monitor_association, idle_timeout.is_zero())
+                .await
+            {
+                break;
+            }
+        }
+    });
+    let previous = association
+        .tasks
+        .lock()
+        .map(|mut tasks| tasks.idle.replace(monitor))
+        .unwrap_or(None);
+    if let Some(previous) = previous {
+        previous.abort();
+    }
+}
+
+async fn abort_association_io_tasks(association: &Arc<XudpAssociation>) {
+    let handles = {
+        let mut tasks = association
+            .tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        [
+            tasks.uplink.take(),
+            tasks.downlink.take(),
+            tasks.response.take(),
+        ]
+    };
+    for task in handles.iter().flatten() {
+        task.abort();
+    }
+    for task in handles.into_iter().flatten() {
+        let _ = task.await;
+    }
+}
+
 async fn abort_association_tasks(association: &Arc<XudpAssociation>) {
     let handles = {
         let mut tasks = association
@@ -819,6 +926,7 @@ async fn abort_association_tasks(association: &Arc<XudpAssociation>) {
             tasks.uplink.take(),
             tasks.downlink.take(),
             tasks.response.take(),
+            tasks.idle.take(),
         ]
     };
     for task in handles.iter().flatten() {

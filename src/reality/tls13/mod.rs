@@ -57,9 +57,11 @@ pub use record_crypto::{
 pub use state::{complete_reality_tls13_handshake, RealityTls13ServerState};
 pub use stream::{
     read_tls_record_from_stream, relay_split_bidirectional_with_overflow_alert,
-    relay_tls13_split_bidirectional, ApplicationStreamDirectRelay, ClientFinishedReadError,
-    RealityTls13ApplicationStream, RealityTls13ClientReader, RealityTls13ClientWriter,
-    RealityTls13RelayClient, RealityTls13RelaySplit, SplitMuxInbound, Tls13OverflowAlertWriter,
+    relay_split_bidirectional_with_overflow_alert_and_timeouts, relay_tls13_split_bidirectional,
+    relay_tls13_split_bidirectional_with_timeouts, ApplicationStreamDirectRelay,
+    ClientFinishedReadError, RealityTls13ApplicationStream, RealityTls13ClientReader,
+    RealityTls13ClientWriter, RealityTls13RelayClient, RealityTls13RelaySplit, SplitMuxInbound,
+    Tls13OverflowAlertWriter,
 };
 pub use transcript::{Tls13HashAlgorithm, TranscriptHash};
 pub use useless_records::{

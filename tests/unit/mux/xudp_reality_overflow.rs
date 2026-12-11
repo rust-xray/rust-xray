@@ -133,6 +133,7 @@ fn test_route_env(router: Arc<RuntimeRouter>, xudp: Arc<XudpManager>) -> MuxRout
         sniffing_enabled: false,
         vision_mux_udp_only: false,
         udp_idle_timeout: std::time::Duration::from_secs(300),
+        policy: crate::vless::VlessInboundPolicy::default(),
         stats: None,
         xudp,
         test_dispatch_counter: None,

@@ -541,3 +541,144 @@ async fn vision_fin_after_direct_transition_is_clean_eof() {
     let read = reader.read(&mut out).await.expect("clean fin after direct");
     assert_eq!(read, 0);
 }
+
+#[tokio::test]
+async fn vision_relay_propagates_half_close_and_preserves_response_in_padded_and_direct_states() {
+    use std::time::Duration;
+    use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
+
+    for mode in ["padded", "direct", "padded-to-direct"] {
+        let direct = mode == "direct";
+        let transitioned = mode == "padded-to-direct";
+        let request = if direct || transitioned {
+            b"direct request bytes before client FIN".as_slice()
+        } else {
+            b"padded request bytes before client FIN".as_slice()
+        };
+        let response = if direct {
+            b"direct response after origin observed EOF".as_slice()
+        } else {
+            b"padded response after origin observed EOF".as_slice()
+        };
+        let (mut client, server) = duplex(8192);
+        let (mut outbound, mut origin) = duplex(8192);
+        let vision =
+            VisionRelayStream::new(server, new_shared_traffic_state(USER_UUID), USER_UUID, None);
+        let relay = tokio::spawn(async move {
+            crate::outbound::freedom::relay_tcp_bidirectional(vision, &mut outbound, None).await
+        });
+
+        let mut expected_request = Vec::new();
+        let uplink = if transitioned {
+            // A padded TLS ClientHello followed by the Vision DIRECT command
+            // exercises the mode transition in the same inbound stream.
+            let client_hello = [0x16, 0x03, 0x01, 0x00, 0x02, 0x01, 0x00];
+            expected_request.extend_from_slice(&client_hello);
+            expected_request.extend_from_slice(request);
+            let mut write_once = Some(USER_UUID);
+            let mut padded = xtls_padding(
+                &client_hello,
+                COMMAND_PADDING_CONTINUE,
+                &mut write_once,
+                false,
+                UPSTREAM_DEFAULT_TESTSEED,
+            );
+            padded.extend_from_slice(&xtls_padding(
+                request,
+                COMMAND_PADDING_DIRECT,
+                &mut None,
+                false,
+                UPSTREAM_DEFAULT_TESTSEED,
+            ));
+            padded
+        } else if direct {
+            expected_request.extend_from_slice(request);
+            let mut frame = Vec::with_capacity(21 + request.len());
+            frame.extend_from_slice(&USER_UUID);
+            frame.push(COMMAND_PADDING_DIRECT);
+            frame.extend_from_slice(&0u16.to_be_bytes());
+            frame.extend_from_slice(&0u16.to_be_bytes());
+            frame.extend_from_slice(request);
+            frame
+        } else {
+            expected_request.extend_from_slice(request);
+            wrap_vision_uplink_block(&USER_UUID, request)
+        };
+        client
+            .write_all(&uplink)
+            .await
+            .expect("write Vision request");
+        // The entire padded/DIRECT frame is buffered before the write side closes.
+        client.shutdown().await.expect("client write-side shutdown");
+
+        let mut observed_request = Vec::new();
+        let origin_sequence = async {
+            origin
+                .read_to_end(&mut observed_request)
+                .await
+                .expect("origin read to client EOF");
+            assert_eq!(
+                observed_request, expected_request,
+                "{mode} request survives buffered EOF"
+            );
+            origin.write_all(response).await.expect("origin response");
+            origin.shutdown().await.expect("origin write-side shutdown");
+        };
+        let (relay_result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(relay, origin_sequence)
+        })
+        .await
+        .expect("both directional relays finish after the second FIN");
+        let (uplink_bytes, downlink_bytes) = relay_result
+            .expect("relay task")
+            .expect("bidirectional relay");
+        assert_eq!(uplink_bytes, expected_request.len() as u64);
+        assert_eq!(downlink_bytes, response.len() as u64);
+
+        let mut encoded_response = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            client.read_to_end(&mut encoded_response),
+        )
+        .await
+        .expect("client receives EOF")
+        .expect("read response through EOF");
+        let mut client_traffic = TrafficState::new(USER_UUID);
+        let decoded_response = client_traffic
+            .unpad_uplink_chunk(&encoded_response)
+            .expect("decode Vision response");
+        assert_eq!(decoded_response, response, "response survives origin FIN");
+    }
+}
+
+#[tokio::test]
+async fn cancelling_vision_relay_drops_both_stream_sides() {
+    use std::time::Duration;
+    use tokio::io::{duplex, AsyncReadExt};
+
+    let (mut client, server) = duplex(64);
+    let (mut outbound, mut origin) = duplex(64);
+    let vision =
+        VisionRelayStream::new(server, new_shared_traffic_state(USER_UUID), USER_UUID, None);
+    let relay = tokio::spawn(async move {
+        crate::outbound::freedom::relay_tcp_bidirectional(vision, &mut outbound, None).await
+    });
+    tokio::task::yield_now().await;
+    relay.abort();
+    assert!(relay.await.expect_err("cancelled relay").is_cancelled());
+
+    let mut client_tail = Vec::new();
+    let mut origin_tail = Vec::new();
+    let (client_result, origin_result) = tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::join!(
+            client.read_to_end(&mut client_tail),
+            origin.read_to_end(&mut origin_tail)
+        )
+    })
+    .await
+    .expect("cancelled relay closes both stream halves");
+    client_result.expect("client sees EOF");
+    origin_result.expect("origin sees EOF");
+    assert!(origin_tail.is_empty(), "origin sees EOF");
+    assert!(client_tail.is_empty(), "client sees EOF");
+}

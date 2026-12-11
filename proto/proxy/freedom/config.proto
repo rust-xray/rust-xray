@@ -10,4 +10,5 @@ import "transport/internet/config.proto";
 
 message Config {
   xray.transport.internet.DomainStrategy domain_strategy = 1;
+  uint32 user_level = 4;
 }

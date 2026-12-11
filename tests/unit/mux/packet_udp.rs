@@ -8,7 +8,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
-use crate::config::xray::raw::OutboundObject;
+use crate::config::xray::raw::{OutboundObject, PolicyConfig, PolicyLevel};
 use crate::dns::DnsEngine;
 use crate::mux::encoder::{
     encode_mux_end, encode_mux_keep_data, encode_mux_keep_udp, encode_mux_new_tcp,
@@ -63,6 +63,28 @@ fn freedom_router() -> Arc<RuntimeRouter> {
     .expect("router")
 }
 
+fn freedom_router_with_user_level(user_level: u32) -> Arc<RuntimeRouter> {
+    let outbound = RuntimeOutboundManager::new();
+    outbound
+        .register_startup_outbound(&OutboundObject {
+            tag: Some("direct".to_string()),
+            protocol: Some("freedom".to_string()),
+            extra: std::collections::BTreeMap::from([(
+                "settings".to_string(),
+                serde_json::json!({"userLevel": user_level}),
+            )]),
+        })
+        .expect("freedom outbound");
+    RuntimeRouter::new(
+        None,
+        outbound,
+        Arc::new(DnsEngine::with_mux_defaults()),
+        false,
+        None,
+    )
+    .expect("router")
+}
+
 fn blackhole_router() -> Arc<RuntimeRouter> {
     let outbound = RuntimeOutboundManager::new();
     outbound
@@ -94,6 +116,7 @@ fn test_route_env(
         sniffing_enabled: false,
         vision_mux_udp_only: false,
         udp_idle_timeout: Duration::from_secs(300),
+        policy: crate::vless::VlessInboundPolicy::default(),
         stats: None,
         xudp: XudpManager::new_for_test(XudpManagerConfig {
             expiry: Duration::from_secs(60),
@@ -830,6 +853,69 @@ async fn generic_mux_udp_downlink_activity_refreshes_idle_timeout() {
         panic!("idle association must report a clean end");
     };
     assert!(manager.close_current(44, generation).await);
+}
+
+#[tokio::test]
+async fn generic_mux_udp_uses_routed_freedom_user_level_not_authenticated_user_level() {
+    let target = UdpSocket::bind("127.0.0.1:0").await.expect("bind target");
+    let target_addr = target.local_addr().expect("target addr");
+    let mut route_env = test_route_env(freedom_router_with_user_level(9), None);
+    route_env.auth.level = Some(42);
+    route_env.policy =
+        crate::vless::VlessInboundPolicy::from_policy_config_level_zero(&PolicyConfig {
+            levels: std::collections::BTreeMap::from([
+                (
+                    "0".to_string(),
+                    PolicyLevel {
+                        extra: std::collections::BTreeMap::from([(
+                            "connIdle".to_string(),
+                            serde_json::Value::from(1),
+                        )]),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "9".to_string(),
+                    PolicyLevel {
+                        extra: std::collections::BTreeMap::from([(
+                            "connIdle".to_string(),
+                            serde_json::Value::from(2),
+                        )]),
+                        ..Default::default()
+                    },
+                ),
+            ]),
+            ..Default::default()
+        });
+    let destination = VlessDestination::Ip(target_addr.ip(), target_addr.port());
+    let association =
+        crate::mux::routed_udp::RoutedUdpAssociation::connect(&destination, Some(&route_env))
+            .await
+            .expect("open routed association");
+    assert_eq!(
+        association.idle_timeout(Duration::from_secs(300)),
+        Duration::from_secs(2)
+    );
+    let local_addr = association
+        .local_addr_for_test()
+        .expect("Freedom association local socket");
+    drop(association);
+    UdpSocket::bind(local_addr)
+        .await
+        .expect("association socket released");
+}
+
+#[test]
+fn generic_mux_udp_consumes_activity_once_per_timeout_window() {
+    let activity = std::sync::atomic::AtomicBool::new(true);
+    assert!(
+        !crate::mux::packet_udp::activity_window_expired(&activity),
+        "observed traffic keeps this sampled window alive"
+    );
+    assert!(
+        crate::mux::packet_udp::activity_window_expired(&activity),
+        "without traffic in the next window, the association expires"
+    );
 }
 
 #[test]

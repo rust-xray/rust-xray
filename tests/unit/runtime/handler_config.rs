@@ -52,6 +52,23 @@ fn encode_freedom_outbound_round_trip_tag() {
 }
 
 #[test]
+fn freedom_startup_preserves_configured_user_level() {
+    let outbound = crate::config::xray::raw::OutboundObject {
+        tag: Some("direct-high".to_string()),
+        protocol: Some("freedom".to_string()),
+        extra: std::collections::BTreeMap::from([(
+            "settings".to_string(),
+            serde_json::json!({"userLevel": 7}),
+        )]),
+    };
+    let handler = crate::runtime::encode_outbound_from_startup(&outbound).expect("encode");
+    let typed = handler.proxy_settings.expect("freedom settings");
+    let config = crate::api::proto::proxy::freedom::Config::decode(typed.value.as_slice())
+        .expect("decode freedom");
+    assert_eq!(config.user_level, 7);
+}
+
+#[test]
 fn managed_user_proto_preserves_email_and_flow() {
     let user = ManagedUser {
         id: uuid::Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap(),
@@ -94,6 +111,27 @@ fn managed_user_proto_preserves_email_and_flow() {
         .expect("decode vless inbound");
     assert_eq!(vless.users.len(), 1);
     assert_eq!(vless.users[0].email, "user@example.test");
+    assert_eq!(vless.users[0].level, 1);
+}
+
+#[test]
+fn handler_user_proto_preserves_configured_policy_level() {
+    let account = crate::api::proto::proxy::vless::Account {
+        id: "11111111-1111-1111-1111-111111111111".to_string(),
+        encryption: "none".to_string(),
+        ..Default::default()
+    };
+    let user = crate::api::proto::common::protocol::User {
+        level: 42,
+        email: "dynamic@example.test".to_string(),
+        account: Some(crate::api::proto::common::serial::TypedMessage {
+            r#type: "xray.proxy.vless.Account".to_string(),
+            value: account.encode_to_vec(),
+        }),
+    };
+    let client = super::vless_client_from_proto(&user).expect("decode HandlerService user");
+    assert_eq!(client.email.as_deref(), Some("dynamic@example.test"));
+    assert_eq!(client.level, Some(42));
 }
 
 #[test]

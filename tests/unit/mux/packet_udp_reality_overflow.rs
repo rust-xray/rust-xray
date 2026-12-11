@@ -123,6 +123,7 @@ fn reality_mux_generic_udp_overflow_emits_encrypted_fatal_alert() {
             sniffing_enabled: false,
             vision_mux_udp_only: false,
             udp_idle_timeout: std::time::Duration::from_secs(300),
+            policy: crate::vless::VlessInboundPolicy::default(),
             stats: None,
             xudp: XudpManager::new(XudpManagerConfig::default()),
             test_dispatch_counter: None,
