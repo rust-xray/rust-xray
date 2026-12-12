@@ -516,6 +516,26 @@ async fn handle_client_frame(
             match frame.status {
                 MuxStatus::New => {
                     if udp_dns::is_mux_udp_dns_request(&destination.destination, &packet) {
+                        if let Some(route_env) = route_env {
+                            if let Some(decision) = udp_dns::matching_vless_udp_route(
+                                &destination.destination,
+                                &packet,
+                                route_env,
+                            )
+                            .await?
+                            {
+                                return packet_sessions
+                                    .handle_new_with_decision(
+                                        id,
+                                        destination.destination,
+                                        has_data.then_some(packet),
+                                        Some(route_env),
+                                        udp_tx.clone(),
+                                        Some(decision),
+                                    )
+                                    .await;
+                            }
+                        }
                         debug!(mux_id = id, "mux udp dns substream opened");
                         return udp_dns::handle_udp_mux_dns_new(
                             id,
@@ -557,6 +577,26 @@ async fn handle_client_frame(
                         return Ok(mux_actions(Vec::new()));
                     }
                     if udp_dns::is_mux_udp_dns_request(&destination.destination, &packet) {
+                        if let Some(route_env) = route_env {
+                            if let Some(decision) = udp_dns::matching_vless_udp_route(
+                                &destination.destination,
+                                &packet,
+                                route_env,
+                            )
+                            .await?
+                            {
+                                return packet_sessions
+                                    .handle_new_with_decision(
+                                        id,
+                                        destination.destination,
+                                        has_data.then_some(packet),
+                                        Some(route_env),
+                                        udp_tx.clone(),
+                                        Some(decision),
+                                    )
+                                    .await;
+                            }
+                        }
                         return udp_dns::handle_udp_mux_dns_new(
                             id,
                             destination.destination,

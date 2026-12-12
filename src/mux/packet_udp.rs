@@ -16,6 +16,7 @@ use crate::mux::routed_udp::{RoutedUdpAssociation, MUX_UDP_ASSOCIATION_QUEUE_CAP
 use crate::mux::state::{
     mux_actions, mux_udp_end_actions, mux_udp_response_actions, MuxFrameActions, MuxOutTx,
 };
+use crate::routing::RouteDecision;
 use crate::stats::StatsSession;
 use crate::vless::protocol::VlessDestination;
 
@@ -125,6 +126,19 @@ impl MuxUdpSessionManager {
         route_env: Option<&MuxRouteEnv>,
         udp_tx: MuxOutTx,
     ) -> std::io::Result<MuxFrameActions> {
+        self.handle_new_with_decision(mux_id, destination, packet, route_env, udp_tx, None)
+            .await
+    }
+
+    pub(crate) async fn handle_new_with_decision(
+        &self,
+        mux_id: u16,
+        destination: VlessDestination,
+        packet: Option<Bytes>,
+        route_env: Option<&MuxRouteEnv>,
+        udp_tx: MuxOutTx,
+        route_decision: Option<RouteDecision>,
+    ) -> std::io::Result<MuxFrameActions> {
         if packet
             .as_ref()
             .is_some_and(|packet| packet.len() > XUDP_MAX_PACKET_LEN)
@@ -183,6 +197,7 @@ impl MuxUdpSessionManager {
                 initialize_session,
                 setup_destination,
                 route_env,
+                route_decision,
                 uplink_rx,
                 downlink_rx,
                 udp_tx,
@@ -336,11 +351,18 @@ async fn initialize_udp_session(
     session: Arc<MuxUdpSession>,
     destination: VlessDestination,
     route_env: Option<MuxRouteEnv>,
+    route_decision: Option<RouteDecision>,
     uplink_rx: mpsc::Receiver<UdpPacket>,
     downlink_rx: mpsc::Receiver<(VlessDestination, Bytes)>,
     udp_tx: MuxOutTx,
 ) {
-    let outbound = match RoutedUdpAssociation::connect(&destination, route_env.as_ref()).await {
+    let outbound_result = match (route_env.as_ref(), route_decision) {
+        (Some(route_env), Some(decision)) => {
+            RoutedUdpAssociation::connect_with_decision(&destination, route_env, decision).await
+        }
+        _ => RoutedUdpAssociation::connect(&destination, route_env.as_ref()).await,
+    };
+    let outbound = match outbound_result {
         Ok(outbound) => outbound,
         Err(err) => {
             warn!(

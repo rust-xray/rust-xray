@@ -6,16 +6,28 @@ use rust_xray::api::proto::app::proxyman::command::{
     AddInboundRequest, AddOutboundRequest, AlterOutboundRequest, ListInboundsRequest,
     ListOutboundsRequest, RemoveInboundRequest, RemoveOutboundRequest,
 };
+use rust_xray::api::proto::app::router::command::routing_service_client::RoutingServiceClient;
+use rust_xray::api::proto::app::router::command::{
+    AddRuleRequest, RoutingContext, TestRouteRequest,
+};
+use rust_xray::api::proto::app::router::{Config as RouterConfig, RoutingRule};
+use rust_xray::api::proto::common::net::Network;
 use rust_xray::api::proto::common::serial::TypedMessage;
 use rust_xray::api::server::{serve_grpc_on, ApiService, ApiTransportMode};
-use rust_xray::config::XrayConfig;
-use rust_xray::runtime::{encode_freedom_outbound, encode_inbound_handler_config, HandlerRuntime};
-use rust_xray::stats::StatsRegistry;
+use rust_xray::config::{VlessRealityInbound, XrayConfig};
+use rust_xray::runtime::{
+    encode_freedom_outbound, encode_inbound_handler_config,
+    encode_plain_vless_inbound_handler_config, HandlerRuntime,
+};
+use rust_xray::stats::{outbound_traffic_downlink, outbound_traffic_uplink, StatsRegistry};
 use rust_xray::vless::config::VlessClient;
 use rust_xray::vless::encryption::VlessDecryption;
+use rust_xray::vless::user_manager::ManagedUser;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tonic::transport::Endpoint;
 use tonic::Code;
+use uuid::Uuid;
 
 fn reality_inbound_config(tag: &str, port: u16) -> rust_xray::config::VlessRealityInbound {
     rust_xray::config::VlessRealityInbound {
@@ -72,7 +84,7 @@ async fn spawn_crud_server() -> (
     tokio::spawn(async move {
         let _ = serve_grpc_on(
             listener,
-            vec![ApiService::Handler],
+            vec![ApiService::Handler, ApiService::Routing],
             stats,
             runtime,
             ApiTransportMode::Plaintext,
@@ -81,6 +93,242 @@ async fn spawn_crud_server() -> (
     });
     tokio::time::sleep(std::time::Duration::from_millis(30)).await;
     (addr, handler_runtime, registry)
+}
+
+fn plain_vless_inbound_config(
+    tag: &str,
+    port: u16,
+    user: &ManagedUser,
+) -> rust_xray::api::proto::core::InboundHandlerConfig {
+    let inbound = VlessRealityInbound {
+        tag: Some(tag.to_string()),
+        listen_addr: format!("127.0.0.1:{port}"),
+        users: vec![VlessClient {
+            id: user.id,
+            email: Some(user.email.clone()),
+            flow: None,
+            level: user.level,
+            testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
+            reverse_tag: None,
+        }],
+        transport: rust_xray::config::InboundTransportConfig::RawTcp,
+        reality: rust_xray::config::RealityServerConfig {
+            dest_addr: "127.0.0.1:1".to_string(),
+            private_key: String::new(),
+            server_names: Vec::new(),
+            short_ids: Vec::new(),
+            max_time_diff: 0,
+            min_client_ver: None,
+            max_client_ver: None,
+            show: false,
+            mldsa65_seed: None,
+            decryption: VlessDecryption::None,
+            dest_xver: 0,
+            dest_transport: rust_xray::reality::RealityDestTransport::Tcp,
+            limit_fallback_upload: Default::default(),
+            limit_fallback_download: Default::default(),
+        },
+        fallbacks: vec![],
+        sniffing_enabled: false,
+    };
+    encode_plain_vless_inbound_handler_config(&inbound, std::slice::from_ref(user))
+        .expect("encode plain VLESS inbound")
+}
+
+fn user_email_rule(email: &str, outbound_tag: &str, rule_tag: &str) -> TypedMessage {
+    TypedMessage {
+        r#type: "xray.app.router.Config".to_string(),
+        value: prost::Message::encode_to_vec(&RouterConfig {
+            rule: vec![RoutingRule {
+                target_tag: Some(
+                    rust_xray::api::proto::app::router::routing_rule::TargetTag::Tag(
+                        outbound_tag.to_string(),
+                    ),
+                ),
+                rule_tag: rule_tag.to_string(),
+                user_email: vec![email.to_string()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+    }
+}
+
+fn vless_ip_request(user_id: Uuid, destination: std::net::SocketAddr, payload: &[u8]) -> Vec<u8> {
+    let mut request = Vec::with_capacity(24 + payload.len());
+    request.push(0);
+    request.extend_from_slice(user_id.as_bytes());
+    request.push(0);
+    request.push(0x01); // TCP
+    request.extend_from_slice(&destination.port().to_be_bytes());
+    request.push(0x01); // IPv4
+    request.extend_from_slice(
+        &destination
+            .ip()
+            .to_string()
+            .parse::<std::net::Ipv4Addr>()
+            .unwrap()
+            .octets(),
+    );
+    request.extend_from_slice(payload);
+    request
+}
+
+#[tokio::test]
+async fn dynamic_inbound_user_routes_through_shared_router_and_selected_outbound() {
+    const INBOUND_TAG: &str = "api-dynamic-route-in";
+    const EMAIL: &str = "dynamic-route@example.test";
+    const UUID: &str = "66666666-6666-4666-8666-666666666666";
+    const SELECTED_OUTBOUND: &str = "api-dynamic-route-out";
+    const RULE_TAG: &str = "api-dynamic-user-route";
+
+    let (api_addr, runtime, registry) = spawn_crud_server().await;
+    let channel = Endpoint::from_shared(format!("http://{api_addr}"))
+        .expect("endpoint")
+        .connect()
+        .await
+        .expect("connect API");
+    let mut handler = HandlerServiceClient::new(channel.clone());
+    let mut routing = RoutingServiceClient::new(channel);
+
+    handler
+        .add_outbound(AddOutboundRequest {
+            outbound: Some(encode_freedom_outbound(SELECTED_OUTBOUND)),
+        })
+        .await
+        .expect("add dynamic Freedom outbound");
+
+    let user_id = Uuid::parse_str(UUID).expect("user UUID");
+    let user = ManagedUser {
+        id: user_id,
+        account_wire_id: user_id,
+        email: EMAIL.to_string(),
+        flow: None,
+        level: Some(0),
+        testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
+        expiry_secs: None,
+        reverse_tag: None,
+    };
+    let inbound_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("reserve port");
+    let inbound_port = inbound_listener.local_addr().expect("reserved addr").port();
+    drop(inbound_listener);
+    handler
+        .add_inbound(AddInboundRequest {
+            inbound: Some(plain_vless_inbound_config(INBOUND_TAG, inbound_port, &user)),
+        })
+        .await
+        .expect("add dynamic VLESS inbound");
+
+    routing
+        .add_rule(AddRuleRequest {
+            config: Some(user_email_rule(EMAIL, SELECTED_OUTBOUND, RULE_TAG)),
+            should_append: true,
+        })
+        .await
+        .expect("add user route");
+
+    let target = TcpListener::bind("127.0.0.1:0").await.expect("bind target");
+    let target_addr = target.local_addr().expect("target addr");
+    let target_task = tokio::spawn(async move {
+        let (mut stream, _) = target.accept().await.expect("accept routed connection");
+        let mut payload = [0; 5];
+        stream.read_exact(&mut payload).await.expect("read payload");
+        assert_eq!(&payload, b"route");
+        stream.write_all(b"reply").await.expect("write reply");
+    });
+
+    let test_route = routing
+        .test_route(TestRouteRequest {
+            routing_context: Some(RoutingContext {
+                inbound_tag: INBOUND_TAG.to_string(),
+                network: Network::Tcp as i32,
+                source_i_ps: vec![vec![127, 0, 0, 1]],
+                target_i_ps: vec![vec![127, 0, 0, 1]],
+                source_port: 12345,
+                target_port: u32::from(target_addr.port()),
+                user: EMAIL.to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .expect("TestRoute")
+        .into_inner();
+    assert_eq!(test_route.outbound_tag, SELECTED_OUTBOUND);
+
+    let mut client = tokio::net::TcpStream::connect(("127.0.0.1", inbound_port))
+        .await
+        .expect("connect dynamic inbound");
+    client
+        .write_all(&vless_ip_request(user_id, target_addr, b"route"))
+        .await
+        .expect("send VLESS request");
+    let mut response_header = [0; 2];
+    client
+        .read_exact(&mut response_header)
+        .await
+        .expect("read VLESS response header");
+    assert_eq!(response_header[0], 0);
+    let mut response = [0; 5];
+    client
+        .read_exact(&mut response)
+        .await
+        .expect("read routed echo");
+    assert_eq!(&response, b"reply");
+    target_task.await.expect("target task");
+    drop(client);
+
+    let selected_up = outbound_traffic_uplink(SELECTED_OUTBOUND);
+    let selected_down = outbound_traffic_downlink(SELECTED_OUTBOUND);
+    assert_eq!(
+        registry
+            .get(&selected_up, false)
+            .expect("selected uplink stat"),
+        5
+    );
+    assert_eq!(
+        registry
+            .get(&selected_down, false)
+            .expect("selected downlink stat"),
+        5
+    );
+    assert_eq!(
+        registry
+            .get("outbound>>>direct>>>traffic>>>uplink", false)
+            .expect("default stat"),
+        0
+    );
+    assert_eq!(
+        registry
+            .get("outbound>>>direct>>>traffic>>>downlink", false)
+            .expect("default stat"),
+        0
+    );
+
+    handler
+        .remove_inbound(RemoveInboundRequest {
+            tag: INBOUND_TAG.to_string(),
+        })
+        .await
+        .expect("remove dynamic inbound");
+    handler
+        .remove_outbound(RemoveOutboundRequest {
+            tag: SELECTED_OUTBOUND.to_string(),
+        })
+        .await
+        .expect("remove dynamic outbound");
+    assert!(runtime
+        .inbound
+        .list_inbounds(true)
+        .expect("list inbounds")
+        .iter()
+        .all(|inbound| inbound.tag != INBOUND_TAG));
+    assert!(!runtime.outbound.contains(SELECTED_OUTBOUND));
+    let rebound = std::net::TcpListener::bind(("127.0.0.1", inbound_port))
+        .expect("removed dynamic inbound releases listener");
+    drop(rebound);
 }
 
 fn pick_free_port() -> u16 {

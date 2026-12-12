@@ -28,7 +28,7 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 mkdir -p "${SMOKE_WORK_DIR}"
-smoke_require_commands python3 shasum openssl
+smoke_require_commands python3 shasum openssl grpcurl
 if [[ -z "${SMOKE_XRAY_BIN}" || ! -x "${SMOKE_XRAY_BIN}" ]]; then
   echo "error: set XRAY_BIN to the verified Xray 26.9.9 client" >&2
   exit 1
@@ -61,6 +61,7 @@ write_configs() {
     SMOKE_REALITY_DEST="${SMOKE_REALITY_DEST:-}" \
     SMOKE_SERVER_PORT="${SMOKE_SERVER_PORT}" \
     SMOKE_SOCKS_PORT="${SMOKE_SOCKS_PORT}" \
+    SMOKE_API_PORT="${SMOKE_API_PORT}" \
     SMOKE_SERVER_OUTPUT="${SMOKE_WORK_DIR}/server-${label}.json" \
     SMOKE_CLIENT_OUTPUT="${SMOKE_WORK_DIR}/client-${label}.json" \
     python3 - <<'PY'
@@ -88,6 +89,39 @@ else:
 server["inbounds"][0]["port"] = int(os.environ["SMOKE_SERVER_PORT"])
 client["inbounds"][0]["port"] = int(os.environ["SMOKE_SOCKS_PORT"])
 client["outbounds"][0]["settings"]["vnext"][0]["port"] = int(os.environ["SMOKE_SERVER_PORT"])
+# Make the Mux route observable: unmatched traffic hits blackhole. The route
+# requires the authenticated user and original client source IP on each child.
+server["outbounds"] = [
+    {"tag": "mux-default-block", "protocol": "blackhole"},
+    {"tag": "mux-alt-direct", "protocol": "freedom", "settings": {"userLevel": 0}},
+]
+server["routing"] = {
+    "domainStrategy": "AsIs",
+    "rules": [{
+        "type": "field",
+        "user": [server["inbounds"][0]["settings"]["clients"][0]["email"]],
+        "source": ["127.0.0.1/32"],
+        "outboundTag": "mux-alt-direct",
+    }],
+}
+server["api"] = {
+    "tag": "api",
+    "listen": f"127.0.0.1:{os.environ['SMOKE_API_PORT']}",
+    "services": ["StatsService", "ReflectionService"],
+}
+server["stats"] = {}
+server["policy"] = {
+    "levels": {
+        "0": {
+            "statsUserUplink": True,
+            "statsUserDownlink": True,
+        }
+    },
+    "system": {
+        "statsOutboundUplink": True,
+        "statsOutboundDownlink": True,
+    },
+}
 if os.environ["SMOKE_PACKET_ENCODING"]:
     user["packetEncoding"] = os.environ["SMOKE_PACKET_ENCODING"]
 else:
@@ -95,6 +129,42 @@ else:
 client["outbounds"][0]["mux"] = {"enabled": True, "concurrency": 8}
 Path(os.environ["SMOKE_SERVER_OUTPUT"]).write_text(json.dumps(server, indent=2) + "\n")
 Path(os.environ["SMOKE_CLIENT_OUTPUT"]).write_text(json.dumps(client, indent=2) + "\n")
+PY
+}
+
+assert_routed_outbound_stats() {
+  local label="$1"
+  local selected_up_file="${SMOKE_WORK_DIR}/stats-${label}-selected-up.json"
+  local selected_down_file="${SMOKE_WORK_DIR}/stats-${label}-selected-down.json"
+  local default_up_file="${SMOKE_WORK_DIR}/stats-${label}-default-up.json"
+  local default_down_file="${SMOKE_WORK_DIR}/stats-${label}-default-down.json"
+  grpcurl -plaintext -d '{"name":"outbound>>>mux-alt-direct>>>traffic>>>uplink"}' \
+    "127.0.0.1:${SMOKE_API_PORT}" xray.app.stats.command.StatsService/GetStats >"${selected_up_file}" && \
+    grpcurl -plaintext -d '{"name":"outbound>>>mux-alt-direct>>>traffic>>>downlink"}' \
+      "127.0.0.1:${SMOKE_API_PORT}" xray.app.stats.command.StatsService/GetStats >"${selected_down_file}" && \
+    grpcurl -plaintext -d '{"name":"outbound>>>mux-default-block>>>traffic>>>uplink"}' \
+      "127.0.0.1:${SMOKE_API_PORT}" xray.app.stats.command.StatsService/GetStats >"${default_up_file}" && \
+    grpcurl -plaintext -d '{"name":"outbound>>>mux-default-block>>>traffic>>>downlink"}' \
+      "127.0.0.1:${SMOKE_API_PORT}" xray.app.stats.command.StatsService/GetStats >"${default_down_file}" || return 1
+  python3 - "${label}" "${selected_up_file}" "${selected_down_file}" \
+    "${default_up_file}" "${default_down_file}" <<'PY'
+import json
+import sys
+
+label, selected_up_path, selected_down_path, default_up_path, default_down_path = sys.argv[1:]
+def value(path):
+    return int(json.load(open(path)).get("stat", {}).get("value", 0))
+
+selected_up = value(selected_up_path)
+selected_down = value(selected_down_path)
+default_up = value(default_up_path)
+default_down = value(default_down_path)
+print(
+    f"route stats {label}: selected=mux-alt-direct {selected_up}/{selected_down}; "
+    f"default=mux-default-block {default_up}/{default_down}"
+)
+if selected_up <= 0 or selected_down <= 0 or default_up != 0 or default_down != 0:
+    raise SystemExit("selected/default outbound accounting did not match routed Mux traffic")
 PY
 }
 
@@ -223,7 +293,8 @@ run_case() {
 
   SMOKE_SERVER_PORT="$(smoke_pick_ephemeral_port)"
   SMOKE_SOCKS_PORT="$(smoke_pick_ephemeral_port)"
-  export SMOKE_SERVER_PORT SMOKE_SOCKS_PORT
+  SMOKE_API_PORT="$(smoke_pick_ephemeral_port)"
+  export SMOKE_SERVER_PORT SMOKE_SOCKS_PORT SMOKE_API_PORT
   write_configs "${label}" "${mode}" "${packet_encoding}"
 
   echo "--- case ${label}: mode=${mode} packet_encoding=${packet_encoding:-generic/default} ---"
@@ -232,6 +303,7 @@ run_case() {
     >"${server_log}" 2>&1 &
   SMOKE_SERVER_PID=$!
   smoke_wait_port 127.0.0.1 "${SMOKE_SERVER_PORT}" "rust-xray ${label}" 40
+  smoke_wait_port 127.0.0.1 "${SMOKE_API_PORT}" "rust-xray StatsService ${label}" 40
 
   if [[ "${probe}" == "udp" || "${probe}" == "mixed" ]]; then
     XRAY_CONE_DISABLED=true "${SMOKE_XRAY_BIN}" run -config "${SMOKE_WORK_DIR}/client-${label}.json" \
@@ -258,6 +330,12 @@ run_case() {
 
   if [[ -n "${correlation_kind}" ]]; then
     assert_session_correlation "${server_log}" "${correlation_kind}" "${minimum_sessions}"
+  fi
+
+  if ! assert_routed_outbound_stats "${label}"; then
+    echo "outbound counter check failed (${label})" >&2
+    stop_case_processes
+    return 1
   fi
 
   case "${probe}" in

@@ -1,6 +1,6 @@
 # VLESS-4F Forward VLESS Closure Record
 
-## Latest closure status — VLESS-4F.4B (2026-12-12)
+## Latest closure status — VLESS-4F.4D.1 (2026-12-12)
 
 - VLESS-4F.0 through VLESS-4F.2: **READY**.
 - VLESS-4F.3A, VLESS-4F.3B, VLESS-4F.3C.1–3, VLESS-4F.3C overall, and
@@ -14,8 +14,18 @@
   focused corrections, deterministic regressions, recorded StatsService live
   checks, and current workspace consistency/clippy validation. This is scoped
   closure, not complete Xray statistics parity.
-- VLESS-4F.4 overall and VLESS-4F overall remain **NOT_READY** while later
-  stages are open.
+- VLESS-4F.4C: **READY** after the pinned dispatcher comparison, runtime
+  routing trace, Mux DNS route correction, dynamic HandlerService integration,
+  API/data-plane comparison, balancer health tests, and pinned-client live
+  route selection evidence.
+- VLESS-4F.4D.1: **READY** after tracing the REALITY accepted-stream boundary
+  against pinned Xray/REALITY, reusing current-binary forward VLESS and
+  Encryption evidence, validating the accepted-path no-fallback boundary,
+  adding active-session route/statistics evidence, and passing the full
+  workspace and repository consistency gates. No production runtime defect
+  was demonstrated; two live harness defects were corrected.
+- VLESS-4F.4D overall, VLESS-4F.4 overall, and VLESS-4F overall remain
+  **NOT_READY** while 4D.2, 4D.3, and later stages are open.
 
 ## Status
 
@@ -24,7 +34,8 @@
 - VLESS-4F.2: **READY**.
 - VLESS-4F.3A / 3B / 3C / 3D / 3E: **READY**; details and current-binary
   evidence are recorded in the corresponding stage sections below.
-- VLESS-4F.4A and VLESS-4F.4B: **READY**; VLESS-4F.4C–4F remain open.
+- VLESS-4F.4A, VLESS-4F.4B, VLESS-4F.4C, and VLESS-4F.4D.1: **READY**;
+  VLESS-4F.4D.2–4F remain open.
 - VLESS-4F overall: **NOT_READY**; do not infer completion of 4F.4–4F.6.
 
 ## Historical VLESS-4F.0/4F.1 repository state
@@ -2537,4 +2548,634 @@ connection close, as in Xray.
 - This stage does not claim complete Xray-core statistics or protocol parity.
 
 VLESS-4F.4B is READY. VLESS-4F.4 overall and VLESS-4F overall remain NOT_READY;
-4C has not started.
+at that checkpoint, VLESS-4F.4C had not started.
+
+## VLESS-4F.4C — Routing and Runtime Integration Parity
+
+**Status: READY.** The pinned dispatcher and routing integration were compared
+against the supported forward VLESS paths. The audit found and corrected one
+demonstrated data-plane defect: Generic Mux UDP DNS requests that matched an
+explicit UDP routing rule bypassed the router and went directly to the project
+DNS engine. Ordinary TCP, Vision TCP, Native UDP, Mux TCP, other Generic Mux
+UDP associations, XUDP association routing, runtime handler lookup, dynamic
+HandlerService integration, and live balancer health wiring were already
+integrated through their shared runtime components. The stage does not claim
+complete Xray routing or protocol parity.
+
+### Baseline and artifacts
+
+- Initial and final repository HEAD: `2ecaa4319635b18011b0df5ae7d58527eacd10f0`.
+- Branch: `experiment`.
+- Published `origin/experiment` at start and finish:
+  `2ecaa4319635b18011b0df5ae7d58527eacd10f0`; initial divergence `0 0`.
+- Initial worktree was clean. Final worktree contains only the eight scoped
+  code/test/harness files listed below and these two closure documents. No
+  reset, rebase, commit, or push was done.
+- Pinned Xray source checkout:
+  `/private/tmp/vless4f4c-xray-src`, commit
+  `52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120` (26.9.9).
+- Official pinned client:
+  `/private/tmp/vless4f4c-official-client/xray`, Xray 26.9.9,
+  SHA-256 `7616e4d8d5b8bedaee14ebe167954e24f35ccea58cdb941600e2ff76509fc31c`.
+- Current release server:
+  `/Users/iphizic/code/rust-xray/target/release/rust-xray`, SHA-256
+  `d6de6000fcae3fff960accf0c4e319376fd0a7568b1780c767ccc9a50d7a4103`.
+- Prior VLESS-4F.3, 4A, and 4B changes and guarantees were preserved. The
+  selected Freedom `settings.userLevel`, authenticated user-level stats
+  policy, actual outbound tag accounting, independent inbound/user/outbound
+  scopes, Mux session isolation, XUDP ownership/reassociation, and persistent
+  counter registration remain in place. The complete 4A timer and 4B accounting
+  audits were not restarted.
+
+### Pinned upstream dispatcher and routing behavior
+
+The audited source is the exact pinned checkout above. Relevant upstream
+functions are [`Handler.Process`](https://github.com/XTLS/Xray-core/blob/52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120/proxy/vless/inbound/inbound.go),
+[`DefaultDispatcher.DispatchLink` and `routedDispatch`](https://github.com/XTLS/Xray-core/blob/52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120/app/dispatcher/default.go),
+[`pickRouteInternal`](https://github.com/XTLS/Xray-core/blob/52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120/app/router/router.go),
+[`features/routing/session/context.go`](https://github.com/XTLS/Xray-core/blob/52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120/features/routing/session/context.go),
+[`ServerWorker.handleStatusNew`](https://github.com/XTLS/Xray-core/blob/52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120/common/mux/server.go),
+[`routingServer.TestRoute`](https://github.com/XTLS/Xray-core/blob/52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120/app/router/command/command.go),
+`app/proxyman/command/command.go::handlerServer.AddInbound`, `RemoveInbound`,
+`AlterInbound`, `AddOutbound`, and `RemoveOutbound`,
+`app/proxyman/inbound/inbound.go::Manager.AddHandler/RemoveHandler`,
+`app/proxyman/outbound/outbound.go::Manager.AddHandler/RemoveHandler`,
+`app/router/command/command.go::routingServer.AddRule/RemoveRule`,
+`app/router/balancing.go::Balancer.PickOutbound` and
+`RoundRobinStrategy.PickOutbound`, `app/router/strategy_leastping.go::LeastPingStrategy.PickOutbound`,
+`app/router/strategy_leastload.go::LeastLoadStrategy.PickOutbound`,
+`app/observatory/observer.go::Observer.probe/updateStatusForResult`,
+`app/observatory/burst/healthping.go::HealthPing.doCheck/PutResult`,
+`app/observatory/burst/burstobserver.go::Observer.GetObservation`, and
+`app/dns/dns.go::DNS.LookupIP`.
+
+- VLESS authenticates before it dispatches. The inbound tag and authenticated
+  user are attached to the session; the VLESS route value is derived from
+  UUID bytes 6 and 7. Vision Mux uses its allowed-network restriction.
+- The dispatcher records the original destination and current target, creates
+  routing content, and (when enabled) records the sniffed protocol. A sniffed
+  domain can change the route target or actual target according to the
+  configured sniffing mode.
+- A forced outbound tag takes precedence over rule evaluation. If its handler
+  is absent, the connection is closed. Otherwise ordered router rules are
+  tried with the configured domain strategy. A selected explicit outbound or
+  balancer target with a missing handler closes; it does not fall through to
+  the default. No matching route uses the default handler. Missing default
+  handler closes the connection.
+- The routing context includes inbound tag, authenticated email, source and
+  local IP/port, target domain/IP/port, network, sniffed protocol, and the
+  relevant route attributes. The route target prefers the dispatcher's
+  `RouteTarget` when set. `TestRoute` calls `PickRoute` directly; it does not
+  synthesize the dispatcher's default-outbound fallback.
+- `handleStatusNew` creates child context for Mux. Generic UDP dispatches at
+  association `New`; later `Keep` frames may override a datagram destination
+  but continue through the existing association. XUDP dispatches the first
+  `New` for a GlobalID; reattachment wraps the existing association and keeps
+  its route. A failed XUDP dispatch removes that upstream GlobalID entry.
+- The Go Mux server's ordinary child `dispatcher.Dispatch` enters normal
+  routing. No corresponding Go numeric-DNS `:53` router bypass was found in
+  this path. Upstream rule mutation affects later dispatch calls; an already
+  established TCP relay or UDP/XUDP association retains its current handler.
+
+### Rust runtime flow and context
+
+`src/routing/dispatch.rs::route_context_from_vless` constructs the shared
+context from the authenticated runtime inbound and request destination. It
+sets inbound tag, authenticated email, original socket source IP/port, local
+IP/port, destination domain or IP/port, TCP/UDP network, enabled HTTP/TLS
+protocol sniff result, and VLESS route UUID bytes 6–7. Authenticated account
+level remains available to stats policy; Freedom policy is resolved later
+from the actually selected outbound's `settings.userLevel`. Static and dynamic
+users use the same authenticated-client and route-context path.
+
+`RuntimeRouter::pick_route` preserves ordered rule matching; its
+`pick_route_with_default` applies the configured default only for NoClue.
+`RuntimeOutboundManager` resolves explicit and balancer-selected tags. A
+missing selected tag fails setup without default fallback. Balancers receive
+the shared live health provider; the supported strategies are `random`,
+`roundRobin`, `leastPing`, and `leastLoad`. `src/api/routing.rs` uses the same
+router as data-plane dispatch.
+
+VLESS inbound forwarding (`src/vless/inbound.rs`) publishes the chosen route,
+opens that route's runtime outbound, applies Freedom timeout settings from the
+selected handler, and binds outbound statistics to its actual tag. Mux TCP
+(`src/mux/tcp_substreams.rs`) creates a child context per destination. Generic
+Mux UDP (`src/mux/packet_udp.rs`, `src/mux/routed_udp.rs`) selects once per
+SessionID association. XUDP (`src/mux/xudp.rs`) selects once on first GlobalID
+creation and retains that selected route/accounting context during same-ID
+reattachment; a failed outbound can be recreated under that association's
+existing route. Native UDP uses the shared VLESS route context and dispatcher.
+Accepted encrypted/REALITY application traffic reaches the same authenticated
+VLESS routing path through `src/transport/`; this stage did not re-audit TLS or
+transport behavior.
+
+Context limits are explicit. `attributes` and process metadata have matcher
+and TestRoute representation but are not fully extracted from remote VLESS
+clients. Rust's supported sniffing reports HTTP/TLS protocol but does not
+implement upstream's full sniffed-destination override/routeOnly behavior or
+UDP QUIC/uTP sniffing. The runtime has no forced-outbound context equivalent
+to Xray's platform forced tag. These are partial/unsupported inputs, not
+invented fields. No source or tests showed missing propagation of the inbound
+tag, authenticated email, source address, target, network, or enabled protocol
+sniff result on the supported paths.
+
+### Function-level integration matrix
+
+| Runtime path | Pinned upstream function | Rust function | Context and expected selection | Actual result | Classification / evidence |
+|---|---|---|---|---|---|
+| Ordinary VLESS TCP | `Handler.Process` → `DefaultDispatcher.DispatchLink` → `routedDispatch` | `route_context_from_vless` → `handle_vless_tcp_inbound` | Inbound, email, source, destination, TCP; ordered explicit rule before default | `tcp-alt`, exact local reply; default blackhole stays 0 | `FUNCTIONAL_PARITY`; pinned-client live report and `routing_dataplane` |
+| Vision TCP | Same dispatch after Vision flow parsing | Vision branch in `src/vless/inbound.rs` | Same authenticated context and destination; selected Freedom policy from route | `tcp-alt`, exact local reply | `FUNCTIONAL_PARITY`; pinned-client live report and `routing_transport` |
+| Native UDP | `Handler.Process` → dispatcher UDP request | VLESS UDP route in `src/vless/inbound.rs` | Initial destination, source, user, inbound, `UDP`, selected handler | `udp-alt`, three exact datagrams, only selected route counters increment | `FUNCTIONAL_PARITY`; pinned-client live report and `routing_dataplane` |
+| Mux TCP | `ServerWorker.handleStatusNew` → child dispatcher | `handle_mux_tcp_command` | Per-child destination; parent authenticated user and original source inherited | Two local targets both reached through `mux-alt-direct`; its rule requires the fixture user and source `127.0.0.1/32`, while default is blackhole | `FUNCTIONAL_PARITY`; plain/encrypted live counter report and child route tests |
+| Generic Mux UDP | `handleStatusNew` → dispatcher once per `New` | `handle_new_with_decision` / `RoutedUdpAssociation` | Per-association first destination; parent authenticated user and original source inherited; Keep destination overrides retain the association | Distinct child associations use `mux-alt-direct` only when user and `127.0.0.1/32` match | `FUNCTIONAL_PARITY`; plain/encrypted live counters and Mux association tests |
+| XUDP | `handleStatusNew`, first GlobalID dispatch and existing-session attach | `XudpManager` routed association lifecycle | First destination/network selects; same GlobalID reattach retains route and stats owner | Plain/encrypted live exact payloads use `mux-alt-direct` under the user/source rule; stock client did not force same-ID cross-parent reattach | `FUNCTIONAL_PARITY`; reattach sequence `UNVERIFIED` live, deterministic ownership tests pass |
+| Accepted encrypted forwarding | VLESS `Handler.Process` after transport decryption | `run_inbound_transport` → shared VLESS route dispatch | Authenticated user/email and inbound remain in context | Same routed explicit TCP path; encrypted route integration test and existing pinned live encryption evidence | `FUNCTIONAL_PARITY` within tested accepted path; broader transport matrix deferred |
+| `RoutingService.TestRoute` | `routingServer.TestRoute` → `Router.PickRoute` | `src/api/routing.rs::test_route` → `RuntimeRouter::pick_route` | Caller-supplied equivalent inbound/user/source/network/destination; no default synthesis | API result equals actual selected outbound in TCP, Vision, Native UDP, Generic Mux DNS, and dynamic cases | `FUNCTIONAL_PARITY`; API/data-plane tests and live reports |
+| Dynamic inbound | `HandlerService.AddInbound` and proxyman listener lifecycle | `runtime::inbound_manager::add_inbound` | Dynamic tag/user enters same router and authentication path | Listener accepted VLESS and routed to `dynamic-alt`; removal released port | `FUNCTIONAL_PARITY`; deterministic CRUD test and pinned-client live report |
+| Dynamic outbound | `HandlerService.AddOutbound` | `runtime::outbound_manager` registry | Rule target resolves through live outbound registry | `dynamic-alt` selected and accounted; remove made it unavailable | `FUNCTIONAL_PARITY`; dynamic route integration and external API evidence |
+| Dynamic user updates | `HandlerService.AlterInbound` | shared VLESS user manager/auth context | New email and level flow through the same route-context and stats policy | User email selected its route after API AddUser; exact local reply and selected counters | `FUNCTIONAL_PARITY`; API and pinned-client live report |
+| Explicit Mux DNS routing | Go Mux normal child dispatcher | `matching_vless_udp_route` and `connect_with_decision` | UDP context and DNS destination pass through ordered rules | Explicit route reaches selected outbound; no second/balancer re-pick | Prior bypass was `INCORRECT`; red/green unit and live DNS route below |
+| Unmatched Mux DNS | Go Mux normal child dispatcher | existing `DnsEngine` Mux path | No explicit matching UDP route | DNS engine serves the request, bypassing default outbound handler | `INTENTIONAL_DIVERGENCE`, documented feature; see boundary below |
+| Balancer | `router.PickRoute` and strategy/observatory provider | `RuntimeRouter` / `routing::balancer` / live `HealthProvider` | Selector candidates, strategy, optional health snapshot/fallback/override | All supported strategy selection and health state transitions pass | `FUNCTIONAL_PARITY` for implemented strategies; deterministic health suite |
+| Observatory health input | `app/observatory` and balancer provider | Standard/Burst runtime → shared router health provider | Probe results update shared health snapshot consumed by routing | Live-provider changes alter selection without router reload; dynamic outbounds are visible | `FUNCTIONAL_PARITY` for supported health pipeline; integration and API suites |
+
+### Route selection, API, and runtime lifecycle
+
+- Ordered rule tests cover first-match behavior, default route, explicit
+  outbound, balancer target, missing selected handler, and blackhole. Missing
+  handler setup closes/errors; it does not silently select the default.
+- `TestRoute` and actual forwarding use the same matching function and context
+  semantics, but `TestRoute` intentionally returns NoClue when no rule matches;
+  the dispatcher then applies its default route. Live comparisons used
+  matching inputs with explicit rules, so API tag and actual selected handler
+  agreed.
+- Rule Add/Remove tests make subsequent VLESS dispatches observe the updated
+  shared runtime table. Pinned upstream also evaluates the router on each new
+  dispatch. Existing TCP sessions and already-created Generic UDP/XUDP
+  associations are not retroactively rerouted; their route is fixed at their
+  dispatch/association boundary.
+- Dynamic inbound validation/listener initialization completes before the
+  handler is registered. The integration regression adds an inbound, user,
+  selected Freedom outbound, and user-email route; sends a real VLESS request;
+  verifies exact reply and selected-only 5/5 user payload counters; removes the
+  inbound and outbound; and proves the listener port can be rebound. Existing
+  failed-bind regression proves no partial inbound registry entry. Unrelated
+  static handlers remain registered.
+- The official Xray CLI live run added `dynamic-alt`, then `dynamic-live-in`,
+  then an email-based rule. `TestRoute` and the real VLESS request both chose
+  `dynamic-alt`; selected uplink/downlink counters were 78/100 while default
+  blackhole uplink stayed 0. A later CLI AddUser produced
+  `dynamic-added@example.test`; its rule selected `tcp-alt` and exact payload
+  reply succeeded. RemoveInbound/RemoveOutbound succeeded, the listener refused
+  a new connection, and the outbound was absent from ListOutbounds.
+- `AlterInbound` user changes use the same dynamic auth map. Authenticated user
+  level still controls the user stats policy; selected Freedom `userLevel`
+  controls relay timers. Existing 4A policy regressions plus
+  `runtime::outbound_manager` and Mux routed-level tests passed; the live
+  explicit Freedom route used the selected outbound's configured policy.
+
+### Balancers, Observatory, and DNS path
+
+The actual supported strategies are `random`, `roundRobin`, `leastPing`, and
+`leastLoad`; no strategy was added in this stage. Tests verify candidate
+selector resolution, runtime add/remove visibility, missing/empty health,
+fallback tag, explicit override, unknown/dead health samples, ordering, and
+that Standard and Burst Observatory publish into the provider consumed by the
+router. `routing_observatory_health` passed 19 tests; `api_observatory` passed
+17; `api_burst_observatory` passed 21; `routing_observatory_dependencies`
+passed 12; balancer/Geo integration passed 7. These use controlled test health
+and local probes rather than external network timing.
+
+The Mux DNS exception previously intercepted numeric `:53` before normal
+selection. That meant an explicit DNS UDP rule was ignored and the query went
+through the DNS engine, bypassing the selected outbound's behavior and
+accounting. The bypass applied to Generic Mux UDP's DNS New and an unassociated
+Keep path; it did not replace Native UDP or XUDP association routing. The Go
+Mux child path dispatches through the normal router.
+
+The correction checks the same VLESS UDP route context before using the DNS
+fast path. A match passes its single `RouteDecision` into association
+initialization, so selection, handler policy, and outbound accounting all use
+the same decision (including balancer choice). If no route matches, the
+existing Mux DNS engine behavior remains enabled as a project-specific
+extension; it can still bypass default Freedom policy and outbound accounting.
+Numeric Mux DNS routing is therefore no longer a bypass for explicit rules;
+the unmatched fast path remains an intentional, documented divergence. The
+separate domain-name Mux `:53` resolver hook remains deferred.
+
+Regression evidence:
+
+| Stage | Evidence |
+|---|---|
+| Before fix | Temporarily removed only the explicit-route check; `mux_dns_explicit_udp_route_uses_selected_blackhole_outbound` failed (exit 101, unexpected DNS response frame), demonstrating the selected Blackhole rule was bypassed. The diagnostic mutation was restored. |
+| After fix | Same test passed (1 passed, 0 failed); it observes the routed dispatch and confirms no query reached the DNS engine socket. |
+| Pinned-client live | Generic Mux UDP DNS to a deterministic local DNS target, default Blackhole plus explicit UDP `mux-dns-alt` Freedom route: exact DNS reply passed; `TestRoute=mux-dns-alt`; selected stats 29/60; default Blackhole uplink 0. Harness exit 0. |
+
+### Deterministic and external regression results
+
+The approved local-network focused run passed: `routing_dataplane` 13,
+`routing_inbound_tag_e2e` 7, `routing_transport` 10,
+`routing_geodata_balancer` 7, `routing_observatory_dependencies` 12,
+`api_handler` 21, `api_handler_crud` 8, `api_routing` 8,
+`routing_observatory_health` 19, `api_observatory` 17, and
+`api_burst_observatory` 21. Library filters passed: Mux 150 with 1 ignored,
+routing 62 with 1 ignored, stats 37, and outbound manager 13. The totals are
+per suite and include the new dynamic inbound route regression.
+
+The external ignored API suite used the pinned Xray 26.9.9 binary and
+`/opt/homebrew/bin/grpcurl`: 11 passed, 0 failed, 0 ignored, exit 0. It covers
+HandlerService, RoutingService, TestRoute/rule operations, reflection, and
+StatsService. A later sandbox-only retry could not bind its local test port;
+the approved local-network pass is the evidence used here. No ignore annotation
+was removed.
+
+### Representative pinned-client live integration
+
+All live tests used the official pinned Xray client above, the rebuilt Rust
+release above, deterministic local TCP/UDP/DNS targets, and local API calls.
+The routing matrix report and configuration are in
+`/private/tmp/vless4f4c-live-routing/report.json` and
+`/private/tmp/vless4f4c-live-routing/server.json`.
+
+| Case | Inbound / authenticated user | Route input | API result / actual handler | Exact payload and counters |
+|---|---|---|---|---|
+| Ordinary TCP | `routed-live-in` / `route-tcp@example.test` | TCP to local echo target; user rule | `tcp-alt` / `tcp-alt` | `routed-target-ok`; selected 78/100, default Blackhole 0/0 |
+| Vision TCP | `routed-live-in` / `route-vision@example.test` | TCP Vision to same target; user rule | `tcp-alt` / `tcp-alt` | `routed-target-ok`; accumulated selected 156/200, default 0/0 |
+| Native UDP | `routed-live-in` / `route-udp@example.test` | UDP to deterministic echo target | `udp-alt` / `udp-alt` | Three exact datagrams; selected 18/18 |
+| Dynamic inbound and outbound | `dynamic-live-in` / `dynamic-api@example.test` | TCP to echo target; dynamic user rule | `dynamic-alt` / `dynamic-alt` | `routed-target-ok`; selected 78/100, default Blackhole uplink 0 |
+| Dynamic user update | `dynamic-live-in` / `dynamic-added@example.test` | TCP to echo target; added user rule | `tcp-alt` / `tcp-alt` | `routed-target-ok`; selected stats increased, default stayed 0 |
+| Generic Mux UDP DNS | Vision Mux / API user | UDP DNS target; explicit UDP port rule | `mux-dns-alt` / `mux-dns-alt` | Exact DNS response; selected 29/60, default 0 |
+| Mux TCP children | Mux session / authenticated fixture email | Two TCP children, different local targets; source is `127.0.0.1`; default Blackhole | `mux-alt-direct` via conjunctive user + source rule | Plain and encrypted exact payloads; selected up/down 63/63 per case; default 0/0 |
+| Generic Mux UDP children | Mux session / authenticated fixture email | Two UDP associations, distinct targets; source is `127.0.0.1`; default Blackhole | `mux-alt-direct` via conjunctive user + source rule | Plain and encrypted exact datagrams; selected 463/477 per case; default 0/0 |
+| Mixed Mux TCP + Generic UDP | One Mux parent / authenticated fixture email | Two TCP and two UDP children; source is `127.0.0.1`; default Blackhole | `mux-alt-direct` via conjunctive user + source rule on every child | Exact payloads and isolation; selected 526/540; default 0/0 |
+| XUDP | Mux GlobalID associations / authenticated fixture email | Distinct deterministic UDP targets; source is `127.0.0.1`; default Blackhole | `mux-alt-direct` via conjunctive user + source rule | Plain and encrypted exact payloads; two GlobalIDs per case; selected 463/477; default 0/0 |
+
+Official client exit codes were 0 for each route-matrix case. The live scripts
+used `XRAY_CONE_DISABLED=true` only for Native UDP and Generic Mux UDP, as
+required to select those client paths. The stock client did not produce the
+same-GlobalID cross-parent XUDP reattach sequence through the SOCKS harness;
+that sequence remains covered by deterministic route/accounting owner tests.
+The Xray client's Vision+Native-UDP request generated a Mux child instead of
+native `command=Udp`; it is classified **NOT REACHABLE FROM CURRENT CLIENT**,
+not claimed as live Native UDP evidence. QUIC to external UDP/443 was blocked
+by the environment and local IPv6 echo was not set up; neither is an in-scope
+route-selection failure.
+
+The Mux, UDP, and route live artifacts are under
+`/private/tmp/vless4f4c-live-mux-context-final2`,
+`/private/tmp/vless4f4c-live-udp-dns-route`, and
+`/private/tmp/vless4f4c-live-routing`. Harness exit codes were 0. Their cleanup
+records confirm the official client, Rust server, REALITY target, TCP/UDP
+target threads, and owned listeners were stopped/released. Dynamic listener
+release and outbound removal were separately asserted in the API live report.
+
+### Implementation and changed files
+
+- `src/mux/udp_dns.rs`: create the VLESS UDP route context and return a
+  matching explicit route decision for DNS fast-path dispatch.
+- `src/mux/session.rs`: route matching Generic Mux DNS New and unassociated
+  Keep through the ordinary UDP association when a rule matches; retain the
+  existing DNS engine for unmatched traffic.
+- `src/mux/packet_udp.rs`: accept an optional already-selected decision so a
+  balancer is not evaluated twice when creating the association.
+- `src/mux/routed_udp.rs`: share association setup between route selection and
+  a caller-supplied decision, preserving handler policy and selected-tag stats.
+- `tests/unit/mux/udp_dns.rs`: deterministic explicit Blackhole route
+  regression.
+- `tests/api_handler_crud.rs`: dynamic inbound + user rule + selected Freedom
+  outbound + actual request/counter/cleanup regression.
+- `scripts/live_udp_smoke/run-live-udp-smoke.sh`: route/API/counter-backed Mux
+  DNS test; scoped cone setting; correct 26.9.9 Vision+Native UDP client
+  limitation; XUDP marker timing.
+- `scripts/live_mux_smoke/run-live-mux-smoke.sh`: default Blackhole with a
+  conjunctive authenticated-user and original-source CIDR route, per-case
+  StatsService queries, and exact selected/default counter assertions.
+- `docs/compatibility-status.md`: explicit-route DNS boundary and 4C status.
+- This closure report.
+
+No previous statistics, policy, cancellation, Mux ownership, or XUDP
+association behavior was rewritten. `RoutedUdpAssociation` still carries the
+actual route decision into outbound setup and statistics attribution. Only the
+DNS bypass defect was changed in production code.
+
+### Validation and cleanup
+
+- `cargo fmt --all -- --check`: exit 0.
+- `cargo check --workspace --all-targets`: exit 0.
+- `cargo clippy --workspace --all-targets -- -D warnings`: exit 0.
+- `cargo build --release`: exit 0; release artifact SHA-256 is recorded above.
+- `bash scripts/check-project-consistency.sh`: exit 0. Its one full workspace
+  run passed **2,158 tests, 0 failed, 16 ignored**; library: 1,825 passed,
+  0 failed, 5 ignored. All integration suites passed. Its formatting, cargo
+  check, and project consistency checks also reported PASS. Full log:
+  `/private/tmp/vless4f4c-consistency-final.log`.
+- Focused routing/handler/API/health suites and Mux/routing/stats/outbound
+  manager library filters passed with the counts recorded above.
+- Approved external API run with pinned Xray and grpcurl:
+  `cargo test --test api_external_interop -- --ignored --nocapture
+  --test-threads=1`: 11 passed, 0 failed, 0 ignored, exit 0. A preceding
+  no-escalation attempt exited 101 at its ephemeral listener bind; the
+  approved local-socket rerun passed the same tests. Final complete log:
+  `/private/tmp/vless4f4c-api-external-final.log`.
+- Updated Mux live harness, including StatsService counter checks: exit 0 for
+  plain/encrypted TCP, Generic UDP, mixed TCP+UDP, and XUDP. Both selected
+  outbound directions were positive in every case and the default Blackhole
+  counters remained 0/0. On its first instrumented attempt the harness lacked
+  the gRPC reflection service, so grpcurl could not resolve the method; adding
+  `ReflectionService` fixed the harness, and the complete rerun passed. The
+  next source-context run caught invalid Xray source syntax (`127.0.0.1` must
+  be expressed as CIDR); changing it to `127.0.0.1/32` made the conjunctive
+  user/source route pass all plain and encrypted cases.
+- Updated UDP live harness, including explicit Mux DNS route, TestRoute and
+  selected/default counters: exit 0. Representative result was
+  `mux-dns-alt` selected 29/60, default 0.
+- Pinned-client routed TCP/Vision/Native UDP/dynamic API report:
+  `/private/tmp/vless4f4c-live-routing/report.json`, status PASS; each client
+  case exit 0.
+- `bash -n scripts/live_udp_smoke/run-live-udp-smoke.sh
+  scripts/live_mux_smoke/run-live-mux-smoke.sh`: exit 0.
+- `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/live_smoke
+  -p 'test_*.py'`: 6 passed, exit 0.
+- `git diff --check`: exit 0.
+
+The single full workspace test run is the one performed inside
+`scripts/check-project-consistency.sh`; that script also runs formatting,
+cargo check, and project consistency checks. It used approved local socket
+access because workspace tests bind TCP, UDP, and Unix sockets. No known
+sandbox-denied full test run was repeated.
+
+Live process cleanup was recorded by each harness. The routing matrix JSON
+reports `client_exited`, `server_exited`, `reality_target_exited`, and both
+TCP/UDP target threads as true. UDP/Mux harness traps reaped their owned
+processes and local bind probes verified removed dynamic listeners could be
+reused. Persistent outbound counter registrations remain by design after
+connection/handler cleanup, consistent with VLESS-4F.4B.
+
+### Remaining limitations and handoff
+
+- **In-scope correctness blockers:** none found after the explicit Mux DNS
+  route correction and final validation below.
+- **Pinned-client limits:** the stock client did not force XUDP same-GlobalID
+  cross-parent reattachment or Vision native `command=Udp`; the latter used a
+  Generic Mux UDP child. Deterministic tests cover XUDP reattachment and route
+  owner retention.
+- **Intentional project-specific divergence:** unmatched numeric Mux DNS still
+  uses the in-process DNS engine and bypasses a default outbound; explicit
+  matching UDP rules now win first. Domain-name Mux DNS resolver support
+  remains deferred.
+- **Partial routing inputs:** process/attribute extraction, forced outbound
+  tags, complete sniffed-destination override/routeOnly semantics, and UDP
+  QUIC/uTP sniffing are not claimed as supported.
+- **Unsupported/deferred:** complete VLESS outbound protocol parity, reverse
+  traffic, full Xray DNS/FakeDNS behavior, unsupported transports, and
+  exhaustive REALITY/transport integration remain outside this stage. The
+  first-response inbound downlink accounting divergence and Go-runtime
+  GetSysStats limitations documented under 4B remain unchanged.
+- VLESS-4F.3 overall, 4A, 4B, and 4C are **READY**. VLESS-4F.4 overall and
+  VLESS-4F overall remain **NOT_READY**. The scoped evidence is sufficient for
+  VLESS-4F.4D to begin as a separate task; 4D was not started here.
+
+## VLESS-4F.4D.1 — REALITY Accepted-Path Runtime Integration
+
+**Status: READY (2026-12-12), scoped to the supported REALITY accepted path
+into the completed forward VLESS runtime.** The pinned-source comparison,
+deterministic regression suites, official-client runs, active route/statistics
+check, full workspace validation and cleanup evidence are complete. No
+production runtime defect was demonstrated. VLESS-4F.4D.2 and 4D.3 remain open.
+
+### Baseline and provenance
+
+- Initial and final local HEAD: 2ecaa4319635b18011b0df5ae7d58527eacd10f0.
+- Published origin/experiment HEAD after git fetch origin experiment:
+  2ecaa4319635b18011b0df5ae7d58527eacd10f0; divergence 0 0.
+- Branch: experiment. The worktree was dirty at entry with the 4C source, test,
+  harness and documentation edits listed in the 4C record. Those edits were
+  preserved. This stage adds documentation and live-smoke harness edits only;
+  no production Rust code changed. No commit or push was made.
+- Pinned Xray-core: 52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120 (26.9.9), source
+  at /private/tmp/vless4f4c-xray-src.
+- Pinned REALITY module: 8cdf7bf9c7f09cb9814bf08c3eb877f68b85fba8, resolved
+  from the pinned Xray Go module cache at
+  /Users/iphizic/go/pkg/mod/github.com/xtls/reality@v0.0.0-20260908062103-8cdf7bf9c7f0.
+  Neither upstream reference was migrated.
+- Release: /Users/iphizic/code/rust-xray/target/release/rust-xray, SHA-256
+  d6de6000fcae3fff960accf0c4e319376fd0a7568b1780c767ccc9a50d7a4103.
+  cargo build --release exited 0; the hash matches validated 4C because no
+  production source changed.
+- Official client: /private/tmp/vless4f4c-official-client/xray, Xray 26.9.9
+  macOS arm64, SHA-256
+  7616e4d8d5b8bedaee14ebe167954e24f35ccea58cdb941600e2ff76509fc31c.
+  The different installed /opt/homebrew/bin/xray was not used.
+- Preserved 4C corrections: explicit Mux DNS routing stays ahead of the DNS
+  fast path; route decisions are reused; dynamic AddInbound routing remains
+  covered; selected outbound attribution and encrypted Mux user/source context
+  remain intact. No routing audit was repeated.
+
+### Pinned upstream boundary and Rust path
+
+Pinned Xray ordering is transport/internet/tcp/hub.go Listener.keepAccepting →
+reality.Server → optional authenticator → v.addConn. The worker's
+app/proxyman/inbound/worker.go tcpWorker.callback attaches stat.CounterConnection
+after REALITY returns, adds source/local/tag/content context, calls the proxy,
+then cancels and closes. Pinned REALITY tls.go Server chooses fallback during
+pre-authentication and returns a REALITY connection only after isHandshakeComplete
+is set following TLS 1.3 and verified ClientFinished in
+handshake_server_tls13.go readClientFinished. An accepted handshake error
+closes; it does not resume transparent fallback forwarding.
+
+Pinned proxy/vless/inbound/inbound.go Handler.Process runs optional VLESS
+Encryption Handshake before reading the VLESS request. Its initial read is
+preserved in buf.BufferedReader; encoding.DecodeRequestHeader validates UUID,
+strict Addons, command and destination. Once isfb is cleared, auth, dispatch,
+route, outbound setup and relay errors return from the accepted handler.
+common/mux/server.go ServerWorker.handleStatusNew derives child contexts,
+restores source/local metadata when available and dispatches each child. Its
+nonzero GlobalID path owns XUDP detach/reattach. app/dispatcher/default.go
+DefaultDispatcher selects the route and actual handler before relay.
+
+Rust app.rs sends only explicit RealityDecision::Fallback and pre-auth
+inspection/read errors to fallback. An accepted decision enters
+reality/server.rs handle_accepted_reality_client_traced; TLS or later protocol
+errors return and close without fallback. It constructs the decrypted TLS
+application stream, attaches inbound StatsIo at that boundary, and calls
+run_inbound_transport.
+
+transport/raw.rs run_raw_transport layers optional VLESS Encryption over the
+REALITY application stream before calling the shared VLESS parser and
+VlessInboundAuthContext. Parsing retains buffered bytes and strict Addons
+decoding. Plain REALITY uses the same auth and RuntimeRouter while retaining
+the REALITY-aware TCP/Vision/UDP/Mux relay path. Encryption uses the shared
+forward handler; Vision direct relay remains blocked below Encryption as
+documented. Route context retains inbound tag, authenticated email/level,
+source IP/port, destination and network. Actual selected Freedom policy
+supplies its timeout level; authenticated user level supplies user flags.
+
+Native UDP executes command=Udp and drains the initial buffered packet.
+Mux TCP and Generic UDP route independent children; explicit matching Mux UDP
+DNS rules precede the DNS fast path. XUDP retains its GlobalID route and
+accounting owner after parent detach, with its own grace/sweeper lifecycle.
+Parent cancellation ends owned Mux children and generic associations.
+REALITY inbound counters include decrypted application bytes and inner
+Encryption records, not ClientHello or outer TLS handshake bytes. User,
+inbound, selected outbound, UDP, Mux and XUDP accounting retain the independent
+4B owners. Fallback includes prefix and later transport bytes but creates no
+authenticated user or ordinary selected-outbound payload counters.
+
+### Function-level integration parity matrix
+
+| Runtime boundary | Pinned upstream function | Rust function(s) | Observable behavior / regression evidence | Classification |
+|---|---|---|---|---|
+| Accepted REALITY application stream | reality.Server; Listener.keepAccepting | app.rs accepted decision; handle_accepted_reality_client_traced; run_inbound_transport | Verified decrypted stream enters shared transport; live accepted marker and TLS stream tests. | FUNCTIONAL_PARITY |
+| Pre-auth fallback | reality.Server | RealityDecision::Fallback; fallback relay | Invalid SNI/short ID and ordinary TLS reach local fallback; accepted count zero. | FUNCTIONAL_PARITY |
+| Accepted handshake failure | reality.Server; readClientFinished | accepted handler error return | Accepted failure closes without camouflage fallback; overflow alert regression passed. | FUNCTIONAL_PARITY |
+| Plain VLESS auth/header | Handler.Process; DecodeRequestHeader | run_raw_transport; handle_vless_tcp_inbound_with_auth_context; buffered parser | UUID, strict Addons, command and flow checks precede dispatch; malformed/fragmented/coalesced parser tests and live invalid-user/flow cases. | FUNCTIONAL_PARITY |
+| VLESS Encryption | Handler.Process decryption Handshake | run_raw_transport; handshake_and_wrap | 1RTT and representative 0RTT over REALITY; handshake completes before VLESS parsing. | FUNCTIONAL_PARITY |
+| TCP | Handler.Process; Dispatcher.DispatchLink | prepare_vless_relay_from_inbound; RuntimeRouter; TCP relay | Exact bidirectional payloads, selected route, EOF/cancellation. | FUNCTIONAL_PARITY |
+| Vision | Handler.Process; dispatcher | accepted Vision relay; VisionRelayStream | Negotiated Vision flow, padding and buffered data; Rust half-close remains stronger. Plain/encrypted live. | FUNCTIONAL_PARITY |
+| Native UDP | VLESS handler/dispatcher UDP path | run_prepared_udp_relay; Freedom UDP association | Actual command=Udp, initial frame drain, datagram boundaries, policy, stats and socket cancellation. | FUNCTIONAL_PARITY |
+| Mux TCP | ServerWorker.handleStatusNew | Mux TCP child path | Independent target routes, child error isolation and parent cancellation tests; plain/encrypted live. | FUNCTIONAL_PARITY |
+| Generic Mux UDP | ServerWorker.handleStatusNew | RoutedUdpAssociation; handle_new_with_decision | Independent ordinary UDP association and route; empty semantics deterministic; live variable datagrams. | FUNCTIONAL_PARITY |
+| XUDP | ServerWorker.handleStatusNew GlobalID branch | mux/xudp.rs association manager | GlobalID-specific live markers; route/accounting survive detach; owner cleanup tests. | FUNCTIONAL_PARITY |
+| Routing context | DefaultDispatcher.routedDispatch; handleStatusNew | route_context_from_vless; RuntimeRouter; RouteSocketMeta | Authenticated email and original source select alternative Freedom; destination/network retained. | FUNCTIONAL_PARITY |
+| Selected policy | dispatcher-selected handler | RuntimeRouter; FreedomOutbound | Selected Freedom settings.userLevel sets timer; authenticated level sets user stats; non-Freedom has no Freedom timer. | FUNCTIONAL_PARITY |
+| Inbound transport accounting | worker stat.CounterConnection around REALITY | StatsIoKind::InboundTransport on TLS app stream | Decrypted application boundary only; 4B tests and active counters. | FUNCTIONAL_PARITY |
+| User accounting | dispatcher session policy | StatsConnection::start_dispatch; StatsSession | Authenticated email/level and active source-IP session; live StatsService online count 1. | FUNCTIONAL_PARITY |
+| Outbound accounting | outbound counter / dispatcher link | selected outbound StatsIo | Actual selected tag increases; default Blackhole remains zero. | FUNCTIONAL_PARITY |
+| Fallback accounting | fallback before proxy dispatch | fallback relay and fallback StatsIo | Prefix plus later bytes; no authenticated-user or ordinary outbound payload stats. | FUNCTIONAL_PARITY |
+| Accepted protocol errors | Handler.Process after isfb=false | accepted errors in app.rs, parser and router | Malformed header, unknown UUID, flow mismatch, route failure and malformed Mux close without fallback. | FUNCTIONAL_PARITY |
+| Cancellation / cleanup | inbound worker cancel/close; Mux session close | listener tasks, cancellation tokens, association owners/sweeper | Owned sockets and children end; detached XUDP retains separate lifecycle. | FUNCTIONAL_PARITY |
+
+No row was classified INCORRECT. Exact byte-for-byte REALITY handshake
+appearance is not claimed as EXACT_PARITY.
+
+### Official-client accepted-path evidence
+
+All live runs used release SHA-256
+d6de6000fcae3fff960accf0c4e319376fd0a7568b1780c767ccc9a50d7a4103 and pinned
+official Xray 26.9.9 arm64 SHA-256
+7616e4d8d5b8bedaee14ebe167954e24f35ccea58cdb941600e2ff76509fc31c. Configs,
+logs and captures are in the listed artifact directories; private server
+configuration material was not copied into this report.
+
+| Accepted case | Client/server config and runtime evidence | Result, route, payload, stats and exit |
+|---|---|---|
+| Plain TCP | /private/tmp/vless4f4c-live-routing/client-ordinary-tcp-explicit-route.json; server.json; report.json | REALITY accepted, command=Tcp, route-tcp@example.test, tcp-alt; exact routed-target-ok; selected 78/100, default 0/0; client exit 0. |
+| Plain Vision TCP | client-vision-tcp-explicit-route.json in same root | flow=xtls-rprx-vision, command=Tcp, tcp-alt; exact routed-target-ok; selected 156/200, default 0/0; exit 0. |
+| Plain Native UDP | client-native-udp.json in same root | command=Udp, udp-alt; three exact echo datagrams; selected 18/18; exit 0. Cone rewrite disabled only for this client config. |
+| Plain Mux TCP | /private/tmp/vless4f4c-live-mux-routed-stats-final/client-plain-tcp.json and server-plain-tcp.json | Two concurrent child streams reached distinct targets; exact payload integrity, independent END, survivor continuation and cleanup; mux-alt-direct 63/63; default 0/0. |
+| Plain Generic Mux UDP | client-plain-generic-udp.json and matching server in same root | No GlobalID; two associations, seven variable datagrams with exact boundaries; selected 463/477; default 0/0. Stock client did not return empty echo; deterministic tests cover empty semantics. Cone rewrite disabled only for this config. |
+| Plain XUDP | client-plain-xudp.json and matching server in same root | GlobalID-specific markers, two associations, exact variable datagrams; selected 463/477; default 0/0; cleanup passed. No global cone override. |
+| Encrypted TCP 1RTT | /private/tmp/vless4f4d1-encryption-harness-default/client-encryption.local.json and server-encryption.local.json | REALITY accepted → Encryption 1RTT → VLESS TCP; 6,912-byte response exactly matches README.md; client exit 0. |
+| Encrypted Vision | client-encryption-vision.local.json and matching server | Encryption 1RTT and Vision path; exact README.md response; exit 0. Sequential 100-request Vision run passed 100/100. |
+| Encrypted Mux TCP | client-native-mux-tcp.json and server-native-mux-tcp.log; routed pair in 4C Mux root | Encryption precedes command=Mux; two exact child streams, selected route increases and default stays zero; exit 0. |
+| Encrypted Generic Mux UDP | client-native-generic-mux-udp.json and server log | command=Mux, xudp_global_id_present=false; exact echo datagrams. Cone rewrite disabled only for this config. Routed run had two associations/seven datagrams and selected 463/477. |
+| Encrypted XUDP | client-native-xudp.json and server log; routed pair in 4C Mux root | GlobalID active markers; selected 463/477 and default 0/0; no global cone override. |
+| Encrypted Native UDP | client-native-udp-command.json and server log | Actual command=Udp; three exact datagrams, echo ok rounds=3, relay bytes 18/18; XRAY_CONE_DISABLED=true only for this client. |
+| VLESS Encryption TCP 0RTT | /private/tmp/vless4f4d1-encryption-0rtt logs and body captures | First request used 1RTT; second logged 0-RTT resume accepted; each REALITY connection was accepted; both HTTP 200 bodies were 978 bytes and compared equal; client exit 0. This is Encryption resumption, not REALITY TLS resumption. |
+| Active route, policy, statistics | /private/tmp/vless4f4d1-active-online/client.json, server.json, server.log, grpc outputs, response.body | Official client source 192.168.30.220; email + 192.168.30.220/32 selected tcp-alt, default Blackhole zero. While held open, GetAllOnlineUsers contained the user, GetStatsOnline=1, selected uplink=82. Final selected counters 82/127; exact body active-stat-ok plus newline; curl exit 0. Client/server exit 0, target terminated, all five listeners rebound. |
+
+Primary artifacts:
+- Plain TCP/Vision/UDP report: /private/tmp/vless4f4c-live-routing/report.json.
+- Plain/encrypted Mux probes and stats:
+  /private/tmp/vless4f4c-live-mux-routed-stats-final/.
+- Encryption matrix and captured bodies:
+  /private/tmp/vless4f4d1-encryption-harness-default/.
+- Encryption 0RTT:
+  /private/tmp/vless4f4d1-encryption-0rtt/.
+- Active route/statistics:
+  /private/tmp/vless4f4d1-active-online/.
+
+### Fallback, negative cases, deterministic regressions
+
+- Invalid short ID: official client expected transport failure, curl exit 35;
+  accepted complete/failed were both 0; local fallback target handled it.
+  Report: /private/tmp/vless4d1-negative-short-id/report-bad-short-id-fallback.txt.
+- Invalid SNI: fallback, curl exit 35 and no accepted path.
+  Report: /private/tmp/vless4d1-negative-sni/report-bad-sni-fallback.txt.
+- Ordinary non-REALITY TLS: OpenSSL exit 0 reached local fallback; accepted
+  count zero. Report:
+  /private/tmp/vless4d1-negative-ordinary-fallback/report-openssl-fallback.txt.
+- Wrong VLESS UUID after accepted REALITY: unknown-vless-client-id failure;
+  no fallback. Artifacts: /private/tmp/vless4d1-negative-user/.
+- Both flow mismatch directions: expected client exit 35, accepted failure=1,
+  no fallback. Reports are in /private/tmp/vless4d1-negative-flow/ and
+  /private/tmp/vless4d1-negative-flow-reverse/.
+- Overflow alert/no-fallback regression:
+  cargo test --lib application_stream_overflow_is_accepted_path_error_not_fallback
+  passed 1/1. Accepted reverse-command rejection and malformed Encryption
+  0RTT fail-closed tests passed 1/1 each. Targeted parser/Encryption, Mux,
+  Vision, Native UDP, routing, policy, statistics and XUDP suites cover
+  buffering, strict Addons, initial UDP drain, empty packets, child failure
+  isolation, GlobalID ownership/detach/sweeper cleanup, cancellation, socket
+  release and independent accounting.
+- Existing REALITY tests cover post-handshake tolerance, CCS probes, overflow
+  alert handling and bounded reads; these protocol behaviors were unchanged.
+
+Two demonstrated harness defects were corrected without production changes.
+The Encryption smoke script expanded an empty Bash array under macOS Bash 3
+set -u and failed before service startup; optional UDP trace arguments are now
+conditional. Its Native UDP assertion expected a DEBUG marker while the server
+ran at INFO; that case now enables the module DEBUG filter. The pre-fix failures
+were reproduced; trace-enabled 100-request and default-mode reruns passed.
+run-live-smoke.sh gained selectors for existing short-ID, SNI, wrong-UUID and
+flow-mismatch phases; shell syntax and selected cases passed. No new Rust test
+was needed because existing focused integration and lifecycle regressions were
+adequate.
+
+### Validation and cleanup
+
+Targeted commands all exited 0:
+
+- cargo test --lib reality: 661 passed, 0 failed, 2 ignored.
+- cargo test --lib vless::inbound: 45 passed.
+- cargo test --lib vless::encryption: 198 passed.
+- cargo test --lib vless::vision: 44 passed, 1 ignored.
+- cargo test --lib vless::udp_relay: 23 passed.
+- cargo test --lib mux: 197 passed, 1 ignored.
+- cargo test --lib routing: 65 passed, 1 ignored.
+- cargo test --lib stats: 54 passed.
+- cargo test --lib vless::policy: 9 passed.
+- cargo test --test reality_fixture: 3 passed.
+- cargo test --test routing_transport: 10 passed.
+- cargo test --test routing_dataplane: 13 passed.
+- cargo test --test routing_inbound_tag_e2e: 7 passed.
+- cargo test --test api_stats: 19 passed.
+- Python smoke acceptance tests: 6 passed.
+- Focused overflow, accepted reverse-command and malformed Encryption
+  0RTT regressions: one passed each.
+- Updated shell scripts passed bash -n; Encryption live matrix passed with
+  trace and default settings.
+
+Final gates all exited 0: cargo fmt --all -- --check; cargo check --workspace
+--all-targets; cargo clippy --workspace --all-targets -- -D warnings; cargo
+build --release; bash scripts/check-project-consistency.sh; git diff --check.
+
+The consistency script's single full workspace test run reported 2,158 passed,
+0 failed, 16 ignored across 42 suite summaries. It also passed boundary, XHTTP
+status, transport-entry and Mux source-of-truth checks. Full log:
+ /private/tmp/vless4f4d1-check-project-consistency.log. Local socket execution
+was approved; no previously sandbox-denied full test run was repeated.
+
+Live harnesses tracked and reaped their clients, servers, local REALITY targets
+and TCP/UDP targets. The active REALITY route case recorded client/server exit
+0, target termination and successful rebinds for server, API, camouflage,
+payload and SOCKS listeners. The 4C report records owned processes and target
+threads exited; Mux probes report association cleanup and survivor continuation.
+No validation-owned detached worker/listener remained.
+
+### Remaining limitations and handoff
+
+- In-scope correctness blockers: none demonstrated.
+- REALITY TLS resumption: unimplemented. Successful 0RTT is VLESS Encryption
+  resumption over separately accepted REALITY connections.
+- TLS 1.3 CCM suites remain unsupported on the accepted path.
+- Fingerprint, target and camouflage parity remain partial: rustls probes do
+  not reproduce exact uTLS fingerprints/timing; target-probing behavior differs.
+- The pinned stock client did not return empty UDP datagram echoes in the live
+  Mux probe; deterministic Rust tests cover Generic UDP/XUDP empty semantics.
+- Deferred: XHTTP/shared transport integration is VLESS-4F.4D.2; final transport
+  configuration and closure are 4D.3. Unsupported transport combinations,
+  exhaustive handshake/transport/Encryption appearance matrix, reverse/outbound
+  parity, performance-only work and complete Xray parity remain separate.
+- VLESS-4F.4D.1 is READY; VLESS-4F.4D, VLESS-4F.4 and VLESS-4F remain NOT_READY.
+  This record is sufficient to begin 4D.2; that stage was not started here.

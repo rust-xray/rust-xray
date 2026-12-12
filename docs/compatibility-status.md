@@ -1,7 +1,7 @@
 # Compatibility status
 
 **Branch:** `experiment`<br>
-**rust-xray published closure baseline:** `4d5d09a51f8ff3c9b332b4e3e1fc9bd2731cc6f7`<br>
+**rust-xray published closure baseline:** `2ecaa4319635b18011b0df5ae7d58527eacd10f0`<br>
 **Xray-core reference:** [XTLS/Xray-core](https://github.com/XTLS/Xray-core)
 `main` at `52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120` (v26.9.9)<br>
 **REALITY reference:** [XTLS/REALITY](https://github.com/XTLS/REALITY)
@@ -32,16 +32,25 @@ coverage only. `REJECTED BY PROTOCOL` is an intentional validated rejection.
 | Parallel Mux TCP | Working | DETERMINISTIC PASS | Split readers and bounded downlink queue |
 | Generic Mux UDP | Working | LIVE PASS | Persistent per-SessionID associations, IP/domain destinations |
 | XUDP | Working | LIVE PASS | GlobalID and reattach lifecycle |
-| DNS fast path | Working | LIVE PASS + unit | Numeric Mux `:53` handled by `DnsEngine` |
+| DNS fast path | Working, scoped | LIVE PASS + unit | Explicit matching Mux UDP rules use the shared router/outbound; unmatched numeric `:53` uses `DnsEngine` |
 | HandlerService dynamic users | Working | unit + API | Add/remove VLESS users without config rewrite |
 
 Forward VLESS data-plane closure (VLESS-4F.3), VLESS-4F.4A Freedom
-timeout-policy closure, and VLESS-4F.4B statistics/accounting closure are READY
-on the published baseline plus the current uncommitted worktree changes. These
-close scoped stages with pinned-client live runs and deterministic regressions;
-they do not claim complete Xray parity. VLESS-4F.4 and VLESS-4F overall remain
-NOT_READY while later integration stages are open. Known implementation and
+timeout-policy closure, VLESS-4F.4B statistics/accounting closure, and
+VLESS-4F.4C routing/runtime integration and VLESS-4F.4D.1 REALITY
+accepted-path runtime integration are READY on published baseline
+`2ecaa4319635b18011b0df5ae7d58527eacd10f0` plus the current uncommitted scoped
+changes. 4D.1 made no production runtime edits; it verified the accepted
+REALITY application stream through the existing shared VLESS runtime and added
+two live-harness corrections. These close bounded stages with pinned-client
+live runs and deterministic regressions; they do not claim complete Xray
+parity. VLESS-4F.4D, VLESS-4F.4, and VLESS-4F overall remain NOT_READY while
+4D.2, 4D.3, and later closure stages are open. Known implementation and
 upstream-client limits are listed below and in the persistent closure report.
+
+See [VLESS-4F.4D.1](development/vless-4f-closure.md#vless-4f4d1--reality-accepted-path-runtime-integration)
+for the accepted-path parity matrix, official-client evidence, release
+provenance, and unsupported-feature boundaries.
 
 ## Traffic statistics and accounting
 
@@ -145,7 +154,7 @@ bytes through the active stats session.
 | TCP children | Working | LIVE PASS | Multiple children supported |
 | Generic UDP | Working | LIVE PASS | Persistent SessionID associations |
 | XUDP manager | Working | LIVE PASS | GlobalID, reattach, cleanup, rebuild |
-| Numeric DNS `:53` fast path | Working | LIVE PASS | `DnsEngine`; deliberate route bypass |
+| Numeric DNS `:53` fast path | Working, scoped | LIVE PASS + unit | Explicit matching UDP rules use selected handler/policy/accounting; unmatched requests retain the project `DnsEngine` fast path |
 | Domain DNS `:53` fast path | DEFERRED | unit/audit | Resolver hook not wired for this special path |
 | Mux duplicate `New` SessionID | INTENTIONAL DIVERGENCE | unit | Replaces the existing child/association |
 
@@ -215,8 +224,13 @@ deferred. REALITY accepted-path session resumption is not implemented.
 `attributes` matching and process metadata have compiler/TestRoute support but
 not complete production extraction for remote VLESS clients. That is a scoped
 **PROTOCOL GAP**. Reassigning the default outbound after removal is an
-**INTENTIONAL DIVERGENCE** from the upstream behavior that clears it. Numeric
-Mux DNS fast-path routing bypass is another intentional divergence.
+**INTENTIONAL DIVERGENCE** from the upstream behavior that clears it. The
+unmatched numeric Mux DNS fast path remains a project-specific route, default
+Freedom-policy, and outbound-accounting bypass. Explicit matching UDP routing
+rules are evaluated before that fast path and use their selected outbound.
+See [VLESS-4F.4C](development/vless-4f-closure.md#vless-4f4c--routing-and-runtime-integration-parity)
+for the red/green regression, upstream comparison, API/data-plane comparison,
+and live counters.
 
 ## API and RemnaNode
 

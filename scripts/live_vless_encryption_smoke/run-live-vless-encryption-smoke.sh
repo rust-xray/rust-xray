@@ -350,7 +350,9 @@ run_encrypted_native_udp_attempt() {
     "none"
 
   echo "--- case: native 1RTT native VLESS UDP (client attempt) ---"
-  RUST_LOG="${SMOKE_RUST_LOG:-info}" \
+  # This case asserts the DEBUG-level route-selection marker below. Keep the
+  # inbound module at debug even when the suite's default log level is info.
+  RUST_LOG="${SMOKE_RUST_LOG:-info},rust_xray::vless::inbound=debug" \
     "${SMOKE_RUST_XRAY_BIN}" "${SERVER_ENC_CFG}" \
     >"${server_log}" 2>&1 &
   server_pid=$!
@@ -495,13 +497,15 @@ wait_for_udp_services() {
   return 1
 }
 
-UDP_TRACE_ARGS=()
 if [[ "${SMOKE_UDP_TRACE_ECHO:-0}" == "1" ]]; then
-  UDP_TRACE_ARGS+=(--trace-echo)
+  python3 "${REPO_ROOT}/scripts/live_udp_smoke/local-udp-services.py" \
+    --echo-port "${SMOKE_UDP_ECHO_PORT}" --trace-echo \
+    >"${UDP_SERVICES_LOG}" 2>&1 &
+else
+  python3 "${REPO_ROOT}/scripts/live_udp_smoke/local-udp-services.py" \
+    --echo-port "${SMOKE_UDP_ECHO_PORT}" \
+    >"${UDP_SERVICES_LOG}" 2>&1 &
 fi
-python3 "${REPO_ROOT}/scripts/live_udp_smoke/local-udp-services.py" \
-  --echo-port "${SMOKE_UDP_ECHO_PORT}" "${UDP_TRACE_ARGS[@]}" \
-  >"${UDP_SERVICES_LOG}" 2>&1 &
 UDP_SERVICES_PID=$!
 wait_for_udp_services
 

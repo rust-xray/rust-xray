@@ -111,6 +111,44 @@ write_client_config_with_encoding() {
   write_client_config "$1" "$2" "$3" "$4"
 }
 
+write_mux_dns_route_server_config() {
+  local output="$1"
+  SMOKE_TEMPLATE="${SERVER_VISION}" \
+    SMOKE_OUTPUT="${output}" \
+    UDP_DNS_PORT="${UDP_DNS_PORT}" \
+    python3 - <<'PY'
+import json
+import os
+from pathlib import Path
+
+server = json.loads(Path(os.environ["SMOKE_TEMPLATE"]).read_text())
+server["outbounds"] = [
+    {"tag": "mux-dns-default-block", "protocol": "blackhole"},
+    {"tag": "mux-dns-alt", "protocol": "freedom", "settings": {"userLevel": 0}},
+]
+server["routing"] = {
+    "domainStrategy": "AsIs",
+    "rules": [{
+        "type": "field",
+        "network": "udp",
+        "port": str(os.environ["UDP_DNS_PORT"]),
+        "outboundTag": "mux-dns-alt",
+    }],
+}
+server["api"] = {
+    "tag": "api",
+    "listen": "127.0.0.1:10186",
+    "services": ["ReflectionService", "RoutingService", "StatsService"],
+}
+server["stats"] = {}
+server["policy"] = {"system": {
+    "statsOutboundUplink": True,
+    "statsOutboundDownlink": True,
+}}
+Path(os.environ["SMOKE_OUTPUT"]).write_text(json.dumps(server, indent=2) + "\n")
+PY
+}
+
 count_log() {
   local pattern="$1"
   grep -Ec "${pattern}" "${SMOKE_SERVER_LOG}" 2>/dev/null || true
@@ -118,6 +156,14 @@ count_log() {
 
 extract_xudp_evidence() {
   local global_ids mux_ids assoc_active dispatch
+  local attempt=0
+  while (( attempt < 50 )); do
+    if grep -Fq 'xudp association active' "${SMOKE_SERVER_LOG}"; then
+      break
+    fi
+    sleep 0.1
+    attempt=$((attempt + 1))
+  done
   global_ids="$(grep -Eo 'global_id=\[[0-9a-f ,]+\]' "${SMOKE_SERVER_LOG}" | sort -u | wc -l | tr -d ' ')"
   mux_ids="$(grep -Eo 'mux_id=[0-9]+' "${SMOKE_SERVER_LOG}" | sort -u | wc -l | tr -d ' ')"
   assoc_active="$(count_log 'xudp association active')"
@@ -202,16 +248,18 @@ wait_for_server_listener() {
 warm_stack() {
   local server_config="$1"
   local client_config="$2"
+  local client_name="${client_config##*/}"
   smoke_stop_stack
   : >"${SMOKE_SERVER_LOG}"
   : >"${SMOKE_CLIENT_LOG}"
   smoke_start_server "${server_config}"
   wait_for_server_listener
-  if [[ "${SMOKE_ONLY_CASE:-}" == "native-udp" ]]; then
-    XRAY_CONE_DISABLED=true smoke_start_client "${client_config}"
-  else
-    smoke_start_client "${client_config}"
-  fi
+  case "${client_name}" in
+    *native-udp*|client-mux-dns.json|client-mux-generic.json)
+      XRAY_CONE_DISABLED=true smoke_start_client "${client_config}"
+      ;;
+    *) smoke_start_client "${client_config}" ;;
+  esac
   curl -sS -o /dev/null -m 30 \
     -x "socks5h://127.0.0.1:${SMOKE_SOCKS_PORT}" \
     "${SMOKE_QUICK_URL}" >>"${SMOKE_WORK_DIR}/warmup.log" 2>&1 || true
@@ -264,16 +312,49 @@ matrix_native_udp_domain() {
 
 matrix_generic_mux_dns() {
   local client="${SMOKE_WORK_DIR}/client-mux-dns.json"
+  local server="${SMOKE_WORK_DIR}/server-mux-dns-routing.json"
+  local test_route_request test_route_file selected_up_file selected_down_file default_up_file
+  local selected_up selected_down default_up
+  write_mux_dns_route_server_config "${server}"
   write_client_config "${client}" "xtls-rprx-vision" 1
-  warm_stack "${SERVER_VISION}" "${client}"
+  warm_stack "${server}" "${client}"
   if python3 "${REPO_ROOT}/scripts/live_reality_smoke/mux-udp-dns-probe.py" \
     "${SMOKE_SOCKS_PORT}" "127.0.0.1" "${UDP_DNS_PORT}" \
     >>"${SMOKE_WORK_DIR}/mux-dns.log" 2>&1; then
-    record_row "PASS" "Generic mux UDP DNS" "REALITY+Vision+Mux" "127.0.0.1:${UDP_DNS_PORT}" \
-      "DNS fast path" "mux_udp_dns=$(count_log 'mux udp dns')"
+    test_route_request="{\"RoutingContext\":{\"InboundTag\":\"vless-reality-in\",\"Network\":\"UDP\",\"TargetPort\":${UDP_DNS_PORT}}}"
+    test_route_file="${SMOKE_WORK_DIR}/mux-dns-test-route.json"
+    selected_up_file="${SMOKE_WORK_DIR}/mux-dns-selected-uplink.json"
+    selected_down_file="${SMOKE_WORK_DIR}/mux-dns-selected-downlink.json"
+    default_up_file="${SMOKE_WORK_DIR}/mux-dns-default-uplink.json"
+    if grpcurl -plaintext -d "${test_route_request}" "127.0.0.1:10186" \
+      xray.app.router.command.RoutingService/TestRoute >"${test_route_file}" && \
+      grep -Fq '"OutboundTag": "mux-dns-alt"' "${test_route_file}" && \
+      grpcurl -plaintext -d '{"name":"outbound>>>mux-dns-alt>>>traffic>>>uplink"}' \
+        "127.0.0.1:10186" xray.app.stats.command.StatsService/GetStats >"${selected_up_file}" && \
+      grpcurl -plaintext -d '{"name":"outbound>>>mux-dns-alt>>>traffic>>>downlink"}' \
+        "127.0.0.1:10186" xray.app.stats.command.StatsService/GetStats >"${selected_down_file}" && \
+      grpcurl -plaintext -d '{"name":"outbound>>>mux-dns-default-block>>>traffic>>>uplink"}' \
+        "127.0.0.1:10186" xray.app.stats.command.StatsService/GetStats >"${default_up_file}"; then
+      selected_up="$(python3 -c 'import json,sys; print(int(json.load(open(sys.argv[1])).get("stat",{}).get("value",0)) )' "${selected_up_file}")"
+      selected_down="$(python3 -c 'import json,sys; print(int(json.load(open(sys.argv[1])).get("stat",{}).get("value",0)) )' "${selected_down_file}")"
+      default_up="$(python3 -c 'import json,sys; print(int(json.load(open(sys.argv[1])).get("stat",{}).get("value",0)) )' "${default_up_file}")"
+      if (( selected_up > 0 && selected_down > 0 && default_up == 0 )); then
+        record_row "PASS" "Generic mux UDP DNS explicit route" "REALITY+Vision+Mux" "127.0.0.1:${UDP_DNS_PORT}" \
+          "local DNS reply reached through explicit UDP rule" \
+          "TestRoute=mux-dns-alt; selected_stats=${selected_up}/${selected_down}; default_uplink=${default_up}"
+      else
+        record_row "FAIL" "Generic mux UDP DNS explicit route" "REALITY+Vision+Mux" "127.0.0.1:${UDP_DNS_PORT}" \
+          "selected outbound counter mismatch" \
+          "selected_stats=${selected_up}/${selected_down}; default_uplink=${default_up}"
+      fi
+    else
+      record_row "FAIL" "Generic mux UDP DNS explicit route" "REALITY+Vision+Mux" "127.0.0.1:${UDP_DNS_PORT}" \
+        "TestRoute or StatsService did not report the explicit alternative" \
+        "see mux-dns-test-route.json and mux-dns-selected-*.json"
+    fi
   else
-    record_row "FAIL" "Generic mux UDP DNS" "REALITY+Vision+Mux" "127.0.0.1:${UDP_DNS_PORT}" \
-      "DNS probe failed" "see mux-dns.log"
+    record_row "FAIL" "Generic mux UDP DNS explicit route" "REALITY+Vision+Mux" "127.0.0.1:${UDP_DNS_PORT}" \
+      "DNS probe failed through explicit route" "see mux-dns.log"
   fi
 }
 
@@ -353,9 +434,11 @@ matrix_vision_negative_native_udp() {
      grep -Fq "vision mux accepts only udp" "${SMOKE_SERVER_LOG}"; then
     record_row "PASS" "Vision + native UDP rejected" "REALITY+Vision" "command=UDP" \
       "negative as expected" "client/server rejection logged"
-  elif grep -Fq "command=Mux" "${SMOKE_SERVER_LOG}" && grep -Fq "mux xudp substream opened" "${SMOKE_SERVER_LOG}"; then
+  elif grep -Fq "command=Mux" "${SMOKE_SERVER_LOG}" && \
+       { grep -Fq "generic mux udp session opened" "${SMOKE_SERVER_LOG}" || \
+         grep -Fq "mux xudp substream opened" "${SMOKE_SERVER_LOG}"; }; then
     record_row "NOT REACHABLE FROM CURRENT CLIENT" "Vision + native UDP rejected" "REALITY+Vision" "command=UDP" \
-      "Xray 26.3.27 routes SOCKS UDP via Mux+XUDP instead of native command=Udp" \
+      "Pinned Xray 26.9.9 routes SOCKS UDP via Mux instead of native command=Udp" \
       "see vision-native-udp.log"
   else
     record_row "FAIL" "Vision + native UDP rejected" "REALITY+Vision" "command=UDP" \
@@ -481,7 +564,7 @@ matrix_ipv6() {
 
 matrix_xudp_reattach() {
   record_row "NEEDS ADDITIONAL LIVE VERIFICATION" "XUDP reattach" "raw/REALITY+XUDP" "migration" \
-    "current Xray 26.3.27 client does not naturally trigger cross-parent reattach in SOCKS harness" \
+    "stock Xray 26.9.9 client does not naturally trigger cross-parent reattach in SOCKS harness" \
     "deterministic unit tests green: xudp_cross_parent_reattach_reuses_association"
 }
 

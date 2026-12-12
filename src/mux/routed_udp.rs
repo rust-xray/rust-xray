@@ -9,7 +9,7 @@ use crate::mux::route_env::MuxRouteEnv;
 use crate::outbound::freedom::{connect_udp_destination_with_runtime, resolve_udp_target};
 use crate::outbound::runtime::OutboundConnectRuntime;
 use crate::routing::{
-    connect_routed_outbound, route_context_from_vless, NetworkKind, RoutedOutbound,
+    connect_routed_outbound, route_context_from_vless, NetworkKind, RouteDecision, RoutedOutbound,
 };
 use crate::stats::StatsSession;
 use crate::vless::protocol::VlessDestination;
@@ -75,57 +75,7 @@ impl RoutedUdpAssociation {
                 .pick_route_with_default(route_ctx)
                 .await
                 .map_err(|err| std::io::Error::other(err.to_string()))?;
-            route_env.router.publish_route(&decision);
-
-            #[cfg(test)]
-            if let Some(counter) = &route_env.test_dispatch_counter {
-                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            }
-
-            let runtime = OutboundConnectRuntime::shared();
-            let freedom_user_level = route_env
-                .router
-                .outbound_manager()
-                .freedom_user_level(&decision.outbound_tag);
-            let stats = route_env.stats_for_outbound(&decision.outbound_tag);
-            return match connect_routed_outbound(
-                &decision.outbound_tag,
-                destination,
-                route_env.router.outbound_manager(),
-                Arc::clone(&runtime),
-                NetworkKind::Udp,
-            )
-            .await?
-            {
-                RoutedOutbound::Udp { socket, target } => Ok(Self::Freedom {
-                    socket: Arc::new(socket),
-                    runtime,
-                    default_target: target,
-                    idle_timeout: Some(
-                        route_env
-                            .policy
-                            .freedom_timeouts_for_level(freedom_user_level.unwrap_or(0))
-                            .connection_idle,
-                    ),
-                    stats,
-                }),
-                RoutedOutbound::UdpVless(association) => {
-                    Ok(Self::Vless(Arc::new(association), stats))
-                }
-                RoutedOutbound::Blackhole => Ok(Self::Blackhole(stats)),
-                RoutedOutbound::Stream(_) => Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "UDP association cannot use proxied stream outbound",
-                )),
-                RoutedOutbound::Tcp(_) => Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "UDP association cannot use freedom TCP outbound",
-                )),
-                RoutedOutbound::Reverse => Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "UDP association cannot use reverse outbound",
-                )),
-            };
+            return Self::connect_with_decision(destination, route_env, decision).await;
         }
 
         let runtime = OutboundConnectRuntime::shared();
@@ -138,6 +88,62 @@ impl RoutedUdpAssociation {
             idle_timeout: None,
             stats: None,
         })
+    }
+
+    pub(crate) async fn connect_with_decision(
+        destination: &VlessDestination,
+        route_env: &MuxRouteEnv,
+        decision: RouteDecision,
+    ) -> std::io::Result<Self> {
+        route_env.router.publish_route(&decision);
+
+        #[cfg(test)]
+        if let Some(counter) = &route_env.test_dispatch_counter {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        let runtime = OutboundConnectRuntime::shared();
+        let freedom_user_level = route_env
+            .router
+            .outbound_manager()
+            .freedom_user_level(&decision.outbound_tag);
+        let stats = route_env.stats_for_outbound(&decision.outbound_tag);
+        match connect_routed_outbound(
+            &decision.outbound_tag,
+            destination,
+            route_env.router.outbound_manager(),
+            Arc::clone(&runtime),
+            NetworkKind::Udp,
+        )
+        .await?
+        {
+            RoutedOutbound::Udp { socket, target } => Ok(Self::Freedom {
+                socket: Arc::new(socket),
+                runtime,
+                default_target: target,
+                idle_timeout: Some(
+                    route_env
+                        .policy
+                        .freedom_timeouts_for_level(freedom_user_level.unwrap_or(0))
+                        .connection_idle,
+                ),
+                stats,
+            }),
+            RoutedOutbound::UdpVless(association) => Ok(Self::Vless(Arc::new(association), stats)),
+            RoutedOutbound::Blackhole => Ok(Self::Blackhole(stats)),
+            RoutedOutbound::Stream(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "UDP association cannot use proxied stream outbound",
+            )),
+            RoutedOutbound::Tcp(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "UDP association cannot use freedom TCP outbound",
+            )),
+            RoutedOutbound::Reverse => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "UDP association cannot use reverse outbound",
+            )),
+        }
     }
 
     pub(crate) fn has_downlink(&self) -> bool {

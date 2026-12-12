@@ -14,8 +14,10 @@ use crate::mux::encoder::{
 use crate::mux::frame::{
     MuxSessionTrace, MuxUdpDnsLatencyTrace, ENV_MUX_UDP_SEND_CLOSE_AFTER_RESPONSE,
 };
+use crate::mux::route_env::MuxRouteEnv;
 use crate::mux::state::{mux_actions, mux_dns_actions, MuxFrameActions};
 use crate::outbound::freedom::format_vless_destination;
+use crate::routing::{route_context_from_vless, NetworkKind, RouteDecision, RouteError};
 use crate::vless::protocol::VlessDestination;
 use bytes::Bytes;
 
@@ -24,6 +26,29 @@ pub(crate) fn is_mux_udp_dns_request(destination: &VlessDestination, data: &[u8]
         return true;
     }
     is_test_mux_dns_request(data)
+}
+
+/// Return an explicit VLESS UDP route for a DNS fast-path packet, if one matches.
+/// The in-process DNS engine remains the default for requests without a matching rule.
+pub(crate) async fn matching_vless_udp_route(
+    destination: &VlessDestination,
+    data: &[u8],
+    route_env: &MuxRouteEnv,
+) -> std::io::Result<Option<RouteDecision>> {
+    let route_context = route_context_from_vless(
+        &route_env.inbound_tag,
+        &route_env.auth,
+        destination,
+        data,
+        &route_env.socket_meta,
+        route_env.sniffing_enabled,
+        NetworkKind::Udp,
+    );
+    match route_env.router.pick_route(route_context).await {
+        Ok(decision) => Ok(Some(decision)),
+        Err(RouteError::NoClue) => Ok(None),
+        Err(err) => Err(std::io::Error::other(err.to_string())),
+    }
 }
 
 pub(crate) async fn handle_udp_mux_dns_new(

@@ -9,6 +9,7 @@ use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWriteExt};
 use tokio::net::UdpSocket;
 
+use crate::config::xray::raw::{OutboundObject, RoutingConfig, RoutingRuleObject};
 use crate::dns::options::MuxDnsUpstreamMode;
 use crate::dns::{DnsEngine, DnsEngineOptions};
 use crate::mux::encoder::encode_mux_new_udp;
@@ -17,7 +18,15 @@ use crate::mux::frame::{
     ENV_MUX_UDP_SEND_CLOSE_AFTER_RESPONSE,
 };
 use crate::mux::parser::read_mux_frame;
+use crate::mux::route_env::MuxRouteEnv;
 use crate::mux::session::handle_mux_cool_inbound_with_dns;
+use crate::mux::session::handle_mux_cool_inbound_with_env;
+use crate::mux::xudp::{XudpManager, XudpManagerConfig};
+use crate::routing::RuntimeRouter;
+use crate::runtime::RuntimeOutboundManager;
+use crate::vless::policy::VlessInboundPolicy;
+use crate::vless::user_manager::VlessAuthenticatedClient;
+use uuid::Uuid;
 
 fn block_on<F: std::future::Future>(future: F) -> F::Output {
     tokio::runtime::Builder::new_current_thread()
@@ -55,9 +64,121 @@ fn example_mux_dns_response() -> Vec<u8> {
     ]
 }
 
+fn mux_dns_blackhole_route_env(
+    port: u16,
+    dispatch_counter: Arc<std::sync::atomic::AtomicUsize>,
+) -> MuxRouteEnv {
+    let outbound = RuntimeOutboundManager::new();
+    outbound
+        .register_startup_outbound(&OutboundObject {
+            tag: Some("direct".to_string()),
+            protocol: Some("freedom".to_string()),
+            extra: Default::default(),
+        })
+        .expect("direct outbound");
+    outbound
+        .register_startup_outbound(&OutboundObject {
+            tag: Some("dns-block".to_string()),
+            protocol: Some("blackhole".to_string()),
+            extra: Default::default(),
+        })
+        .expect("blackhole outbound");
+    let routing = RoutingConfig {
+        rules: vec![RoutingRuleObject {
+            rule_type: Some("field".to_string()),
+            outbound_tag: Some("dns-block".to_string()),
+            extra: std::collections::BTreeMap::from([
+                ("network".to_string(), serde_json::json!(["udp"])),
+                ("port".to_string(), serde_json::json!(port)),
+            ]),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let router = RuntimeRouter::new(
+        Some(&routing),
+        outbound,
+        Arc::new(DnsEngine::with_mux_defaults()),
+        false,
+        None,
+    )
+    .expect("router");
+    MuxRouteEnv {
+        router,
+        inbound_tag: "vless-in".to_string(),
+        auth: VlessAuthenticatedClient {
+            id: Uuid::nil(),
+            email: Some("dns@example.test".to_string()),
+            flow: None,
+            level: None,
+            testseed: crate::vless::UPSTREAM_DEFAULT_TESTSEED,
+            inbound_tag: "vless-in".to_string(),
+            reverse_tag: None,
+        },
+        socket_meta: Default::default(),
+        sniffing_enabled: false,
+        vision_mux_udp_only: false,
+        udp_idle_timeout: Duration::from_secs(30),
+        policy: VlessInboundPolicy::default(),
+        stats: None,
+        xudp: XudpManager::new_for_test(XudpManagerConfig {
+            expiry: Duration::from_secs(60),
+            sweep_interval: Duration::from_secs(3600),
+        }),
+        test_dispatch_counter: Some(dispatch_counter),
+    }
+}
+
 #[test]
 fn mux_dns_legacy_direct_disabled_by_default() {
     assert!(!mux_dns_legacy_direct_enabled());
+}
+
+#[test]
+fn mux_dns_explicit_udp_route_uses_selected_blackhole_outbound() {
+    block_on(async {
+        let dns_socket = UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind route target");
+        let target = dns_socket.local_addr().expect("target addr");
+        let destination = VlessDestination::Ip(target.ip(), target.port());
+        let dispatch_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let route_env = mux_dns_blackhole_route_env(target.port(), Arc::clone(&dispatch_counter));
+        let (mut client, mut server) = tokio::io::duplex(8192);
+        let dns = Arc::new(DnsEngine::with_mux_defaults());
+        let server_task = tokio::spawn(async move {
+            handle_mux_cool_inbound_with_env(&mut server, dns, None, Some(route_env)).await
+        });
+
+        client
+            .write_all(&encode_mux_new_udp(
+                23,
+                &destination,
+                &example_mux_dns_query(),
+            ))
+            .await
+            .expect("write mux dns query");
+
+        assert_no_mux_frame_within(&mut client, Duration::from_millis(100)).await;
+        assert_eq!(
+            dispatch_counter.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        let mut query = [0u8; 512];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), dns_socket.recv_from(&mut query))
+                .await
+                .is_err(),
+            "explicit blackhole route must bypass the DNS engine target"
+        );
+
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(1), server_task)
+            .await
+            .expect("mux cleanup timeout")
+            .expect("mux task")
+            .expect("mux relay");
+    });
 }
 
 #[test]

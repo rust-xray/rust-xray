@@ -1061,6 +1061,21 @@ run_smoke_case() {
     vision-parallel-50)
       run_phase "vision 50 parallel requests" phase_vision_parallel_50
       ;;
+    bad-short-id-fallback)
+      run_phase "regression bad shortId fallback" phase_regression_bad_short_id_fallback
+      ;;
+    bad-sni-fallback)
+      run_phase "regression bad SNI fallback" phase_regression_bad_sni_fallback
+      ;;
+    wrong-uuid)
+      run_phase "wrong UUID rejected" phase_wrong_uuid
+      ;;
+    flow-mismatch-empty-account-vision-client)
+      run_phase "flow mismatch empty account + vision client" phase_flow_mismatch_empty_account_vision_client
+      ;;
+    flow-mismatch-vision-account-empty-client)
+      run_phase "flow mismatch vision account + empty client" phase_flow_mismatch_vision_account_empty_client
+      ;;
     regression-download-10mb)
       run_phase "regression 10MB download" phase_regression_10mb_download
       ;;
