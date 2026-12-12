@@ -26,6 +26,7 @@ use tokio::io::{
 use tracing::{debug, trace, warn};
 
 use crate::reality::stages;
+use crate::stats::StatsSession;
 use crate::tls::records::{
     TLS_RECORD_ALERT, TLS_RECORD_APPLICATION_DATA, TLS_RECORD_CHANGE_CIPHER_SPEC,
     TLS_RECORD_HANDSHAKE,
@@ -1205,9 +1206,17 @@ pub struct RealityTls13ClientReader<S> {
     read: Tls13ClientReadState,
     direct_relay: Arc<AtomicBool>,
     direct_mode_active: bool,
+    inbound_stats: Option<StatsSession>,
 }
 
 impl<S> RealityTls13ClientReader<S> {
+    fn record_inbound_read(&self, before: usize, buf: &ReadBuf<'_>) {
+        let bytes = buf.filled().len().saturating_sub(before) as u64;
+        if let Some(stats) = self.inbound_stats.as_ref() {
+            stats.record_inbound_uplink(bytes);
+        }
+    }
+
     pub fn client_decrypt_sequence(&self) -> u64 {
         self.read.decrypt_sequence()
     }
@@ -1235,6 +1244,7 @@ where
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.as_mut().get_mut();
+        let filled_before = buf.filled().len();
 
         let direct_reader_enabled = this.direct_relay.load(Ordering::SeqCst);
         if direct_reader_enabled {
@@ -1254,9 +1264,12 @@ where
                 let to_copy = this.read.plaintext_read_buf.len().min(buf.remaining());
                 buf.put_slice(&this.read.plaintext_read_buf[..to_copy]);
                 let _ = this.read.plaintext_read_buf.split_to(to_copy);
+                this.record_inbound_read(filled_before, buf);
                 return Poll::Ready(Ok(()));
             }
-            return Pin::new(&mut this.inner).poll_read(cx, buf);
+            let result = Pin::new(&mut this.inner).poll_read(cx, buf);
+            this.record_inbound_read(filled_before, buf);
+            return result;
         }
 
         if this.read.plaintext_read_buf.is_empty() {
@@ -1278,6 +1291,7 @@ where
         let to_copy = this.read.plaintext_read_buf.len().min(buf.remaining());
         buf.put_slice(&this.read.plaintext_read_buf[..to_copy]);
         let _ = this.read.plaintext_read_buf.split_to(to_copy);
+        this.record_inbound_read(filled_before, buf);
         Poll::Ready(Ok(()))
     }
 }
@@ -1287,6 +1301,7 @@ pub struct RealityTls13ClientWriter<S> {
     inner: S,
     write: Tls13ClientWriteState,
     direct_relay: Arc<AtomicBool>,
+    inbound_stats: Option<StatsSession>,
 }
 
 impl<S> RealityTls13ClientWriter<S> {
@@ -1327,7 +1342,7 @@ where
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.as_mut().get_mut();
-        if this.direct_relay.load(Ordering::SeqCst) {
+        let result = if this.direct_relay.load(Ordering::SeqCst) {
             // DIRECT writes are raw socket bytes. A TLS record already accepted from a
             // caller must drain first, or a partial encrypted record can be overtaken
             // on the wire by raw application data.
@@ -1336,15 +1351,18 @@ where
                     .write
                     .pending_write_plaintext_len
                     .expect("pending plaintext length while encrypted write buffer is non-empty");
-                return this.write.poll_write_encrypted_record(
-                    Pin::new(&mut this.inner),
-                    cx,
-                    pending,
-                );
+                this.write
+                    .poll_write_encrypted_record(Pin::new(&mut this.inner), cx, pending)
+            } else {
+                Pin::new(&mut this.inner).poll_write(cx, buf)
             }
-            return Pin::new(&mut this.inner).poll_write(cx, buf);
+        } else {
+            this.write.poll_write(Pin::new(&mut this.inner), cx, buf)
+        };
+        if let (Poll::Ready(Ok(bytes)), Some(stats)) = (&result, this.inbound_stats.as_ref()) {
+            stats.record_inbound_downlink(*bytes as u64);
         }
-        this.write.poll_write(Pin::new(&mut this.inner), cx, buf)
+        result
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -1451,6 +1469,7 @@ pub struct RealityTls13ApplicationStream<S> {
     read: Tls13ClientReadState,
     write: Tls13ClientWriteState,
     relay_split_guard: ApplicationStreamRelaySplitGuard,
+    inbound_stats: Option<StatsSession>,
 }
 
 impl<S> RealityTls13ApplicationStream<S> {
@@ -1483,7 +1502,15 @@ impl<S> RealityTls13ApplicationStream<S> {
             ),
             write: Tls13ClientWriteState::new(write_encryptor, server_key_update_requested),
             relay_split_guard: ApplicationStreamRelaySplitGuard::new(),
+            inbound_stats: None,
         }
+    }
+
+    /// Attach inbound system accounting at the decrypted REALITY application
+    /// boundary, matching Xray's post-handshake `CounterConnection` layer.
+    pub fn with_inbound_stats(mut self, stats: Option<StatsSession>) -> Self {
+        self.inbound_stats = stats;
+        self
     }
 
     pub fn client_decrypt_sequence(&self) -> u64 {
@@ -1529,6 +1556,7 @@ impl<S> RealityTls13ApplicationStream<S> {
         self.relay_split_guard.mark_split()?;
         log_application_stream_split(read_sequence, write_sequence);
 
+        let inbound_stats = self.inbound_stats;
         let (reader_direct, writer_direct) = ApplicationStreamDirectRelay::new_shared();
         let direct_relay = ApplicationStreamDirectRelay::from_shared(
             Arc::clone(&reader_direct),
@@ -1542,11 +1570,13 @@ impl<S> RealityTls13ApplicationStream<S> {
                 read: self.read,
                 direct_relay: reader_direct,
                 direct_mode_active: false,
+                inbound_stats: inbound_stats.clone(),
             },
             writer: RealityTls13ClientWriter {
                 inner: write_half,
                 write: self.write,
                 direct_relay: writer_direct,
+                inbound_stats,
             },
             direct_relay,
         })
@@ -1616,6 +1646,9 @@ where
         let to_copy = this.read.plaintext_read_buf.len().min(buf.remaining());
         buf.put_slice(&this.read.plaintext_read_buf[..to_copy]);
         let _ = this.read.plaintext_read_buf.split_to(to_copy);
+        if let Some(stats) = this.inbound_stats.as_ref() {
+            stats.record_inbound_uplink(to_copy as u64);
+        }
         Poll::Ready(Ok(()))
     }
 }
@@ -1630,7 +1663,11 @@ where
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.as_mut().get_mut();
-        this.write.poll_write(Pin::new(&mut this.inner), cx, buf)
+        let result = this.write.poll_write(Pin::new(&mut this.inner), cx, buf);
+        if let (Poll::Ready(Ok(bytes)), Some(stats)) = (&result, this.inbound_stats.as_ref()) {
+            stats.record_inbound_downlink(*bytes as u64);
+        }
+        result
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

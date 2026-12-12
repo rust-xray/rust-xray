@@ -1,7 +1,7 @@
 # Compatibility status
 
 **Branch:** `experiment`<br>
-**rust-xray verified closure baseline:** `71580426ab6e7bda9e93c331bc18eb69fe175a57`<br>
+**rust-xray published closure baseline:** `4d5d09a51f8ff3c9b332b4e3e1fc9bd2731cc6f7`<br>
 **Xray-core reference:** [XTLS/Xray-core](https://github.com/XTLS/Xray-core)
 `main` at `52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120` (v26.9.9)<br>
 **REALITY reference:** [XTLS/REALITY](https://github.com/XTLS/REALITY)
@@ -35,12 +35,38 @@ coverage only. `REJECTED BY PROTOCOL` is an intentional validated rejection.
 | DNS fast path | Working | LIVE PASS + unit | Numeric Mux `:53` handled by `DnsEngine` |
 | HandlerService dynamic users | Working | unit + API | Add/remove VLESS users without config rewrite |
 
-Forward VLESS data-plane closure (VLESS-4F.3) and VLESS-4F.4A Freedom
-timeout-policy closure are READY on the verified baseline above. These close
-their scoped stages with pinned-client live runs and deterministic regressions;
-they do not claim complete Xray parity. VLESS-4F.4 overall remains NOT_READY
-while statistics/accounting and later integration stages are open. Known
-implementation and upstream-client limits are listed below.
+Forward VLESS data-plane closure (VLESS-4F.3), VLESS-4F.4A Freedom
+timeout-policy closure, and VLESS-4F.4B statistics/accounting closure are READY
+on the published baseline plus the current uncommitted worktree changes. These
+close scoped stages with pinned-client live runs and deterministic regressions;
+they do not claim complete Xray parity. VLESS-4F.4 and VLESS-4F overall remain
+NOT_READY while later integration stages are open. Known implementation and
+upstream-client limits are listed below and in the persistent closure report.
+
+## Traffic statistics and accounting
+
+VLESS-4F.4B establishes independent user, inbound-system, and selected-outbound
+accounting boundaries for the supported forward paths. Stats flags remain
+independent: `stats: {}` creates the manager but does not enable collection;
+`policy.system` controls system directions, and the authenticated user's
+`policy.levels` controls user uplink/downlink/online. Online maps use active
+connection reference counts and source IP text matching Xray.
+
+Plain TCP inbound system counters include VLESS framing. Accepted REALITY
+counters begin at the decrypted TLS application stream and include VLESS and
+VLESS Encryption framing. Native UDP user/outbound totals are datagram payload;
+inbound system totals include TCP request/response and UDP framing. Mux parent
+counters include parent wire metadata, while selected child outbound counters
+are attributed to the actual route. Runtime route selection does not fall back
+to the default outbound for statistics.
+
+StatsService `GetStats`, `QueryStats`, `GetSysStats`, online methods, reset
+behavior, canonical and legacy service names are covered by deterministic and
+external-client tests. Two scoped divergences are documented: Xray 26.9.9's
+first buffered VLESS response may omit initial bytes from its inbound system
+counter, while Rust counts the actual accepted write; Rust does not expose Go
+runtime/GC metrics and returns zero for those GetSysStats fields. See
+[VLESS-4F.4B](development/vless-4f-closure.md#vless-4f4b--statistics-and-accounting-parity).
 
 ## VLESS Encryption
 

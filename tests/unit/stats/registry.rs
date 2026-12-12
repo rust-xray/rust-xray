@@ -66,6 +66,7 @@ fn query_reset_clears_matched_counters() {
 
 #[test]
 fn concurrent_add_and_reset_preserves_bytes_after_reset() {
+    use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
     use std::sync::Arc;
     use std::thread;
 
@@ -73,23 +74,37 @@ fn concurrent_add_and_reset_preserves_bytes_after_reset() {
     let name = "user>>>u@example.com>>>traffic>>>uplink";
     registry.ensure(name);
 
+    let done = Arc::new(AtomicBool::new(false));
+    let reset_total = Arc::new(AtomicI64::new(0));
+    let resetter = {
+        let registry = Arc::clone(&registry);
+        let done = Arc::clone(&done);
+        let reset_total = Arc::clone(&reset_total);
+        thread::spawn(move || {
+            while !done.load(Ordering::Acquire) {
+                reset_total.fetch_add(registry.get(name, true).unwrap(), Ordering::Relaxed);
+                thread::yield_now();
+            }
+            reset_total.fetch_add(registry.get(name, true).unwrap(), Ordering::Relaxed);
+        })
+    };
+
     let adders: Vec<_> = (0..4)
         .map(|_| {
             let registry = Arc::clone(&registry);
             thread::spawn(move || {
-                for _ in 0..1_000 {
+                for _ in 0..25_000 {
                     registry.add(name, 1);
                 }
             })
         })
         .collect();
-
-    let reset_value = registry.get(name, true).unwrap_or(0);
     for handle in adders {
         handle.join().expect("join adder");
     }
-    let after = registry.get(name, false).unwrap();
-    assert!(after >= 0);
-    assert!(reset_value >= 0);
-    assert_eq!(registry.get(name, false).unwrap(), after);
+    done.store(true, Ordering::Release);
+    resetter.join().expect("join resetter");
+
+    let accounted = reset_total.load(Ordering::Relaxed) + registry.get(name, true).unwrap();
+    assert_eq!(accounted, 100_000);
 }

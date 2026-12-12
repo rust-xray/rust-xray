@@ -10,6 +10,7 @@ use crate::protocol::structs::ClientHelloPayload;
 use crate::reality::Mldsa65Seed;
 use crate::routing::{RouteSocketMeta, RuntimeRouter};
 use crate::runtime::VlessInboundAuthContext;
+use crate::stats::StatsSession;
 use crate::tls::{PrefixedStream, TlsClientHelloRecord};
 use crate::transport::{run_inbound_transport, AcceptedTransport, VlessHandler};
 use crate::vless::encryption::SharedVlessEncryptionServer;
@@ -53,12 +54,16 @@ pub async fn handle_accepted_reality_client(
         },
         None,
         None,
+        None,
     )
     .await
 }
 
-pub async fn handle_accepted_reality_client_traced(
-    client: TcpStream,
+// The accepted-path inputs remain explicit so accounting stays attached to the
+// decrypted stream without changing the existing REALITY runtime context.
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_accepted_reality_client_traced<S>(
+    client: S,
     record: TlsClientHelloRecord,
     client_hello_payload: ClientHelloPayload,
     accepted: RealityAccepted,
@@ -70,7 +75,11 @@ pub async fn handle_accepted_reality_client_traced(
     socket_meta: RouteSocketMeta,
     router: Option<std::sync::Arc<RuntimeRouter>>,
     encryption_server: Option<SharedVlessEncryptionServer>,
-) -> std::io::Result<()> {
+    inbound_stats: Option<StatsSession>,
+) -> std::io::Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let path_started = Instant::now();
     let logical_inbound_count = auth.auth_set().manager_count();
     info!(
@@ -160,6 +169,11 @@ pub async fn handle_accepted_reality_client_traced(
         state,
     )
     .await?;
+    // Xray's TCP listener completes REALITY before the inbound worker wraps
+    // the accepted connection with CounterConnection. Count the resulting
+    // decrypted TLS application stream (including VLESS Encryption framing),
+    // not the outer REALITY records read from the socket.
+    let tls_app_stream = tls_app_stream.with_inbound_stats(inbound_stats);
     debug!(
         conn_id = mux_trace.map(|trace| trace.conn_id),
         elapsed_ms_since_conn_start =

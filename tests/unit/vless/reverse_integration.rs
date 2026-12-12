@@ -109,6 +109,12 @@ fn test_stats_state(inbound_tag: &str) -> StatsState {
         r#"{
             "stats": {},
             "policy": {
+                "levels": {
+                    "0": {
+                        "statsUserUplink": true,
+                        "statsUserDownlink": true
+                    }
+                },
                 "system": {
                     "statsInboundUplink": true,
                     "statsInboundDownlink": true
@@ -257,19 +263,36 @@ async fn reverse_child_relay_records_exact_application_byte_counts() {
 
     client.await.expect("client");
 
+    // The test calls the post-transport handler directly, so the accepted
+    // physical connection wrapper is intentionally absent. Reverse user
+    // accounting remains at its dispatcher boundary.
     assert_eq!(
         stats_state
             .registry
-            .get(&inbound_traffic_uplink("inbound"), false)
-            .expect("uplink"),
+            .get("user>>>forward@test>>>traffic>>>uplink", false)
+            .expect("user uplink"),
         request_len as i64
     );
     assert_eq!(
         stats_state
             .registry
-            .get(&inbound_traffic_downlink("inbound"), false)
-            .expect("downlink"),
+            .get("user>>>forward@test>>>traffic>>>downlink", false)
+            .expect("user downlink"),
         response_len as i64
+    );
+    assert_eq!(
+        stats_state
+            .registry
+            .get(&inbound_traffic_uplink("inbound"), false)
+            .expect("inbound uplink"),
+        0
+    );
+    assert_eq!(
+        stats_state
+            .registry
+            .get(&inbound_traffic_downlink("inbound"), false)
+            .expect("inbound downlink"),
+        0
     );
 }
 

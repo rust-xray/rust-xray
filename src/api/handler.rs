@@ -426,10 +426,12 @@ impl HandlerService for HandlerServiceImpl {
             .into_inner()
             .outbound
             .ok_or_else(|| Status::new(Code::InvalidArgument, "outbound is required"))?;
+        let tag = outbound.tag.clone();
         self.runtime
             .outbound
             .add_outbound(outbound)
             .map_err(map_outbound_manager_error)?;
+        self.runtime.register_outbound_stats(&tag);
         log_rpc_ok(SERVICE, "AddOutbound", &remote, "ok");
         Ok(Response::new(AddOutboundResponse {}))
     }

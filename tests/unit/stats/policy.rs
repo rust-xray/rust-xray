@@ -120,7 +120,7 @@ fn system_stats_require_policy_flags() {
         state
             .registry
             .get("outbound>>>direct>>>traffic>>>downlink", false),
-        Ok(20)
+        Err(crate::stats::GetStatError::NotFound)
     );
 }
 
@@ -169,4 +169,46 @@ fn policy_without_stats_app_does_not_collect() {
     )
     .unwrap();
     assert!(!StatsState::from_xray_config(&config, None).enabled());
+}
+
+#[test]
+fn system_counters_register_at_startup_and_skip_empty_tags() {
+    let config: XrayConfig = serde_json::from_str(
+        r#"{
+            "stats": {},
+            "policy": {"system": {
+                "statsInboundUplink": true,
+                "statsOutboundDownlink": true
+            }},
+            "outbounds": [{"tag": "edge", "protocol": "freedom"}]
+        }"#,
+    )
+    .expect("config");
+    let state = StatsState::from_xray_config(&config, Some("front".into()));
+    assert_eq!(
+        state
+            .registry
+            .get("inbound>>>front>>>traffic>>>uplink", false),
+        Ok(0)
+    );
+    assert_eq!(
+        state
+            .registry
+            .get("outbound>>>edge>>>traffic>>>downlink", false),
+        Ok(0)
+    );
+
+    let empty_tags: XrayConfig = serde_json::from_str(
+        r#"{
+            "stats": {},
+            "policy": {"system": {
+                "statsInboundUplink": true,
+                "statsOutboundDownlink": true
+            }},
+            "outbounds": [{"tag": "", "protocol": "freedom"}]
+        }"#,
+    )
+    .expect("empty-tag config");
+    let state = StatsState::from_xray_config(&empty_tags, Some(String::new()));
+    assert!(state.registry.query("", false).is_empty());
 }

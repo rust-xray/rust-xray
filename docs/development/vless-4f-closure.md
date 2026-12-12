@@ -1,6 +1,6 @@
 # VLESS-4F Forward VLESS Closure Record
 
-## Latest closure status — VLESS-4F.4A (2026-12-11)
+## Latest closure status — VLESS-4F.4B (2026-12-12)
 
 - VLESS-4F.0 through VLESS-4F.2: **READY**.
 - VLESS-4F.3A, VLESS-4F.3B, VLESS-4F.3C.1–3, VLESS-4F.3C overall, and
@@ -9,8 +9,13 @@
 - VLESS-4F.4A: **READY** after the policy comparison, focused corrections,
   deterministic regressions, representative official-client runs, and final
   validation in the record below. This is scoped closure, not absolute
-  upstream parity. VLESS-4F.4 overall and VLESS-4F overall remain **NOT_READY**
-  while later stages are open.
+  upstream parity.
+- VLESS-4F.4B: **READY** after the statistics/accounting source comparison,
+  focused corrections, deterministic regressions, recorded StatsService live
+  checks, and current workspace consistency/clippy validation. This is scoped
+  closure, not complete Xray statistics parity.
+- VLESS-4F.4 overall and VLESS-4F overall remain **NOT_READY** while later
+  stages are open.
 
 ## Status
 
@@ -19,7 +24,7 @@
 - VLESS-4F.2: **READY**.
 - VLESS-4F.3A / 3B / 3C / 3D / 3E: **READY**; details and current-binary
   evidence are recorded in the corresponding stage sections below.
-- VLESS-4F.4A: **READY**; VLESS-4F.4B–4F remain open.
+- VLESS-4F.4A and VLESS-4F.4B: **READY**; VLESS-4F.4C–4F remain open.
 - VLESS-4F overall: **NOT_READY**; do not infer completion of 4F.4–4F.6.
 
 ## Historical VLESS-4F.0/4F.1 repository state
@@ -2208,5 +2213,328 @@ its case logs and empty post-expiry UDP `lsof` captures are in
 
 No in-scope timeout-policy correctness gap remains. VLESS-4F.4A is **READY**;
 VLESS-4F.4 overall and VLESS-4F overall remain **NOT_READY**. The bounded
-statistics/accounting work in VLESS-4F.4B can begin without inheriting an
-unresolved 4F.4A policy defect. This report does not begin 4F.4B.
+statistics/accounting work in VLESS-4F.4B is documented below. This report does
+not begin VLESS-4F.4C.
+## VLESS-4F.4B — Statistics and Accounting Parity
+
+### Status and baseline
+
+**Status: READY.** Source comparison, focused fixes, red/green regressions,
+StatsService live checks, pinned Go comparison, and final workspace/static gates
+are complete. VLESS-4F.4 overall and VLESS-4F overall remain NOT_READY.
+
+- Branch: experiment.
+- Initial and final HEAD: 4d5d09a51f8ff3c9b332b4e3e1fc9bd2731cc6f7.
+- Published origin/experiment: same commit; HEAD...origin/experiment is 0 0
+  after git fetch origin experiment.
+- Initial worktree was clean. Final worktree contains the uncommitted changes
+  listed below. No reset, rebase, or commit was made.
+- VLESS-4F.3 overall and VLESS-4F.4A remain READY. VLESS-4F.4C has not begun.
+- Pinned Xray source: /private/tmp/vless4f4b-xray-src, commit
+  52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120 (26.9.9).
+- Pinned official Xray macOS arm64 client:
+  /private/tmp/xray-26.9.9-official/xray, version 26.9.9, SHA-256
+  7616e4d8d5b8bedaee14ebe167954e24f35ccea58cdb941600e2ff76509fc31c.
+- Current Rust release artifact: target/release/rust-xray, SHA-256
+  54dd0f4fd5765c356970e1150c6dce9bb0904e39d0b078cbed30364a80634051.
+- grpcurl: /opt/homebrew/bin/grpcurl.
+
+The upstream checkout and executable were restored from the pinned GitHub
+commit/release after temporary validation files were cleared. The installed
+system xray was 26.3.27 and was not used as a substitute.
+
+### Upstream and Rust accounting boundaries
+
+Pinned source was traced through app/proxyman/inbound/always.go::getStatCounter,
+app/proxyman/inbound/worker.go::tcpWorker.callback,
+transport/internet/tcp/hub.go::Listener.keepAccepting,
+transport/internet/stat/connection.go::CounterConnection.Read/Write,
+app/proxyman/outbound/handler.go::getStatCounter and getStatCouterConnection,
+app/dispatcher/default.go::WrapLink,
+app/dispatcher/stats.go::SizeStatWriter.WriteMultiBuffer,
+common/buf/io.go::TimeoutWrapperReader.ReadMultiBuffer and NewWriter,
+common/buf/writer.go::BufferToBytesWriter.WriteMultiBuffer and
+BufferedWriter.flushInternal, app/stats/command/command.go, and
+app/stats/online_map.go.
+
+| Counter or behavior | Pinned Xray boundary | Rust boundary | Classification | Regression/live evidence |
+|---|---|---|---|---|
+| User uplink | WrapLink installs TimeoutWrapperReader; increments returned MultiBuffer length, including a buffer returned with an error. | StatsIoKind::ClientRelay::poll_read, plus explicit initial-payload accounting at dispatcher setup. | FUNCTIONAL_PARITY | Active TCP tests and StatsService queries; Native UDP and XUDP payload tests. |
+| User downlink | WrapLink installs SizeStatWriter; adds logical MultiBuffer length before invoking its writer. | StatsIoKind::ClientRelay::poll_write counts each logical write once before the underlying write and tracks partial-write continuation. | FUNCTIONAL_PARITY | Partial/failing writer tests; TCP, Vision, Native UDP, Mux and XUDP tests. |
+| Inbound uplink | Independent statsInboundUplink; CounterConnection.Read counts returned bytes. Listener applies it after TLS/REALITY setup and before inbound proxy processing. | StatsIoKind::InboundTransport; plain TCP wraps at accept, accepted REALITY wraps decrypted TLS application stream, and fallback accounts its pre-read prefix plus subsequent reads. | FUNCTIONAL_PARITY, with documented REALITY stream boundary | Decrypted-stream test, fallback regression, plain/encrypted live StatsService queries. |
+| Inbound downlink | Independent statsInboundDownlink; CounterConnection.Write counts returned bytes, including n > 0 with an error. | InboundTransport counts successful partial writes; REALITY TLS writer counts accepted plaintext bytes at decrypted application boundary. | FUNCTIONAL_PARITY, with pinned first-write omission below | Partial-write and REALITY writer tests; plain/encrypted live queries. |
+| Outbound uplink | Selected Handler registers by tag and wraps its outbound connection; Write bytes are outbound uplink. | OutboundRelay wraps the actual selected routed stream; packet paths record accepted payload at selected Freedom association. | FUNCTIONAL_PARITY for supported Freedom paths | Two-tag route regression, live alternate route, Native UDP, Mux and XUDP tests. |
+| Outbound downlink | Selected handler CounterConnection.Read bytes are outbound downlink. | OutboundRelay counts selected stream reads; packet paths count received payload. | FUNCTIONAL_PARITY for supported Freedom paths | Partial-I/O tests; TCP, UDP, Mux and encrypted live evidence. |
+| Counter registration | Inbound counters are registered while inbound handler is created; outbound counters at handler creation; user counters when authenticated dispatcher link is wrapped. Names remain after close. | Static counters are ensured when StatsState is built; dynamic tags register on HandlerService AddOutbound; user counters register at StatsConnection::start_dispatch; registrations persist after close. | FUNCTIONAL_PARITY | Registration tests, `dynamic_outbound_stats_register_and_follow_selected_tag`, dynamic tag path in api/handler.rs::add_outbound, live pre-traffic zero counters. |
+| Disabled statistics | No stats app/manager means no counters; stats: {} creates a manager but policy flags remain false. Each system direction and user direction/online flag is independent. | StatsState::enabled follows stats; StatsPolicy resolves independent system flags and authenticated user-level flags. | EXACT_PARITY | Absent/empty stats, independent flags, missing level and empty-email regressions. |
+| Empty tags and email | Inbound/outbound registration requires nonempty tag; WrapLink requires len(user.Email) > 0. | Empty tags and empty user email do not register or update counters; empty email does not create online tracking. | EXACT_PARITY | Empty-tag/email and registration tests. |
+| Active-session visibility | Dispatcher buffers update counters during reads/writes; online map begins at WrapLink and ends with dispatcher context. | Cached handles update during I/O; RAII online guard begins at dispatcher setup and drops with its connection. | FUNCTIONAL_PARITY | Active TCP/Mux queries, two simultaneous online sessions, online disconnect tests. |
+| Partial I/O, error, EOF, cancellation | System wrapper counts returned n; user uplink adds returned buffer size; user downlink adds before write. Updates survive later errors and cancellation. | StatsIo counts successful reads/actual writes; user downlink counts one logical buffer before write; no completion-only recount on wrapped paths. | FUNCTIONAL_PARITY | Partial/failing I/O and cancellation tests, including preservation after truncated Native UDP frame. |
+| Reset and query | GetStats missing name is NotFound; Set(0) returns prior value. QueryStats uses substring matching, empty pattern matches all; reset applies per counter. | GetStats/QueryStats retain those semantics; atomic swap returns previous value; concurrent increments are assigned across each counter's swap. | FUNCTIONAL_PARITY | Canonical/legacy gRPC tests, reset live checks, concurrent registry tests. |
+| Online maps | Refcount active sessions by source IP, report unique IP count, ignore 127.0.0.1 and ::1; Go IP.String() uses unbracketed IPv6. | Same refcount and loopback behavior; IpAddr::to_string() produces matching IPv4/IPv6 text. | FUNCTIONAL_PARITY | Two active clients from one non-loopback IP; count remains 1 after one closes, then 0; IPv6 formatter regression. |
+| Mux parent and child | Dispatcher wraps parent Mux link; common/mux/server.go::handleStatusNew dispatches child streams/packets through normal dispatcher paths. Parent wire/frame accounting and child dispatch may both contribute user bytes; outbound belongs to selected child handler. | Parent transport and child relay boundaries are separate; child outbound uses its route; XUDP retains association owner/accounting context on reattach. | FUNCTIONAL_PARITY for checked forward paths | Mux TCP active snapshots, Generic Mux UDP parent-frame test, XUDP payload and owner/route reattachment tests. |
+| StatsService | GetStats, QueryStats, GetSysStats, online RPCs and combined online-user traffic RPCs operate over persistent manager counters/maps. Counter order is unspecified. | Canonical and legacy StatsService names retained; missing vs zero, substring query, empty query, reset, online maps and response schemas retained. | FUNCTIONAL_PARITY; Go runtime metrics are an intentional language-runtime divergence | Official grpcurl and Xray CLI tests; GetSysStats limitation below. |
+
+#### Layer ordering and counted bytes
+
+For plain TCP, Rust inbound accounting is at the accepted TCP stream: it counts
+VLESS request/response framing plus dispatcher bytes, including bytes read
+before authentication. User counters begin after authenticated dispatch and
+count dispatcher buffers, not VLESS framing. On the supported direct Freedom
+TCP path, outbound counters count the selected direct stream's relayed payload.
+
+For accepted REALITY, inbound system accounting attaches to
+RealityTls13ApplicationStream after TLS 1.3 handshake completion. It counts
+TLS-decrypted application-stream bytes, including VLESS request/response and
+VLESS Encryption framing. It excludes raw REALITY ClientHello/TLS record bytes.
+User counters count authenticated logical payload, excluding encryption and
+transport framing. This follows the pinned TCP listener's reality.Server then
+stat.Connection ordering and the corresponding Rust TLS stream wrapper. No
+REALITY protocol behavior changed.
+
+For Native UDP, user and Freedom counters count datagram payload bytes and
+exclude the VLESS UDP length prefix. Inbound system counters count TCP stream
+bytes and include VLESS request/response and UDP frame metadata. Empty payloads
+add zero user/outbound bytes; physical frame bytes remain in inbound totals.
+Rejected frames are not counted twice. Failed UDP sends do not increment
+outbound payload totals.
+
+Mux parent inbound counters count the parent wire stream, including Mux
+metadata. User counters may include parent and child dispatcher buffers, as
+Xray's dispatcher wrapping permits both boundaries. Outbound counters count
+selected child traffic. Generic Mux UDP and XUDP use child payload accounting.
+XUDP retains association owner identity and selected route across reattachment
+unless the active outbound is rebuilt after failure; stale old-parent events do
+not increment replacement-owner counters.
+
+#### Pinned Go first-response behavior
+
+The pinned plain TCP reference used Xray 26.9.9, all tested user/system flags
+enabled, authenticated level 0, direct Freedom, and the official client. Both
+four-byte payloads ping and more were echoed exactly. Go user and outbound
+uplink/downlink were 4 after the first payload and 8 after the second. Go
+inbound uplink was 30 then 34. Go inbound downlink was 0 after the first
+response and 4 after the second. Rust inbound downlink was 6 after the first
+response (two-byte VLESS response header plus four application bytes) and 10
+after the next response. The user and outbound payload totals match.
+
+This is a demonstrated Xray 26.9.9 source-backed quirk. VLESS inbound uses
+buf.NewBufferedWriter(buf.NewWriter(connection)) and SetFlushNext() for the
+response header. common/buf/io.go::NewWriter unwraps CounterConnection into
+BufferToBytesWriter. On the first flush, common/buf/writer.go::
+BufferedWriter.flushInternal sees the embedded io.Writer and calls
+WriteAllBytes(..., nil), bypassing BufferToBytesWriter.WriteMultiBuffer and its
+counter. Later writes use WriteMultiBuffer and count. Rust counts the actual
+first accepted connection write. This deliberate boundary difference is
+INTENTIONAL_DIVERGENCE; Rust does not suppress transferred bytes to reproduce
+the upstream omission.
+
+GetSysStats retains the RPC name and response structure. Rust reports uptime
+and leaves Go-specific runtime fields (goroutine count, Go heap allocation,
+malloc/free totals, GC counts and pauses) at zero because Rust has no matching
+Go runtime counters. This is a documented INTENTIONAL_DIVERGENCE, not a claim
+that Go process metrics were reproduced.
+
+### Policy, registration, and API semantics
+
+- stats absent disables the manager. stats: {} creates the manager but enables
+  no collection flags. policy.system independently controls inbound/outbound
+  uplink/downlink; policy.levels for the authenticated user level independently
+  controls user uplink/downlink/online. Missing user levels do not inherit
+  enabled system flags. Freedom settings.userLevel remains the 4A timeout
+  selector and does not choose statistics policy.
+- Empty inbound/outbound tags do not register system counters. Empty emails do
+  not register user counters or online maps. Enabled counters are discoverable
+  at zero before first traffic. Runtime-created outbound tags register on
+  HandlerService AddOutbound; user counters appear at accepted dispatcher
+  boundary. Counter and online-map registrations persist after empty sessions.
+- GetStats returns NotFound for a missing counter and zero for an existing
+  counter. QueryStats uses substring matching; pattern="" returns every
+  registered counter. Reset returns the previous value. Counter order is not
+  guaranteed. Multi-counter query/reset is not a global atomic snapshot; a
+  concurrent increment falls on one side of that counter's atomic swap.
+- GetStatsOnline and GetStatsOnlineIpList return NotFound before the map is
+  registered and then report unique active IPs. GetAllOnlineUsers includes
+  nonempty maps. GetUsersStats includes active users and optional traffic, with
+  per-counter reset semantics. Multiple sessions from one source IP refcount to
+  one map entry. IPv6 text is unbracketed, matching Go.
+- Canonical xray.app.stats.command.StatsService and legacy
+  v2ray.core.app.stats.command.StatsService remain served. Xray CLI and
+  grpcurl compatibility were tested. No extra StatsService methods were added.
+
+### Discovered discrepancies and fixes
+
+1. **System counters were attached to payload relay paths rather than inbound/
+   outbound stream boundaries.** Added cached-handle StatsIo wrappers, separate
+   from user accounting. Plain TCP begins at listener accept. Accepted REALITY
+   begins at decrypted TLS application stream. Pre-auth fallback counts the
+   already-read prefix once plus subsequent transport reads/writes. The fallback
+   regression failed before the fix with uplink 0 vs expected 10, then passed
+   with uplink 10 and downlink 6. Before/after logs were
+   /private/tmp/vless4f4b-fallback-accounting-before.log and
+   /private/tmp/vless4f4b-fallback-accounting-after.log during the run.
+2. **Runtime routing attributed outbound traffic to default_outbound_tag.**
+   StatsConnection::select_outbound_tag binds handles to the actual route
+   decision; Blackhole has no outbound stream to count. The two-inbound/
+   two-user/two-outbound regression failed with route selection diagnostically
+   disabled (expected alternate 12, observed default 5), then passed after
+   restoring selected-tag binding. External live routing sends Rust traffic
+   through alt-direct and leaves default direct at zero.
+3. **Accepted REALITY and fallback system bytes were missing at the listener
+   accounting layer.** Added the decrypted REALITY application stream wrapper
+   and fallback prefix+stream accounting. Fallback uses a session with no user
+   identity and does not create user or outbound payload totals.
+4. **Online IPv6 formatting differed.** Rust previously bracketed IPv6
+   addresses; pinned Go stores net.IP.String() without brackets. The regression
+   failed with [2001:db8::5] vs 2001:db8::5 and passed with unbracketed output.
+5. **TCP/Vision and packet traffic could be visible only at relay completion or
+   after a child ended.** Cached handles now update while traffic is active.
+   User logical downlink writes count once before the next writer call, even if
+   the eventual write fails, like SizeStatWriter. System counters count actual
+   accepted partial writes. Previously transferred bytes survive later error,
+   EOF, and cancellation.
+6. **XUDP reattachment could lose accounting owner/selected route or admit stale
+   events into a new owner.** The association retains its originating accounting
+   context across same-GlobalID reattachment; generation/owner checks reject
+   stale old-parent events. Existing detach/init serialization, stale
+   initializer cleanup, bounded queue, grace, and final cleanup remain.
+
+Fixes retain RemnaNode counter names and response shapes. StatsIo retains
+StatsSession handles; byte-level polling does not perform registry lookups.
+Atomic counters remain lock-free for updates; no payload copy was added.
+
+### Deterministic regressions
+
+Representative regression names:
+
+- stats::policy tests cover absent/empty stats, independent directions and
+  categories, missing level, empty email and enabled zero counters.
+- stats::session tests cover selected-route handles, active reads/writes,
+  partial/failing writes, decrypted-stream accounting, online registration
+  boundary, source IP formatting and RAII release. The dynamic outbound test
+  verifies zero-counter registration, selected-tag traffic attribution, default
+  outbound isolation, and independent user/inbound counters.
+- vless::inbound::selected_outbound_stats_stay_isolated_across_inbounds_and_users
+  covers two inbound tags, two users and two outbound tags.
+- mux::packet_udp::generic_mux_udp_system_stats_count_parent_wire_frames checks
+  exact parent Mux wire-frame count.
+- mux::tcp_substreams::mux_tcp_child_accounts_selected_outbound_and_user_while_parent_is_open
+  checks active child accounting while the Mux parent remains open.
+- mux::xudp::xudp_child_stats_count_payload_at_child_and_outbound_boundaries
+  and xudp_reattachment_keeps_global_association_accounting_owner_and_route
+  check payload accounting, same-GlobalID transfer, route retention and stale
+  owner isolation.
+- vless::udp_relay::buffered_datagrams_are_sent_before_more_uplink_and_stats_survive_truncation
+  checks buffered Native UDP drain, exact payload counting and preservation
+  through a later truncated frame.
+- app::tests::reality_fallback_accounts_preamble_and_active_transport_bytes
+  checks pre-read prefix and active fallback traffic at inbound-only scope.
+
+| Regression | Before | After |
+|---|---|---|
+| Pre-auth fallback inbound scope | Targeted test failed; observed uplink 0, expected 10; exit 101. | Same test passed; uplink 10/downlink 6; exit 0. |
+| IPv6 online IP formatting | Targeted test failed; observed [2001:db8::5], expected 2001:db8::5; exit 101. | Same test passed; exit 0. |
+
+A route-attribution temporary diagnostic mutation was restored before final
+validation. No diagnostic mutation remains.
+
+### Live StatsService and pinned reference evidence
+
+Live configs enabled stats: {} plus the independent flags required by each
+case. The authenticated user was level 0. TCP targets were deterministic local
+hold/echo targets. Native UDP and Generic Mux UDP clients used
+XRAY_CONE_DISABLED=true. Runtime markers confirmed the actual paths.
+
+| Runtime | Selected inbound / route | Known payloads and active query values | Boundary and result |
+|---|---|---|---|
+| Pinned Go 26.9.9 plain TCP | stats-vless / direct | ping and more, 4 bytes each. User/outbound up/down 4 then 8. Inbound up 30 then 34. Inbound down 0 after first response and 4 after second. | Both echoes exact. Source-backed first-flush quirk above. Official client and all API commands exited 0. Report: /private/tmp/vless4f4b-go-reference-live.json during the run. |
+| Rust plain TCP StatsService | stats-vless / routed alt-direct; default direct remains zero | ping→pong and more→next, each 4 bytes. User/alt-direct totals 4 then 8 each direction. Inbound up 30 then 34; down 6 then 10. Reset returned 8, subsequent query 0, next 4-byte payload raised to 4. | Active GetStats queries before connection close; default outbound counter existed at zero. Four external StatsService tests passed on final release. |
+| Pre-auth REALITY HTTP fallback | fallback-stats-in / no Xray outbound handler | 69-byte request and 62-byte response. Before traffic 0/0; active 69/0; after response 69/62. | Raw non-TLS marker selected fallback; exact request/response verified. Inbound-only counters. Final-release report: /private/tmp/vless4f4b-fallback-stats-final/report.json; Rust SHA 54dd0f4fd5765c356970e1150c6dce9bb0904e39d0b078cbed30364a80634051. |
+| Native VLESS UDP | dynamic udp-stats-in, command=Udp / direct | native-udp 10 bytes and second-dgram 12 bytes, exact echoes. User/outbound totals 10 then 22 each direction. Inbound up/down 38/14 then 52/28. | User/outbound are payload; inbound includes request/response plus UDP framing. command=Udp and selected route markers seen; XRAY_CONE_DISABLED=true. |
+| Mux TCP child | dynamic mux-stats-in, command=Mux, child mux_id=1 / direct | mux-ping 8 bytes then second 6 bytes, exact echoes. Outbound 8 then 14 each direction. User totals 32/24 then 52/44; inbound system 43/18 then 57/32. | User totals reflect parent/child dispatcher boundaries and Mux frame bytes; outbound reflects child payload. Queried while parent stayed open. |
+| REALITY + VLESS Encryption 1RTT TCP | vless-reality-enc-in / direct | enc-ping 8 bytes then second! 7 bytes, exact echoes. User/outbound totals 8 then 15 each direction. Decrypted inbound application stream up/down 1868/1960 then 1896/1988. Reset returned 15, after-reset 0, next 5-byte after payload yielded 5. | Markers showed REALITY accepted and Encryption 1RTT complete. Inbound values include VLESS Encryption framing, excluding raw TLS record/ClientHello bytes. |
+| Online map | two concurrent official-client TCP sessions from 192.168.30.220, same user | GetStatsOnline=1 with both, remains 1 after one closes, then 0 after both close; IP appears once while active. | Verifies unique-IP refcount semantics and final RAII cleanup. |
+
+External API command:
+
+    env RUST_XRAY_SERVER_BIN=/Users/iphizic/code/rust-xray/target/release/rust-xray \
+      XRAY_UPSTREAM_BIN=/private/tmp/xray-26.9.9-official/xray \
+      GRPCURL_BIN=/opt/homebrew/bin/grpcurl \
+      cargo test --test api_external_interop stats -- --ignored --nocapture --test-threads=1
+
+Result on final release: 4 passed, 0 failed, 8 filtered, exit 0. It covers
+canonical/legacy service descriptors, CLI online queries, active/reset
+counters, GetSysStats schema, and StatsQuery.
+
+### Validation and cleanup
+
+Final validation results:
+
+- cargo fmt --all -- --check: exit 0.
+- cargo check --workspace --all-targets: exit 0 after the final test-source edit.
+- cargo clippy --workspace --all-targets -- -D warnings: exit 0.
+- Full workspace run from scripts/check-project-consistency.sh: 2,156 passed,
+  0 failed, 16 ignored across 42 test executables/suites; all integration suites
+  passed. The ignored count matches the historical baseline.
+- cargo test --lib stats:: -- --nocapture: 37 passed.
+- cargo test --lib reality::tls13::stream::tests -- --nocapture: 52 passed.
+- cargo test --lib vless:: -- --nocapture: 473 passed, 0 failed, 1 ignored.
+- cargo test --lib mux:: -- --nocapture: 149 passed, 0 failed, 1 ignored.
+- Focused fallback and IPv6 red/green regressions: one passing each after fixes.
+- cargo build --release: exit 0 after all production changes; final artifact hash
+  above.
+- External StatsService tests against the final release and pinned client:
+  4 passed, exit 0.
+- PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/live_smoke
+  -p 'test_*.py': 6 passed.
+- bash -n syntax checks: 29 repository shell scripts passed.
+- git diff --check: exit 0.
+
+Resumed verification on 2026-12-12:
+
+```bash
+bash scripts/check-project-consistency.sh
+```
+
+It passed, including `cargo fmt --check`, `cargo check`, the full `cargo test`
+suite (1,824 passed, 0 failed, 5 ignored in the library suite; all integration
+suites passed), and compatibility checks.
+`cargo clippy --all-targets -- -D warnings` and `git diff --check` also passed.
+The first sandboxed consistency run could not bind local sockets; the successful
+rerun had local test networking enabled. The pinned external Xray binary was
+unavailable in this resumed environment, so the recorded external StatsService
+and Go comparison evidence above was not rerun.
+
+Consistency-runner detail: the first invocation found one nondeterministic test
+helper that assumed a TCP read returned the entire 1,000-byte payload. The test
+was corrected to use read_exact; its focused rerun and the next full workspace
+run passed. That full run then reported cargo_fmt FAIL because rustfmt wanted a
+line wrap in the changed helper. cargo fmt and the final fmt check passed. To
+avoid repeating the already-passing full workspace suite, the formatting/check/
+compatibility portion was rerun with the recorded cargo_test result reused; all
+components reported PASS. The initial raw consistency invocation's exit was 1
+for formatting, not a remaining source or compatibility failure.
+
+Live harness reports showed client/server exit 0, target threads stopped and
+owned processes reaped. UDP/fallback helpers were stopped. The harness ports
+were released by their cleanup paths. A final global process listing was not
+available in this environment: pgrep reported “sysmond service not found” and
+ps was denied by the sandbox. No validation-owned process remains according to
+the per-harness exit/reap records. Counter registration remains after
+connection close, as in Xray.
+
+### Remaining limitations and handoff
+
+- Pinned Go first VLESS response flush can omit the initial response header/data
+  from inbound system accounting; Rust counts actual accepted bytes.
+- Go runtime/GC-specific GetSysStats metrics are zero in Rust; RPC name and
+  response structure remain compatible.
+- Reverse traffic accounting is not closed here. VLESS outbound accounting
+  remains deferred.
+- Broader route integration remains VLESS-4F.4C; REALITY/transport integration
+  beyond the proven accounting boundaries remains VLESS-4F.4D; final closure
+  remains VLESS-4F.4E.
+- This stage does not claim complete Xray-core statistics or protocol parity.
+
+VLESS-4F.4B is READY. VLESS-4F.4 overall and VLESS-4F overall remain NOT_READY;
+4C has not started.

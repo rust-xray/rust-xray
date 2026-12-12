@@ -56,7 +56,7 @@ impl StatsRegistry {
         Self::default()
     }
 
-    fn counter(&self, name: &str) -> Arc<Counter> {
+    pub(crate) fn counter(&self, name: &str) -> Arc<Counter> {
         let mut guard = self.counters.write().expect("stats registry lock");
         guard
             .entry(name.to_string())

@@ -271,6 +271,80 @@ async fn mux_route_environment_keeps_authenticated_connection_stats() {
 }
 
 #[test]
+fn selected_outbound_stats_stay_isolated_across_inbounds_and_users() {
+    let registry = Arc::new(crate::stats::StatsRegistry::new());
+    let policy = crate::stats::StatsPolicy {
+        user_uplink: true,
+        user_downlink: true,
+        user_online: false,
+        inbound_uplink: true,
+        inbound_downlink: true,
+        outbound_uplink: true,
+        outbound_downlink: true,
+    };
+    let outbound_manager = crate::runtime::RuntimeOutboundManager::new();
+    for tag in ["direct", "alternate"] {
+        outbound_manager
+            .register_startup_outbound(&crate::config::xray::raw::OutboundObject {
+                tag: Some(tag.to_string()),
+                protocol: Some("freedom".to_string()),
+                extra: Default::default(),
+            })
+            .expect("outbound registration");
+    }
+
+    for (inbound_tag, selected_tag, user, user_bytes) in [
+        ("in-a", "direct", "default@example.test", 5),
+        ("in-b", "alternate", "alternate@example.test", 7),
+    ] {
+        let session = crate::stats::StatsSession::new(
+            Arc::clone(&registry),
+            policy,
+            None,
+            inbound_tag.to_string(),
+            "direct".to_string(),
+            Some(user.to_string()),
+            Some(0),
+            None,
+        );
+        let mut connection = StatsConnection::open(session);
+        connection.start_dispatch();
+        select_route_stats_outbound(&mut connection, &outbound_manager, selected_tag);
+        connection.record_user_uplink(user_bytes);
+        connection.record_user_downlink(user_bytes + 1);
+        connection.record_inbound_uplink(user_bytes + 2);
+        connection.record_inbound_downlink(user_bytes + 3);
+        connection.record_outbound_uplink(user_bytes);
+        connection.record_outbound_downlink(user_bytes + 1);
+    }
+
+    assert_eq!(
+        registry.get("inbound>>>in-a>>>traffic>>>uplink", false),
+        Ok(7)
+    );
+    assert_eq!(
+        registry.get("inbound>>>in-b>>>traffic>>>uplink", false),
+        Ok(9)
+    );
+    assert_eq!(
+        registry.get("outbound>>>direct>>>traffic>>>uplink", false),
+        Ok(5)
+    );
+    assert_eq!(
+        registry.get("outbound>>>alternate>>>traffic>>>uplink", false),
+        Ok(7)
+    );
+    assert_eq!(
+        registry.get("user>>>default@example.test>>>traffic>>>uplink", false),
+        Ok(5)
+    );
+    assert_eq!(
+        registry.get("user>>>alternate@example.test>>>traffic>>>uplink", false),
+        Ok(7)
+    );
+}
+
+#[test]
 fn flow_matching_selects_user_by_uuid_not_first() {
     use crate::vless::vision::encode_vision_flow_addons_protobuf;
 

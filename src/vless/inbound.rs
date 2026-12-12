@@ -9,20 +9,19 @@ use crate::mux::{
 };
 use crate::outbound::freedom::{
     connect_tcp_destination, connect_udp_destination_with_runtime, format_vless_destination,
-    forward_tcp_initial_payload, relay_tcp_bidirectional, relay_tcp_bidirectional_with_timeouts,
+    relay_tcp_bidirectional, relay_tcp_bidirectional_with_timeouts,
 };
 use crate::outbound::runtime::OutboundConnectRuntime;
 use crate::reality::stages::{self, stage_error, RealityAcceptedStage};
 use crate::reality::tls13::{
     relay_split_bidirectional_with_overflow_alert,
-    relay_split_bidirectional_with_overflow_alert_and_timeouts, relay_tls13_split_bidirectional,
-    relay_tls13_split_bidirectional_with_timeouts, useless_record_overflow_limit,
+    relay_split_bidirectional_with_overflow_alert_and_timeouts, useless_record_overflow_limit,
     ApplicationStreamDirectRelay, RealityTls13ApplicationStream, RealityTls13RelaySplit,
     SplitMuxInbound,
 };
 use crate::routing::{connect_routed_outbound, NetworkKind, RouteSocketMeta, RuntimeRouter};
 use crate::runtime::VlessInboundAuthContext;
-use crate::stats::{StatsConnection, StatsState};
+use crate::stats::{StatsConnection, StatsIo, StatsIoKind, StatsState};
 use crate::tls::PrefixedStream;
 use crate::vless::policy::VlessInboundPolicy;
 use crate::vless::protocol::{
@@ -360,42 +359,51 @@ async fn relay_vless_tcp_bidirectional<S>(
     vision_direct: VisionDirectCapability,
     timeouts: Option<crate::vless::policy::VlessTimeoutPolicy>,
     initial_activity: bool,
-    _stats: Option<&StatsConnection>,
+    stats: Option<&StatsConnection>,
 ) -> std::io::Result<(u64, u64)>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let direct_relay = vision_direct.direct_relay();
     let probed_client = RelayClientWriteProbe::new(client_stream);
+    let stats_session = stats
+        .as_ref()
+        .map(|connection| connection.session().clone());
+    let mut outbound = StatsIo::new(outbound, stats_session.clone(), StatsIoKind::OutboundRelay);
     let relay_result = match vision {
         Some((traffic, user_uuid)) => {
             let vision_client =
                 VisionRelayStream::new(probed_client, traffic, user_uuid, direct_relay.clone());
+            let vision_client =
+                StatsIo::new(vision_client, stats_session, StatsIoKind::ClientRelay);
             match timeouts {
                 Some(timeouts) => {
                     relay_tcp_bidirectional_with_timeouts(
                         vision_client,
-                        outbound,
+                        &mut outbound,
                         timeouts,
                         initial_activity,
                     )
                     .await
                 }
-                None => relay_tcp_bidirectional(vision_client, outbound, None).await,
+                None => relay_tcp_bidirectional(vision_client, &mut outbound, None).await,
             }
         }
-        None => match timeouts {
-            Some(timeouts) => {
-                relay_tcp_bidirectional_with_timeouts(
-                    probed_client,
-                    outbound,
-                    timeouts,
-                    initial_activity,
-                )
-                .await
+        None => {
+            let client = StatsIo::new(probed_client, stats_session, StatsIoKind::ClientRelay);
+            match timeouts {
+                Some(timeouts) => {
+                    relay_tcp_bidirectional_with_timeouts(
+                        client,
+                        &mut outbound,
+                        timeouts,
+                        initial_activity,
+                    )
+                    .await
+                }
+                None => relay_tcp_bidirectional(client, &mut outbound, None).await,
             }
-            None => relay_tcp_bidirectional(probed_client, outbound, None).await,
-        },
+        }
     };
 
     if direct_relay
@@ -406,6 +414,29 @@ where
     }
 
     relay_result
+}
+
+async fn forward_tcp_initial_payload_with_stats<T>(
+    outbound: &mut T,
+    payload: &[u8],
+    stats: Option<&StatsConnection>,
+) -> std::io::Result<()>
+where
+    T: AsyncWrite + Unpin + ?Sized,
+{
+    if payload.is_empty() {
+        return Ok(());
+    }
+    if let Some(stats) = stats {
+        // The dispatcher reader accounts bytes as soon as it consumes the
+        // VLESS body, independent of whether the outbound write later fails.
+        stats.record_user_uplink(payload.len() as u64);
+        let session = stats.session().clone();
+        let mut outbound = StatsIo::new(outbound, Some(session), StatsIoKind::OutboundRelay);
+        outbound.write_all(payload).await
+    } else {
+        outbound.write_all(payload).await
+    }
 }
 
 /// Writes a VLESS response header before relaying proxied target bytes to the client.
@@ -677,7 +708,7 @@ where
         command = ?inbound.request.command,
         "VLESS auth completed"
     );
-    let stats = stats_state.as_ref().and_then(|state| {
+    let mut stats = stats_state.as_ref().and_then(|state| {
         state
             .session(auth.email.clone(), auth.level, socket_meta.source_ip)
             .map(StatsConnection::open)
@@ -784,6 +815,9 @@ where
         prepare_vless_tcp_response(&mut stream, inbound.request.version)
             .await
             .map_err(|err| stage_error(RealityAcceptedStage::Vless, err))?;
+        if let Some(stats) = stats.as_mut() {
+            stats.start_dispatch();
+        }
 
         return Ok((
             VlessRelayPrepared::Rvs(VlessRvsRelayPrepared {
@@ -805,6 +839,9 @@ where
         prepare_vless_tcp_response(&mut stream, inbound.request.version)
             .await
             .map_err(|err| stage_error(RealityAcceptedStage::Vless, err))?;
+        if let Some(stats) = stats.as_mut() {
+            stats.start_dispatch();
+        }
 
         return Ok((
             VlessRelayPrepared::Mux(VlessMuxRelayPrepared {
@@ -827,6 +864,11 @@ where
                     &inbound.request.additional_info,
                 ),
             ));
+        }
+        if let Some(stats) = stats.as_mut() {
+            // Xray wraps the dispatcher link before route setup, so its user
+            // counters and online map are active during outbound creation.
+            stats.start_dispatch();
         }
 
         let mut udp_socket = None;
@@ -857,6 +899,13 @@ where
             match router.pick_route_with_default(route_ctx).await {
                 Ok(decision) => {
                     router.publish_route(&decision);
+                    if let Some(stats) = stats.as_mut() {
+                        select_route_stats_outbound(
+                            stats,
+                            router.outbound_manager(),
+                            &decision.outbound_tag,
+                        );
+                    }
                     debug!(
                         stage = stages::VLESS_AUTH_OK,
                         outbound_tag = %decision.outbound_tag,
@@ -960,6 +1009,9 @@ where
         prepare_vless_tcp_response(&mut stream, inbound.request.version)
             .await
             .map_err(|err| stage_error(RealityAcceptedStage::Vless, err))?;
+        if let Some(stats) = stats.as_mut() {
+            stats.start_dispatch();
+        }
 
         return Ok((
             VlessRelayPrepared::Udp(VlessUdpRelayPrepared {
@@ -988,6 +1040,12 @@ where
         ));
     }
 
+    if let Some(stats) = stats.as_mut() {
+        // Dispatcher accounting starts before route dialing; failed setup
+        // leaves registered zero counters while the RAII online guard drops.
+        stats.start_dispatch();
+    }
+
     // Without a router this handler dials the default Freedom path directly.
     // With routing enabled, only a selected Freedom outbound supplies this
     // stage's timeout; other outbound protocols own their own policy.
@@ -1009,6 +1067,13 @@ where
         match router.pick_route_with_default(route_ctx).await {
             Ok(decision) => {
                 router.publish_route(&decision);
+                if let Some(stats) = stats.as_mut() {
+                    select_route_stats_outbound(
+                        stats,
+                        router.outbound_manager(),
+                        &decision.outbound_tag,
+                    );
+                }
                 debug!(
                     stage = stages::VLESS_AUTH_OK,
                     outbound_tag = %decision.outbound_tag,
@@ -1027,6 +1092,9 @@ where
                     prepare_vless_tcp_response(&mut stream, inbound.request.version)
                         .await
                         .map_err(|err| stage_error(RealityAcceptedStage::Vless, err))?;
+                    if let Some(stats) = stats.as_mut() {
+                        stats.start_dispatch();
+                    }
                     if !initial_payload.is_empty() {
                         log_outbound_stream_first_write(&initial_payload);
                         stream
@@ -1034,7 +1102,7 @@ where
                             .await
                             .map_err(|err| stage_error(RealityAcceptedStage::Vless, err))?;
                         if let Some(stats) = stats.as_ref() {
-                            stats.record_uplink(initial_payload.len() as u64);
+                            stats.record_user_uplink(initial_payload.len() as u64);
                         }
                     }
                     let listener = outbound_manager.commander_listener().ok_or_else(|| {
@@ -1094,7 +1162,7 @@ where
                             .map_err(|err| stage_error(RealityAcceptedStage::Vless, err))?;
                         if !initial_payload.is_empty() {
                             if let Some(stats) = stats.as_ref() {
-                                stats.record_uplink(initial_payload.len() as u64);
+                                stats.record_user_uplink(initial_payload.len() as u64);
                             }
                         }
                         on_ready_to_respond()
@@ -1103,6 +1171,9 @@ where
                         prepare_vless_tcp_response(&mut stream, inbound.request.version)
                             .await
                             .map_err(|err| stage_error(RealityAcceptedStage::Vless, err))?;
+                        if let Some(stats) = stats.as_mut() {
+                            stats.start_dispatch();
+                        }
                         return Ok((
                             VlessRelayPrepared::ReverseTcp(VlessReverseTcpRelayPrepared {
                                 stream,
@@ -1140,6 +1211,9 @@ where
                         prepare_vless_tcp_response(&mut stream, inbound.request.version)
                             .await
                             .map_err(|err| stage_error(RealityAcceptedStage::Vless, err))?;
+                        if let Some(stats) = stats.as_mut() {
+                            stats.start_dispatch();
+                        }
                         return Ok((VlessRelayPrepared::Blackhole, stats));
                     }
                     Err(err) => return Err(stage_error(RealityAcceptedStage::Vless, err)),
@@ -1173,15 +1247,15 @@ where
     prepare_vless_tcp_response(&mut stream, inbound.request.version)
         .await
         .map_err(|err| stage_error(RealityAcceptedStage::Vless, err))?;
+    if let Some(stats) = stats.as_mut() {
+        stats.start_dispatch();
+    }
 
     if !initial_payload.is_empty() {
         log_outbound_stream_first_write(&initial_payload);
-        forward_tcp_initial_payload(&mut outbound, &initial_payload)
+        forward_tcp_initial_payload_with_stats(&mut outbound, &initial_payload, stats.as_ref())
             .await
             .map_err(|err| stage_error(RealityAcceptedStage::Vless, err))?;
-        if let Some(stats) = stats.as_ref() {
-            stats.record_uplink(initial_payload.len() as u64);
-        }
         debug!(
             stage = stages::VLESS_INITIAL_PAYLOAD_FORWARDED,
             initial_payload_len = initial_payload.len(),
@@ -1213,15 +1287,11 @@ struct VlessTcpRelayFinished {
 fn finish_vless_tcp_relay(
     finished: VlessTcpRelayFinished,
     relay_result: std::io::Result<(u64, u64)>,
-    stats: Option<&StatsConnection>,
+    _stats: Option<&StatsConnection>,
     relay_started: Instant,
 ) -> std::io::Result<()> {
     let (inbound_to_outbound, outbound_to_inbound) =
         relay_result.map_err(|err| stage_error(RealityAcceptedStage::Vless, err))?;
-
-    if let Some(stats) = stats {
-        stats.record_relay(inbound_to_outbound, outbound_to_inbound);
-    }
 
     debug!(
         stage = stages::VLESS_RELAY_DONE,
@@ -1906,12 +1976,23 @@ where
     } = stream.split_for_relay()?;
     let relay_started = Instant::now();
     let vision_direct = VisionDirectCapability::from_reality_tls_split(direct_relay);
+    let stats_session = stats
+        .as_ref()
+        .map(|connection| connection.session().clone());
+    let outbound = StatsIo::new(outbound, stats_session.clone(), StatsIoKind::OutboundRelay);
     let relay_result = match vision {
         Some((traffic, user_uuid)) => {
             let vision_reader =
                 VisionRelayReader::new(reader, Arc::clone(&traffic), vision_direct.direct_relay());
             let vision_writer =
                 VisionRelayWriter::new(writer, traffic, user_uuid, vision_direct.direct_relay());
+            let vision_reader = StatsIo::new(
+                vision_reader,
+                stats_session.clone(),
+                StatsIoKind::ClientRelay,
+            );
+            let vision_writer =
+                StatsIo::new(vision_writer, stats_session, StatsIoKind::ClientRelay);
             match timeouts {
                 Some(timeouts) => {
                     relay_split_bidirectional_with_overflow_alert_and_timeouts(
@@ -1932,13 +2013,21 @@ where
                 }
             }
         }
-        None => match timeouts {
-            Some(timeouts) => {
-                relay_tls13_split_bidirectional_with_timeouts(reader, writer, outbound, timeouts)
+        None => {
+            let reader = StatsIo::new(reader, stats_session.clone(), StatsIoKind::ClientRelay);
+            let writer = StatsIo::new(writer, stats_session, StatsIoKind::ClientRelay);
+            match timeouts {
+                Some(timeouts) => {
+                    relay_split_bidirectional_with_overflow_alert_and_timeouts(
+                        reader, writer, outbound, timeouts,
+                    )
                     .await
+                }
+                None => {
+                    relay_split_bidirectional_with_overflow_alert(reader, writer, outbound).await
+                }
             }
-            None => relay_tls13_split_bidirectional(reader, writer, outbound).await,
-        },
+        }
     };
 
     finish_vless_tcp_relay(
@@ -1980,7 +2069,7 @@ where
 
 async fn run_prepared_reality_mux_relay<S>(
     prepared: VlessMuxRelayPrepared<RealityTls13ApplicationStream<S>>,
-    _stats: Option<&StatsConnection>,
+    stats: Option<&StatsConnection>,
     mux_trace: Option<MuxSessionTrace>,
     route_env: Option<MuxRouteEnv>,
 ) -> std::io::Result<()>
@@ -2003,15 +2092,29 @@ where
         direct_relay,
     } = prepared.stream.split_for_relay()?;
     let vision_direct = VisionDirectCapability::from_reality_tls_split(direct_relay);
+    let stats_session = stats.map(|connection| connection.session().clone());
+    if let Some(stats) = stats_session.as_ref() {
+        // Xray's dispatcher wraps the Mux parent link, so its user counter sees
+        // the first Mux bytes even though VLESS parsing buffered them earlier.
+        stats.record_user_uplink(prepared.initial_payload.len() as u64);
+    }
 
     let mux_result = if let Some((traffic, user_uuid)) = prepared.vision {
-        let mut mux_stream = SplitMuxInbound::new(
+        let reader = StatsIo::new(
             VisionRelayReader::new(reader, Arc::clone(&traffic), vision_direct.direct_relay()),
-            VisionRelayWriter::new(writer, traffic, user_uuid, vision_direct.direct_relay()),
-            prepared.initial_payload,
+            stats_session.clone(),
+            StatsIoKind::ClientRelay,
         );
+        let writer = StatsIo::new(
+            VisionRelayWriter::new(writer, traffic, user_uuid, vision_direct.direct_relay()),
+            stats_session.clone(),
+            StatsIoKind::ClientRelay,
+        );
+        let mut mux_stream = SplitMuxInbound::new(reader, writer, prepared.initial_payload);
         run_reality_split_mux_inbound(&mut mux_stream, mux_trace, route_env.clone()).await
     } else {
+        let reader = StatsIo::new(reader, stats_session.clone(), StatsIoKind::ClientRelay);
+        let writer = StatsIo::new(writer, stats_session, StatsIoKind::ClientRelay);
         let mut mux_stream = SplitMuxInbound::new(reader, writer, prepared.initial_payload);
         run_reality_split_mux_inbound(&mut mux_stream, mux_trace, route_env).await
     };
@@ -2040,7 +2143,7 @@ where
 async fn run_prepared_mux_relay<S>(
     prepared: VlessMuxRelayPrepared<S>,
     vision_direct: VisionDirectCapability,
-    _stats: Option<&StatsConnection>,
+    stats: Option<&StatsConnection>,
     mux_trace: Option<MuxSessionTrace>,
     route_env: Option<MuxRouteEnv>,
 ) -> std::io::Result<()>
@@ -2057,6 +2160,7 @@ where
     );
 
     let mux_started = Instant::now();
+    let stats_session = stats.map(|connection| connection.session().clone());
     let result = if let Some((traffic, user_uuid)) = prepared.vision {
         let vision_stream = VisionRelayStream::new(
             prepared.stream,
@@ -2064,18 +2168,20 @@ where
             user_uuid,
             vision_direct.direct_relay(),
         );
-        let mut prefixed = PrefixedStream::new(vision_stream, prepared.initial_payload);
+        let prefixed = PrefixedStream::new(vision_stream, prepared.initial_payload);
+        let mut counted = StatsIo::new(prefixed, stats_session, StatsIoKind::ClientRelay);
         handle_mux_cool_inbound_with_env(
-            &mut prefixed,
+            &mut counted,
             crate::dns::DnsEngine::shared(),
             mux_trace,
             route_env,
         )
         .await
     } else {
-        let mut prefixed = PrefixedStream::new(prepared.stream, prepared.initial_payload);
+        let prefixed = PrefixedStream::new(prepared.stream, prepared.initial_payload);
+        let mut counted = StatsIo::new(prefixed, stats_session, StatsIoKind::ClientRelay);
         handle_mux_cool_inbound_with_env(
-            &mut prefixed,
+            &mut counted,
             crate::dns::DnsEngine::shared(),
             mux_trace,
             route_env,
@@ -2198,7 +2304,9 @@ where
     let (inbound_to_outbound, outbound_to_inbound) =
         relay_result.map_err(|err| stage_error(RealityAcceptedStage::Vless, err))?;
     if let Some(stats) = stats {
-        stats.record_relay(inbound_to_outbound, outbound_to_inbound);
+        // The accepted physical inbound wrapper owns inbound system counts;
+        // this legacy reverse path records only its dispatcher data boundary.
+        stats.record_data_relay(inbound_to_outbound, outbound_to_inbound);
     }
     debug!(
         stage = stages::VLESS_RELAY_DONE,
@@ -2229,6 +2337,20 @@ fn inbound_policy_from_sources(
             })
         })
         .unwrap_or_default()
+}
+
+fn select_route_stats_outbound(
+    stats: &mut StatsConnection,
+    outbound_manager: &crate::runtime::RuntimeOutboundManager,
+    outbound_tag: &str,
+) {
+    if outbound_manager.get_protocol(outbound_tag)
+        == Some(crate::runtime::OutboundProtocol::Blackhole)
+    {
+        stats.select_blackhole_outbound(outbound_tag.to_string());
+    } else {
+        stats.select_outbound_tag(outbound_tag.to_string());
+    }
 }
 
 fn mux_route_env(

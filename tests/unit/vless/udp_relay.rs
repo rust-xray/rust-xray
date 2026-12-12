@@ -595,10 +595,28 @@ async fn cancelled_association_releases_its_socket() {
 
 #[tokio::test]
 async fn initial_send_error_releases_its_socket() {
+    use crate::stats::{StatsConnection, StatsPolicy, StatsRegistry, StatsSession};
+
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let addr = socket.local_addr().unwrap();
     let (_client, server) = tokio::io::duplex(128);
     let oversized = vec![0xA5; crate::vless::udp_framing::VLESS_UDP_MAX_PACKET_LEN];
+    let registry = Arc::new(StatsRegistry::new());
+    let stats = StatsSession::new(
+        Arc::clone(&registry),
+        StatsPolicy {
+            user_uplink: true,
+            outbound_uplink: true,
+            ..StatsPolicy::disabled()
+        },
+        None,
+        "udp-in".into(),
+        "direct".into(),
+        Some("udp-failure@example.test".into()),
+        Some(0),
+        None,
+    );
+    let stats = StatsConnection::open(stats);
 
     let result = tokio::time::timeout(
         Duration::from_secs(2),
@@ -608,13 +626,22 @@ async fn initial_send_error_releases_its_socket() {
             Some("127.0.0.1:9".parse().unwrap()),
             false,
             encode_vless_udp_packet(&oversized).unwrap(),
-            None,
+            Some(&stats),
             test_relay_options(),
         ),
     )
     .await
     .expect("initial UDP send error");
     assert!(result.is_err(), "the packet exceeds the IPv4 UDP maximum");
+    assert_eq!(
+        registry.get("user>>>udp-failure@example.test>>>traffic>>>uplink", false),
+        Ok(oversized.len() as i64)
+    );
+    assert_eq!(
+        registry.get("outbound>>>direct>>>traffic>>>uplink", false),
+        Ok(0),
+        "failed datagram writes do not increment the outbound counter"
+    );
     UdpSocket::bind(addr)
         .await
         .expect("failed initial send must release the association socket");
@@ -638,8 +665,8 @@ async fn buffered_datagrams_are_sent_before_more_uplink_and_stats_survive_trunca
             user_online: false,
             inbound_uplink: false,
             inbound_downlink: false,
-            outbound_uplink: false,
-            outbound_downlink: false,
+            outbound_uplink: true,
+            outbound_downlink: true,
         },
         None,
         "udp-in".into(),
@@ -679,6 +706,12 @@ async fn buffered_datagrams_are_sent_before_more_uplink_and_stats_survive_trunca
             Ok(11)
         );
     }
+    for counter in ["uplink", "downlink"] {
+        assert_eq!(
+            registry.get(&format!("outbound>>>direct>>>traffic>>>{counter}"), false),
+            Ok(11)
+        );
+    }
 
     client.write_all(&third[1..3]).await.unwrap();
     client.write_all(&third[3..]).await.unwrap();
@@ -709,6 +742,12 @@ async fn buffered_datagrams_are_sent_before_more_uplink_and_stats_survive_trunca
     for counter in ["uplink", "downlink"] {
         assert_eq!(
             registry.get(&format!("user>>>udp@test>>>traffic>>>{counter}"), false),
+            Ok(16)
+        );
+    }
+    for counter in ["uplink", "downlink"] {
+        assert_eq!(
+            registry.get(&format!("outbound>>>direct>>>traffic>>>{counter}"), false),
             Ok(16)
         );
     }

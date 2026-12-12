@@ -30,3 +30,20 @@ pub struct MuxRouteEnv {
     #[cfg(test)]
     pub test_dispatch_counter: Option<Arc<AtomicUsize>>,
 }
+
+impl MuxRouteEnv {
+    pub fn stats_for_outbound(&self, outbound_tag: &str) -> Option<StatsSession> {
+        let stats = self.stats.as_ref()?;
+        let selected = stats.with_outbound_tag(outbound_tag.to_string());
+        if self
+            .router
+            .outbound_manager()
+            .get_protocol(outbound_tag)
+            .is_some_and(|protocol| protocol == crate::runtime::OutboundProtocol::Blackhole)
+        {
+            Some(selected.without_outbound_accounting())
+        } else {
+            Some(selected)
+        }
+    }
+}

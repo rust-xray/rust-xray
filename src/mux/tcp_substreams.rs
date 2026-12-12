@@ -21,6 +21,7 @@ use crate::routing::{
     connect_routed_outbound, route_context_from_vless, NetworkKind, RoutedOutbound,
     RoutedProxyStream,
 };
+use crate::stats::{StatsIo, StatsIoKind, StatsSession};
 
 const TCP_DOWNLINK_QUEUE: usize = 32;
 
@@ -38,11 +39,12 @@ pub enum TcpDownlinkEvent {
 /// still arrive. The generation makes those events unambiguously stale instead
 /// of letting generation N affect a replacement at generation N+1.
 struct MuxTcpEntry {
-    writer: tokio::io::WriteHalf<crate::routing::RoutedProxyStream>,
+    writer: tokio::io::WriteHalf<StatsIo<crate::routing::RoutedProxyStream>>,
     generation: u64,
     reader_task: JoinHandle<()>,
     idle_task: Option<JoinHandle<()>>,
     activity: Arc<AtomicBool>,
+    stats: Option<StatsSession>,
 }
 
 /// Parallel mux TCP substreams keyed by mux session id.
@@ -133,6 +135,7 @@ fn spawn_tcp_downlink_reader<R>(
     mut reader: R,
     downlink_tx: mpsc::Sender<(u16, u64, TcpDownlinkEvent)>,
     activity: Arc<AtomicBool>,
+    stats: Option<StatsSession>,
 ) -> JoinHandle<()>
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
@@ -151,6 +154,9 @@ where
                 Ok(0) => continue,
                 Ok(_) => {
                     activity.store(true, Ordering::Release);
+                    if let Some(stats) = stats.as_ref() {
+                        stats.record_user_downlink(buf.len() as u64);
+                    }
                     if downlink_tx
                         .send((
                             mux_id,
@@ -206,9 +212,14 @@ async fn open_tcp_child(
     outbound: RoutedProxyStream,
     initial_payload: Bytes,
     idle_timeout: Option<Duration>,
+    stats: Option<StatsSession>,
 ) -> MuxFrameActions {
+    let outbound = StatsIo::new(outbound, stats.clone(), StatsIoKind::OutboundRelay);
     let (reader, mut writer) = tokio::io::split(outbound);
     if !initial_payload.is_empty() {
+        if let Some(stats) = stats.as_ref() {
+            stats.record_user_uplink(initial_payload.len() as u64);
+        }
         if let Err(err) = writer.write_all(&initial_payload).await {
             warn!(mux_id, error = %err, "closing mux child after initial payload write failure");
             return mux_terminal_actions(vec![encode_mux_end(mux_id)]);
@@ -223,6 +234,7 @@ async fn open_tcp_child(
         reader,
         active.downlink_tx.clone(),
         Arc::clone(&activity),
+        stats.clone(),
     );
     let idle_task = idle_timeout.map(|timeout| {
         spawn_tcp_idle_monitor(
@@ -241,6 +253,7 @@ async fn open_tcp_child(
             reader_task,
             idle_task,
             activity,
+            stats,
         },
     );
     debug!(mux_id, "mux substream opened");
@@ -279,7 +292,7 @@ pub(crate) async fn handle_mux_tcp_command(
                 destination = %destination_label,
                 "mux substream destination parsed"
             );
-            let (outbound, idle_timeout) = if let Some(env) = route_env {
+            let (outbound, idle_timeout, stats) = if let Some(env) = route_env {
                 let route_ctx = route_context_from_vless(
                     &env.inbound_tag,
                     &env.auth,
@@ -295,6 +308,7 @@ pub(crate) async fn handle_mux_tcp_command(
                     .await
                     .map_err(|err| Error::other(err.to_string()))?;
                 env.router.publish_route(&decision);
+                let child_stats = env.stats_for_outbound(&decision.outbound_tag);
                 let idle_timeout = env
                     .router
                     .outbound_manager()
@@ -312,8 +326,9 @@ pub(crate) async fn handle_mux_tcp_command(
                     RoutedOutbound::Tcp(stream) => (
                         Box::new(stream) as crate::routing::RoutedProxyStream,
                         idle_timeout,
+                        child_stats,
                     ),
-                    RoutedOutbound::Stream(stream) => (stream, idle_timeout),
+                    RoutedOutbound::Stream(stream) => (stream, idle_timeout, child_stats),
                     RoutedOutbound::Blackhole => {
                         debug!(
                             mux_id = id,
@@ -346,9 +361,11 @@ pub(crate) async fn handle_mux_tcp_command(
                     Box::new(connect_tcp_destination(&destination.destination).await?)
                         as crate::routing::RoutedProxyStream,
                     Some(Duration::from_secs(300)),
+                    None,
                 )
             };
-            let actions = open_tcp_child(active, id, outbound, initial_payload, idle_timeout).await;
+            let actions =
+                open_tcp_child(active, id, outbound, initial_payload, idle_timeout, stats).await;
             debug!(mux_id = id, destination = %destination_label, "mux substream open handled");
             return Ok(actions);
         }
@@ -360,6 +377,9 @@ pub(crate) async fn handle_mux_tcp_command(
                 warn!(mux_id = id, "mux keep frame without active substream");
                 return Ok(mux_terminal_actions(vec![encode_mux_end(id)]));
             };
+            if let Some(stats) = entry.stats.as_ref() {
+                stats.record_user_uplink(payload.len() as u64);
+            }
             if let Err(err) = entry.writer.write_all(&payload).await {
                 warn!(mux_id = id, error = %err, "closing mux child after uplink write failure");
                 active.remove(id);

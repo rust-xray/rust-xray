@@ -12,7 +12,7 @@ use crate::config::xray::raw::{OutboundObject, PolicyConfig, PolicyLevel};
 use crate::dns::DnsEngine;
 use crate::mux::encoder::{
     encode_mux_end, encode_mux_keep_data, encode_mux_keep_udp, encode_mux_new_tcp,
-    encode_mux_new_udp,
+    encode_mux_new_udp, encode_mux_udp_datagram,
 };
 use crate::mux::parser::read_mux_frame;
 use crate::mux::route_env::MuxRouteEnv;
@@ -20,7 +20,7 @@ use crate::mux::session::{handle_mux_cool_inbound, handle_mux_cool_inbound_with_
 use crate::mux::xudp::{XudpManager, XudpManagerConfig};
 use crate::routing::{route_context_from_vless, NetworkKind, RouteSocketMeta, RuntimeRouter};
 use crate::runtime::RuntimeOutboundManager;
-use crate::stats::{StatsPolicy, StatsRegistry, StatsSession};
+use crate::stats::{StatsIo, StatsIoKind, StatsPolicy, StatsRegistry, StatsSession};
 use crate::vless::protocol::VlessDestination;
 use crate::vless::user_manager::VlessAuthenticatedClient;
 
@@ -239,7 +239,7 @@ async fn generic_mux_udp_multiple_async_downstream_responses() {
 }
 
 #[tokio::test]
-async fn generic_mux_udp_stats_count_payload_once_in_each_direction() {
+async fn generic_mux_udp_system_stats_count_parent_wire_frames() {
     let registry = Arc::new(StatsRegistry::new());
     let stats = StatsSession::new(
         Arc::clone(&registry),
@@ -260,34 +260,36 @@ async fn generic_mux_udp_stats_count_payload_once_in_each_direction() {
         None,
     );
     let mut route_env = test_route_env(freedom_router(), None);
-    route_env.stats = Some(stats);
+    route_env.stats = Some(stats.clone());
     let echo = bind_echo_udp().await;
     let destination = VlessDestination::Ip(echo.ip(), echo.port());
     let payload = b"payload-only";
-    let (mut client, mut server) = duplex(8192);
+    let (mut client, server) = duplex(8192);
+    let mut server = StatsIo::new(server, Some(stats), StatsIoKind::InboundTransport);
     let server_task = tokio::spawn(async move {
         handle_mux_cool_inbound_with_env(&mut server, DnsEngine::shared(), None, Some(route_env))
             .await
     });
 
-    client
-        .write_all(&encode_mux_new_udp(32, &destination, payload))
-        .await
-        .expect("new");
-    read_mux_frame(&mut client).await.expect("response");
+    let initial_frame = encode_mux_new_udp(32, &destination, payload);
+    client.write_all(&initial_frame).await.expect("new");
+    let response = read_mux_frame(&mut client).await.expect("response");
+    let expected_response =
+        encode_mux_udp_datagram(32, &destination, payload).expect("encoded expected response");
 
     assert_eq!(
         registry
             .get("inbound>>>vless-in>>>traffic>>>uplink", false)
             .expect("uplink stat"),
-        payload.len() as i64
+        initial_frame.len() as i64
     );
     assert_eq!(
         registry
             .get("inbound>>>vless-in>>>traffic>>>downlink", false)
             .expect("downlink stat"),
-        payload.len() as i64
+        expected_response.len() as i64
     );
+    assert_eq!(response.id(), 32);
 
     drop(client);
     server_task.await.expect("join").expect("mux relay");
@@ -920,7 +922,7 @@ fn generic_mux_udp_consumes_activity_once_per_timeout_window() {
 
 #[test]
 fn generic_mux_udp_blackhole_timeout_matches_xray_random_range() {
-    let association = crate::mux::routed_udp::RoutedUdpAssociation::Blackhole;
+    let association = crate::mux::routed_udp::RoutedUdpAssociation::Blackhole(None);
     for _ in 0..32 {
         let timeout = association.idle_timeout(Duration::from_secs(300));
         assert!((30..=90).contains(&timeout.as_secs()));

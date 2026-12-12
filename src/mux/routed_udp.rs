@@ -11,6 +11,7 @@ use crate::outbound::runtime::OutboundConnectRuntime;
 use crate::routing::{
     connect_routed_outbound, route_context_from_vless, NetworkKind, RoutedOutbound,
 };
+use crate::stats::StatsSession;
 use crate::vless::protocol::VlessDestination;
 
 /// Per-association datagram queues shared by generic Mux UDP and XUDP.
@@ -29,9 +30,13 @@ pub(crate) enum RoutedUdpAssociation {
         runtime: Arc<OutboundConnectRuntime>,
         default_target: SocketAddr,
         idle_timeout: Option<Duration>,
+        stats: Option<StatsSession>,
     },
-    Vless(Arc<crate::vless::outbound::VlessOutboundUdpAssociation>),
-    Blackhole,
+    Vless(
+        Arc<crate::vless::outbound::VlessOutboundUdpAssociation>,
+        Option<StatsSession>,
+    ),
+    Blackhole(Option<StatsSession>),
 }
 
 impl RoutedUdpAssociation {
@@ -39,15 +44,15 @@ impl RoutedUdpAssociation {
     pub(crate) fn local_addr_for_test(&self) -> Option<SocketAddr> {
         match self {
             Self::Freedom { socket, .. } => socket.local_addr().ok(),
-            Self::Vless(_) | Self::Blackhole => None,
+            Self::Vless(_, _) | Self::Blackhole(_) => None,
         }
     }
 
     pub(crate) fn idle_timeout(&self, default: Duration) -> Duration {
         match self {
-            Self::Blackhole => Duration::from_secs(rand::thread_rng().gen_range(30..=90)),
+            Self::Blackhole(_) => Duration::from_secs(rand::thread_rng().gen_range(30..=90)),
             Self::Freedom { idle_timeout, .. } => idle_timeout.unwrap_or(default),
-            Self::Vless(_) => default,
+            Self::Vless(_, _) => default,
         }
     }
 
@@ -82,6 +87,7 @@ impl RoutedUdpAssociation {
                 .router
                 .outbound_manager()
                 .freedom_user_level(&decision.outbound_tag);
+            let stats = route_env.stats_for_outbound(&decision.outbound_tag);
             return match connect_routed_outbound(
                 &decision.outbound_tag,
                 destination,
@@ -101,9 +107,12 @@ impl RoutedUdpAssociation {
                             .freedom_timeouts_for_level(freedom_user_level.unwrap_or(0))
                             .connection_idle,
                     ),
+                    stats,
                 }),
-                RoutedOutbound::UdpVless(association) => Ok(Self::Vless(Arc::new(association))),
-                RoutedOutbound::Blackhole => Ok(Self::Blackhole),
+                RoutedOutbound::UdpVless(association) => {
+                    Ok(Self::Vless(Arc::new(association), stats))
+                }
+                RoutedOutbound::Blackhole => Ok(Self::Blackhole(stats)),
                 RoutedOutbound::Stream(_) => Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     "UDP association cannot use proxied stream outbound",
@@ -127,11 +136,19 @@ impl RoutedUdpAssociation {
             runtime,
             default_target,
             idle_timeout: None,
+            stats: None,
         })
     }
 
     pub(crate) fn has_downlink(&self) -> bool {
-        matches!(self, Self::Freedom { .. } | Self::Vless(_))
+        matches!(self, Self::Freedom { .. } | Self::Vless(_, _))
+    }
+
+    pub(crate) fn stats_session(&self) -> Option<StatsSession> {
+        match self {
+            Self::Freedom { stats, .. } | Self::Blackhole(stats) => stats.clone(),
+            Self::Vless(_, stats) => stats.clone(),
+        }
     }
 
     pub(crate) async fn send_to(
@@ -140,8 +157,8 @@ impl RoutedUdpAssociation {
         payload: &[u8],
     ) -> std::io::Result<()> {
         match self {
-            Self::Blackhole => Ok(()),
-            Self::Vless(association) => {
+            Self::Blackhole(_) => Ok(()),
+            Self::Vless(association, _) => {
                 // A native VLESS UDP association is fixed to its request
                 // destination; per-packet overrides are not representable.
                 if let Some(destination) = destination {
@@ -186,12 +203,12 @@ impl RoutedUdpAssociation {
         buf: &mut [u8],
     ) -> std::io::Result<Option<(usize, VlessDestination)>> {
         match self {
-            Self::Blackhole => Ok(None),
+            Self::Blackhole(_) => Ok(None),
             Self::Freedom { socket, .. } => {
                 let (len, peer) = socket.recv_from(buf).await?;
                 Ok(Some((len, VlessDestination::Ip(peer.ip(), peer.port()))))
             }
-            Self::Vless(association) => match association.recv().await? {
+            Self::Vless(association, _) => match association.recv().await? {
                 Some(payload) => {
                     if payload.len() > buf.len() {
                         return Err(std::io::Error::new(

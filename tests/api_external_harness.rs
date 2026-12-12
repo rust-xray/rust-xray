@@ -174,12 +174,14 @@ impl ApiServerHarness {
         let config = build_external_interop_config(api_port, reality_port, &error_log, &access_log);
         fs::write(&config_path, config).expect("write config");
 
-        let rust_xray = std::env::var("CARGO_BIN_EXE_rust-xray").unwrap_or_else(|_| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("target/debug/rust-xray")
-                .display()
-                .to_string()
-        });
+        let rust_xray = std::env::var("RUST_XRAY_SERVER_BIN")
+            .or_else(|_| std::env::var("CARGO_BIN_EXE_rust-xray"))
+            .unwrap_or_else(|_| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("target/debug/rust-xray")
+                    .display()
+                    .to_string()
+            });
         let child = Command::new(rust_xray)
             .arg(&config_path)
             .env("RUST_LOG", "warn")

@@ -527,3 +527,93 @@ async fn start_xray_api_server_spawned_with_api_block() {
         None => std::env::remove_var("RUST_XRAY_API_TRANSPORT"),
     }
 }
+
+#[tokio::test]
+async fn reality_fallback_accounts_preamble_and_active_transport_bytes() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    let target_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind fallback target");
+    let target_addr = target_listener.local_addr().expect("target address");
+    let mut config = runtime_with_fallbacks();
+    config.inbound.fallbacks[0].dest.addr = target_addr.to_string();
+
+    let registry = Arc::new(StatsRegistry::new());
+    let stats_config: XrayConfig = serde_json::from_str(
+        r#"{
+            "stats": {},
+            "policy": {
+                "system": {
+                    "statsInboundUplink": true,
+                    "statsInboundDownlink": true
+                }
+            }
+        }"#,
+    )
+    .expect("parse stats config");
+    let stats = StatsState::from_xray_config_with_registry(
+        &stats_config,
+        Arc::clone(&registry),
+        "reality-in".to_string(),
+    );
+    config.auth.insert_stats("reality-in", Arc::new(stats));
+
+    let accepted_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind client listener");
+    let accepted_addr = accepted_listener
+        .local_addr()
+        .expect("client listener address");
+    let connect = TcpStream::connect(accepted_addr);
+    let (client_result, accepted_result) = tokio::join!(connect, accepted_listener.accept());
+    let mut client = client_result.expect("connect client");
+    let (accepted, _) = accepted_result.expect("accept client");
+
+    let target_task = tokio::spawn(async move {
+        let (mut target, _) = target_listener.accept().await.expect("accept fallback");
+        let mut request = vec![0; 10];
+        target
+            .read_exact(&mut request)
+            .await
+            .expect("read preamble and active bytes");
+        assert_eq!(&request, b"HELLOlater");
+        target.write_all(b"reply!").await.expect("write response");
+        target.shutdown().await.expect("close response direction");
+    });
+    let fallback_config = Arc::new(config);
+    let fallback_task = tokio::spawn(async move {
+        relay_vless_fallback_with_log(
+            accepted,
+            &fallback_config,
+            b"HELLO",
+            None,
+            "stats regression",
+        )
+        .await
+    });
+
+    client.write_all(b"later").await.expect("send active bytes");
+    client.shutdown().await.expect("close upload direction");
+    let mut response = Vec::new();
+    client
+        .read_to_end(&mut response)
+        .await
+        .expect("read fallback response");
+    assert_eq!(response, b"reply!");
+    target_task.await.expect("fallback target task");
+    fallback_task
+        .await
+        .expect("fallback relay task")
+        .expect("fallback relay");
+
+    assert_eq!(
+        registry.get("inbound>>>reality-in>>>traffic>>>uplink", false),
+        Ok(10)
+    );
+    assert_eq!(
+        registry.get("inbound>>>reality-in>>>traffic>>>downlink", false),
+        Ok(6)
+    );
+}

@@ -9,6 +9,7 @@ use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWriteExt};
 use tokio::net::UdpSocket;
 
+use crate::dns::options::MuxDnsUpstreamMode;
 use crate::dns::{DnsEngine, DnsEngineOptions};
 use crate::mux::encoder::encode_mux_new_udp;
 use crate::mux::frame::{
@@ -396,6 +397,7 @@ fn mux_udp_dns_repeat_query_hits_engine_cache() {
             },
             DnsEngineOptions {
                 mux_udp_dns_timeout: Duration::from_secs(2),
+                mux_dns_upstream_mode: MuxDnsUpstreamMode::DestinationOnly,
                 max_retries: 0,
                 mux_udp_dns_max_retries: 0,
                 ..DnsEngineOptions::for_test()

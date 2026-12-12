@@ -740,9 +740,12 @@ async fn zero_rtt_stats_count_logical_payload_not_handshake_overhead() {
     let target_port = listener.local_addr().expect("addr").port();
     tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.expect("accept");
-        let mut buf = vec![0u8; 4096];
-        let n = socket.read(&mut buf).await.expect("read");
-        assert_eq!(&buf[..n], uplink_for_target.as_slice());
+        let mut buf = vec![0u8; uplink_for_target.len()];
+        socket
+            .read_exact(&mut buf)
+            .await
+            .expect("read exact payload");
+        assert_eq!(buf, uplink_for_target);
         socket.write_all(&downlink).await.expect("write");
     });
 
@@ -751,11 +754,20 @@ async fn zero_rtt_stats_count_logical_payload_not_handshake_overhead() {
         r#"{
             "stats": {},
             "policy": {
+                "levels": {
+                    "0": {
+                        "statsUserUplink": true,
+                        "statsUserDownlink": true
+                    }
+                },
                 "system": {
                     "statsInboundUplink": true,
-                    "statsInboundDownlink": true
+                    "statsInboundDownlink": true,
+                    "statsOutboundUplink": true,
+                    "statsOutboundDownlink": true
                 }
-            }
+            },
+            "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}]
         }"#,
     )
     .expect("parse config");
@@ -791,17 +803,40 @@ async fn zero_rtt_stats_count_logical_payload_not_handshake_overhead() {
         .await
         .expect("stats inbound");
 
+    // This test enters at the post-encryption VLESS handler boundary, so it
+    // verifies dispatcher payload accounting. Physical inbound transport
+    // bytes are recorded by the outer accepted-connection wrapper in runtime.
     assert_eq!(
         registry
-            .get("inbound>>>enc-in>>>traffic>>>uplink", false)
-            .unwrap_or(0),
+            .get("user>>>0rtt-stats@test>>>traffic>>>uplink", false)
+            .expect("user uplink"),
         1000
     );
     assert_eq!(
         registry
-            .get("inbound>>>enc-in>>>traffic>>>downlink", false)
-            .unwrap_or(0),
+            .get("user>>>0rtt-stats@test>>>traffic>>>downlink", false)
+            .expect("user downlink"),
         2000
+    );
+    assert_eq!(
+        registry
+            .get("outbound>>>direct>>>traffic>>>uplink", false)
+            .expect("outbound uplink"),
+        1000
+    );
+    assert_eq!(
+        registry
+            .get("outbound>>>direct>>>traffic>>>downlink", false)
+            .expect("outbound downlink"),
+        2000
+    );
+    assert_eq!(
+        registry.get("inbound>>>enc-in>>>traffic>>>uplink", false),
+        Ok(0)
+    );
+    assert_eq!(
+        registry.get("inbound>>>enc-in>>>traffic>>>downlink", false),
+        Ok(0)
     );
 }
 

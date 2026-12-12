@@ -13,8 +13,11 @@ mod harness;
 use std::collections::HashSet;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::process::{Child, Command, Stdio};
 use std::time::Duration;
+
+use serde_json::json;
 
 use harness::{
     adu_user_json, domain_routing_rule_json, freedom_outbound_json, plain_vless_inbound_json,
@@ -26,6 +29,106 @@ use harness::{
 
 fn spawn_harness(bins: &ExternalBinaries) -> ApiServerHarness {
     ApiServerHarness::spawn(bins)
+}
+
+struct XrayClientProcess(Child);
+
+impl Drop for XrayClientProcess {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn start_xray_socks_client(
+    bins: &ExternalBinaries,
+    harness: &ApiServerHarness,
+    server_port: u16,
+    user_id: &str,
+) -> (XrayClientProcess, u16) {
+    let socks_port = harness::pick_free_port();
+    let config = json!({
+        "log": { "loglevel": "warning" },
+        "inbounds": [{
+            "tag": "stats-client-socks",
+            "listen": "127.0.0.1",
+            "port": socks_port,
+            "protocol": "socks",
+            "settings": { "auth": "noauth", "udp": false }
+        }],
+        "outbounds": [{
+            "tag": "stats-client-vless",
+            "protocol": "vless",
+            "settings": { "vnext": [{
+                "address": "127.0.0.1",
+                "port": server_port,
+                "users": [{ "id": user_id, "encryption": "none" }]
+            }] },
+            "streamSettings": { "network": "tcp", "security": "none" }
+        }]
+    });
+    let config_path = harness.write_json("official-xray-client.json", config);
+    let stdout = std::fs::File::create(harness.temp_dir.path().join("client.stdout"))
+        .expect("create client stdout log");
+    let stderr = std::fs::File::create(harness.temp_dir.path().join("client.stderr"))
+        .expect("create client stderr log");
+    let child = Command::new(&bins.xray)
+        .args(["run", "-c"])
+        .arg(&config_path)
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::from(stderr))
+        .spawn()
+        .expect("start official Xray client");
+    let mut process = XrayClientProcess(child);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = process.0.try_wait().expect("check Xray client") {
+            panic!("official Xray client exited early: {status}");
+        }
+        if TcpStream::connect(format!("127.0.0.1:{socks_port}")).is_ok() {
+            return (process, socks_port);
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Xray SOCKS listener did not start"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn connect_via_socks5(socks_port: u16, destination_port: u16) -> TcpStream {
+    let mut stream = TcpStream::connect(format!("127.0.0.1:{socks_port}"))
+        .expect("connect official Xray SOCKS inbound");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set SOCKS read timeout");
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .expect("set SOCKS write timeout");
+    stream.write_all(&[5, 1, 0]).expect("SOCKS greeting");
+    let mut greeting = [0; 2];
+    stream
+        .read_exact(&mut greeting)
+        .expect("SOCKS greeting reply");
+    assert_eq!(greeting, [5, 0]);
+    let destination = Ipv4Addr::LOCALHOST.octets();
+    let mut request = vec![5, 1, 0, 1];
+    request.extend_from_slice(&destination);
+    request.extend_from_slice(&destination_port.to_be_bytes());
+    stream.write_all(&request).expect("SOCKS connect request");
+    let mut response = [0; 4];
+    stream
+        .read_exact(&mut response)
+        .expect("SOCKS connect response");
+    assert_eq!(response, [5, 0, 0, 1], "SOCKS connect failed: {response:?}");
+    let mut bound_address_and_port = [0; 6];
+    stream
+        .read_exact(&mut bound_address_and_port)
+        .expect("SOCKS bound address");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("set data read timeout");
+    stream
 }
 
 #[test]
@@ -812,55 +915,254 @@ fn external_xray_cli_stats_with_live_counter_and_reset() {
         .status
         .success());
 
+    let rule_path = harness.write_json(
+        "adrules-stats-route.json",
+        json!({
+            "routing": { "rules": [{
+                "type": "field",
+                "ruleTag": "stats-alt-outbound",
+                "inboundTag": [plain_tag],
+                "outboundTag": "alt-direct"
+            }] }
+        }),
+    );
+    let rule_path_str = rule_path.to_str().expect("path");
+    let route = harness.run_xray_api(
+        &bins,
+        "adrules",
+        &["-append", rule_path_str],
+        "xray api adrules select alternate stats outbound",
+    );
+    assert!(route.status.success(), "{}", route.stderr);
+
     let target_port = harness::pick_free_port();
     let listener = TcpListener::bind(format!("127.0.0.1:{target_port}")).expect("bind");
+    let (observed_tx, observed_rx) = std::sync::mpsc::channel();
+    let (continue_tx, continue_rx) = std::sync::mpsc::channel();
     let accept = std::thread::spawn(move || {
         if let Ok((mut stream, _)) = listener.accept() {
-            let mut payload = [0_u8; 128];
-            let _ = stream.read(&mut payload);
-            let _ = stream.write_all(b"pong");
+            let mut first_payload = [0_u8; 4];
+            stream
+                .read_exact(&mut first_payload)
+                .expect("first known payload");
+            assert_eq!(&first_payload, b"ping");
+            observed_tx.send(()).expect("first payload observed");
+            continue_rx.recv().expect("release first response");
+            stream.write_all(b"pong").expect("first response");
+
+            let mut second_payload = [0_u8; 4];
+            stream
+                .read_exact(&mut second_payload)
+                .expect("second known payload");
+            assert_eq!(&second_payload, b"more");
+            observed_tx.send(()).expect("second payload observed");
+            continue_rx.recv().expect("release second response");
+            stream.write_all(b"next").expect("second response");
+
+            let mut third_payload = [0_u8; 4];
+            stream
+                .read_exact(&mut third_payload)
+                .expect("third known payload");
+            assert_eq!(&third_payload, b"last");
+            observed_tx.send(()).expect("third payload observed");
+            continue_rx.recv().expect("release third response");
+            stream.write_all(b"done").expect("third response");
         }
     });
 
-    let user_bytes = user_id_bytes(DEFAULT_USER_UUID);
-    let mut client =
-        std::net::TcpStream::connect(format!("127.0.0.1:{plain_port}")).expect("connect");
-    client
-        .write_all(&harness::build_vless_ip_request(&user_bytes, target_port))
-        .expect("write vless");
-    let mut header = [0_u8; 2];
-    client.read_exact(&mut header).expect("vless header");
+    let (official_client, socks_port) =
+        start_xray_socks_client(&bins, &harness, plain_port, DEFAULT_USER_UUID);
+    let mut client = connect_via_socks5(socks_port, target_port);
     client.write_all(b"ping").expect("payload");
-    let mut response = [0_u8; 4];
-    let _ = client.read(&mut response);
-    drop(client);
-    let _ = accept.join();
-
-    std::thread::sleep(Duration::from_millis(200));
+    observed_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("target receives first payload while relay is active");
     let counter = "user>>>stats-user@example.test>>>traffic>>>uplink";
-    let stats = harness.run_xray_api(
+    let stats_active = harness.run_xray_api(
         &bins,
         "stats",
         &["-name", counter],
-        "xray api stats known counter",
+        "xray api stats active counter after first payload",
     );
-    assert!(stats.status.success(), "{}", stats.stderr);
+    assert!(stats_active.status.success(), "{}", stats_active.stderr);
+    assert_eq!(parse_xray_stat_value(&stats_active.stdout), 4);
+    let alternate_outbound_uplink = harness.run_xray_api(
+        &bins,
+        "stats",
+        &["-name", "outbound>>>alt-direct>>>traffic>>>uplink"],
+        "xray api stats selected alternate outbound uplink",
+    );
+    assert!(alternate_outbound_uplink.status.success());
+    assert_eq!(parse_xray_stat_value(&alternate_outbound_uplink.stdout), 4);
+    let default_outbound_uplink = harness.run_xray_api(
+        &bins,
+        "stats",
+        &["-name", "outbound>>>direct>>>traffic>>>uplink"],
+        "xray api stats unselected default outbound uplink",
+    );
+    assert!(default_outbound_uplink.status.success());
+    assert_eq!(parse_xray_stat_value(&default_outbound_uplink.stdout), 0);
+    let default_counter_registration = harness.run_grpcurl(
+        &bins,
+        &[
+            "-plaintext",
+            "-d",
+            r#"{"name":"outbound>>>direct>>>traffic>>>uplink","reset":false}"#,
+            &harness.api_addr,
+            "xray.app.stats.command.StatsService/GetStats",
+        ],
+        "grpcurl confirms zero-valued default outbound counter is registered",
+    );
+    assert!(
+        default_counter_registration.status.success(),
+        "default outbound counter should exist at zero: {}",
+        default_counter_registration.stderr
+    );
+    let default_counter_response: serde_json::Value =
+        serde_json::from_str(&default_counter_registration.stdout).expect("GetStats response");
+    assert_eq!(
+        default_counter_response
+            .pointer("/stat/name")
+            .and_then(serde_json::Value::as_str),
+        Some("outbound>>>direct>>>traffic>>>uplink")
+    );
+    let inbound_transport_uplink = harness.run_xray_api(
+        &bins,
+        "stats",
+        &["-name", "inbound>>>stats-vless>>>traffic>>>uplink"],
+        "xray api stats inbound transport uplink during active request",
+    );
+    assert!(inbound_transport_uplink.status.success());
+    assert!(parse_xray_stat_value(&inbound_transport_uplink.stdout) > 4);
+
+    continue_tx.send(()).expect("release first response");
+    let mut response = [0_u8; 4];
+    client.read_exact(&mut response).expect("first response");
+    assert_eq!(&response, b"pong");
+    let user_downlink = harness.run_xray_api(
+        &bins,
+        "stats",
+        &[
+            "-name",
+            "user>>>stats-user@example.test>>>traffic>>>downlink",
+        ],
+        "xray api stats active user downlink after first response",
+    );
+    assert_eq!(parse_xray_stat_value(&user_downlink.stdout), 4);
+    let inbound_transport_downlink = harness.run_xray_api(
+        &bins,
+        "stats",
+        &["-name", "inbound>>>stats-vless>>>traffic>>>downlink"],
+        "xray api stats active inbound downlink after first response",
+    );
+    assert_eq!(parse_xray_stat_value(&inbound_transport_downlink.stdout), 6);
+    let alternate_outbound_downlink = harness.run_xray_api(
+        &bins,
+        "stats",
+        &["-name", "outbound>>>alt-direct>>>traffic>>>downlink"],
+        "xray api stats active selected outbound downlink after first response",
+    );
+    assert_eq!(
+        parse_xray_stat_value(&alternate_outbound_downlink.stdout),
+        4
+    );
+    client.write_all(b"more").expect("second payload");
+    observed_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("target receives second payload while relay is active");
+    let stats_active_more = harness.run_xray_api(
+        &bins,
+        "stats",
+        &["-name", counter],
+        "xray api stats active counter after continued payload",
+    );
+    assert!(
+        stats_active_more.status.success(),
+        "{}",
+        stats_active_more.stderr
+    );
+    assert_eq!(parse_xray_stat_value(&stats_active_more.stdout), 8);
+    let alternate_outbound_uplink_more = harness.run_xray_api(
+        &bins,
+        "stats",
+        &["-name", "outbound>>>alt-direct>>>traffic>>>uplink"],
+        "xray api stats selected alternate outbound uplink continued",
+    );
+    assert_eq!(
+        parse_xray_stat_value(&alternate_outbound_uplink_more.stdout),
+        8
+    );
+    let inbound_transport_uplink_more = harness.run_xray_api(
+        &bins,
+        "stats",
+        &["-name", "inbound>>>stats-vless>>>traffic>>>uplink"],
+        "xray api stats inbound transport uplink continued",
+    );
+    assert!(
+        parse_xray_stat_value(&inbound_transport_uplink_more.stdout)
+            > parse_xray_stat_value(&inbound_transport_uplink.stdout)
+    );
+    continue_tx.send(()).expect("release second response");
+    client.read_exact(&mut response).expect("second response");
+    assert_eq!(&response, b"next");
+    let inbound_transport_downlink_more = harness.run_xray_api(
+        &bins,
+        "stats",
+        &["-name", "inbound>>>stats-vless>>>traffic>>>downlink"],
+        "xray api stats active inbound downlink after second response",
+    );
+    assert_eq!(
+        parse_xray_stat_value(&inbound_transport_downlink_more.stdout),
+        10
+    );
 
     let reset = harness.run_xray_api(
         &bins,
         "stats",
         &["-name", counter, "-reset"],
-        "xray api stats reset",
+        "xray api stats reset while active",
     );
     assert!(reset.status.success(), "{}", reset.stderr);
-
+    assert_eq!(parse_xray_stat_value(&reset.stdout), 8);
     let after_reset = harness.run_xray_api(
         &bins,
         "stats",
         &["-name", counter],
-        "xray api stats after reset",
+        "xray api stats after active reset",
     );
     assert!(after_reset.status.success(), "{}", after_reset.stderr);
+    assert_eq!(parse_xray_stat_value(&after_reset.stdout), 0);
+
+    client.write_all(b"last").expect("post-reset payload");
+    observed_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("target receives post-reset payload while active");
+    let after_reset_traffic = harness.run_xray_api(
+        &bins,
+        "stats",
+        &["-name", counter],
+        "xray api stats after post-reset traffic",
+    );
+    assert!(
+        after_reset_traffic.status.success(),
+        "{}",
+        after_reset_traffic.stderr
+    );
+    assert_eq!(parse_xray_stat_value(&after_reset_traffic.stdout), 4);
+    continue_tx.send(()).expect("release third response");
+    client.read_exact(&mut response).expect("third response");
+    assert_eq!(&response, b"done");
+    drop(client);
+    accept.join().expect("target thread");
+    drop(official_client);
+}
+
+fn parse_xray_stat_value(output: &str) -> i64 {
+    serde_json::from_str::<serde_json::Value>(output)
+        .expect("xray stats JSON")
+        .pointer("/stat/value")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0)
 }
 
 #[test]

@@ -103,7 +103,7 @@ pub fn default_outbound_tag(config: &XrayConfig) -> String {
                 .is_some_and(|protocol| protocol.eq_ignore_ascii_case("freedom"))
         })
         .and_then(|outbound| outbound.tag.clone())
-        .unwrap_or_else(|| "direct".to_string())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

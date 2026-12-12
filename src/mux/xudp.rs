@@ -49,7 +49,7 @@ struct XudpAssociation {
     uplink_tx: Mutex<mpsc::Sender<UdpPacket>>,
     downlink_tx: Mutex<mpsc::Sender<(VlessDestination, Bytes)>>,
     tasks: StdMutex<XudpTaskHandles>,
-    stats: Option<StatsSession>,
+    stats: StdMutex<Option<StatsSession>>,
     healthy: AtomicBool,
     activity_window: AtomicBool,
     idle_timeout: StdMutex<Duration>,
@@ -214,7 +214,7 @@ impl XudpManager {
                         response: None,
                         idle: None,
                     }),
-                    stats: route_env.stats.clone(),
+                    stats: StdMutex::new(route_env.stats.clone()),
                     healthy: AtomicBool::new(true),
                     activity_window: AtomicBool::new(false),
                     idle_timeout: StdMutex::new(route_env.udp_idle_timeout),
@@ -573,6 +573,12 @@ impl XudpManager {
         route_env: &MuxRouteEnv,
     ) -> std::io::Result<()> {
         let outbound = RoutedUdpAssociation::connect(destination, Some(route_env)).await?;
+        if let Some(stats) = outbound.stats_session() {
+            *association
+                .stats
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(stats);
+        }
         let spawn_downlink = outbound.has_downlink();
         let idle_timeout = outbound.idle_timeout(route_env.udp_idle_timeout);
         if let Ok(mut timeout) = association.idle_timeout.lock() {
@@ -638,11 +644,20 @@ impl XudpManager {
         if !owns_association {
             return false;
         }
+        let payload_len = packet.len() as u64;
         permit.send(UdpPacket {
             destination: destination.cloned(),
             payload: packet,
         });
         association.activity_window.store(true, Ordering::Release);
+        if let Some(stats) = association
+            .stats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            stats.record_user_uplink(payload_len);
+        }
         true
     }
 
@@ -742,8 +757,13 @@ fn start_association_workers(
                     uplink_association
                         .activity_window
                         .store(true, Ordering::Release);
-                    if let Some(stats) = uplink_association.stats.as_ref() {
-                        stats.record_uplink(packet.payload.len() as u64);
+                    if let Some(stats) = uplink_association
+                        .stats
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .as_ref()
+                    {
+                        stats.record_outbound_uplink(packet.payload.len() as u64);
                     }
                 }
                 Err(err) => {
@@ -782,6 +802,14 @@ fn start_association_workers(
                     continue;
                 }
             };
+            if let Some(stats) = response_association
+                .stats
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+            {
+                stats.record_user_downlink(payload.len() as u64);
+            }
             match attached.tx.try_send(mux_xudp_response_actions(
                 response_association.global_id,
                 attached.owner_id,
@@ -791,9 +819,6 @@ fn start_association_workers(
                     response_association
                         .activity_window
                         .store(true, Ordering::Release);
-                    if let Some(stats) = response_association.stats.as_ref() {
-                        stats.record_downlink(payload.len() as u64);
-                    }
                 }
                 Err(err) => warn!(
                     global_id = ?response_association.global_id,
@@ -841,6 +866,14 @@ async fn ensure_downlink_task(association: &Arc<XudpAssociation>) {
                     association_health
                         .activity_window
                         .store(true, Ordering::Release);
+                    if let Some(stats) = association_health
+                        .stats
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .as_ref()
+                    {
+                        stats.record_outbound_downlink(payload.len() as u64);
+                    }
                     if downlink_tx.send((destination, payload)).await.is_err() {
                         association_health.healthy.store(false, Ordering::Release);
                         break;

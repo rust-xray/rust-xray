@@ -15,6 +15,31 @@ use crate::vless::{build_proxy_protocol_v1, build_proxy_protocol_v2, validate_fa
 const FALLBACK_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const FALLBACK_COPY_BUFFER_SIZE: usize = 8192;
 
+pub(crate) trait FallbackStream: AsyncRead + AsyncWrite + Unpin + Send {
+    fn peer_addr(&self) -> std::io::Result<std::net::SocketAddr>;
+    fn local_addr(&self) -> std::io::Result<std::net::SocketAddr>;
+}
+
+impl FallbackStream for TcpStream {
+    fn peer_addr(&self) -> std::io::Result<std::net::SocketAddr> {
+        TcpStream::peer_addr(self)
+    }
+
+    fn local_addr(&self) -> std::io::Result<std::net::SocketAddr> {
+        TcpStream::local_addr(self)
+    }
+}
+
+impl FallbackStream for crate::stats::StatsIo<TcpStream> {
+    fn peer_addr(&self) -> std::io::Result<std::net::SocketAddr> {
+        (**self).peer_addr()
+    }
+
+    fn local_addr(&self) -> std::io::Result<std::net::SocketAddr> {
+        (**self).local_addr()
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct FallbackRelayOptions {
     xver: u8,
@@ -79,8 +104,8 @@ pub async fn relay_fallback_with_xver(
     .await
 }
 
-pub(crate) async fn relay_fallback_with_options(
-    mut client: TcpStream,
+pub(crate) async fn relay_fallback_with_options<C: FallbackStream>(
+    mut client: C,
     dest_addr: &str,
     initial_client_bytes: &[u8],
     options: FallbackRelayOptions,
@@ -183,8 +208,8 @@ struct RelayOutcome {
     error: Option<std::io::Error>,
 }
 
-async fn relay_bidirectional_unlimited(
-    client: &mut TcpStream,
+async fn relay_bidirectional_unlimited<C: FallbackStream>(
+    client: &mut C,
     dest: &mut TcpStream,
     dest_addr: &str,
     xver: u8,
@@ -226,14 +251,14 @@ async fn relay_bidirectional_unlimited(
     }
 }
 
-async fn relay_bidirectional_limited(
-    client: TcpStream,
+async fn relay_bidirectional_limited<C: FallbackStream>(
+    client: C,
     dest: TcpStream,
     dest_addr: &str,
     options: FallbackRelayOptions,
     initial_client_bytes: &[u8],
 ) -> RelayOutcome {
-    let (mut client_read, mut client_write) = client.into_split();
+    let (mut client_read, mut client_write) = tokio::io::split(client);
     let (mut dest_read, mut dest_write) = dest.into_split();
     let mut client_to_dest = 0_u64;
     let mut dest_to_client = 0_u64;
@@ -356,18 +381,18 @@ async fn write_all_counted<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-struct WriteCountingStream<'a> {
-    inner: &'a mut TcpStream,
+struct WriteCountingStream<'a, T> {
+    inner: &'a mut T,
     written: u64,
 }
 
-impl<'a> WriteCountingStream<'a> {
-    fn new(inner: &'a mut TcpStream) -> Self {
+impl<'a, T> WriteCountingStream<'a, T> {
+    fn new(inner: &'a mut T) -> Self {
         Self { inner, written: 0 }
     }
 }
 
-impl AsyncRead for WriteCountingStream<'_> {
+impl<T: AsyncRead + Unpin> AsyncRead for WriteCountingStream<'_, T> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -377,7 +402,7 @@ impl AsyncRead for WriteCountingStream<'_> {
     }
 }
 
-impl AsyncWrite for WriteCountingStream<'_> {
+impl<T: AsyncWrite + Unpin> AsyncWrite for WriteCountingStream<'_, T> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,

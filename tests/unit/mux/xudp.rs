@@ -69,6 +69,25 @@ fn freedom_router() -> Arc<RuntimeRouter> {
     .expect("router")
 }
 
+fn freedom_router_named(tag: &str) -> Arc<RuntimeRouter> {
+    let outbound = RuntimeOutboundManager::new();
+    outbound
+        .register_startup_outbound(&OutboundObject {
+            tag: Some(tag.to_string()),
+            protocol: Some("freedom".to_string()),
+            extra: Default::default(),
+        })
+        .expect("freedom outbound");
+    RuntimeRouter::new(
+        None,
+        outbound,
+        Arc::new(DnsEngine::with_mux_defaults()),
+        false,
+        None,
+    )
+    .expect("router")
+}
+
 fn freedom_router_with_user_level(user_level: u32) -> Arc<RuntimeRouter> {
     let outbound = RuntimeOutboundManager::new();
     outbound
@@ -935,24 +954,24 @@ async fn xudp_multiple_downstream_datagrams_emit_multiple_keep_frames() {
 }
 
 #[tokio::test]
-async fn xudp_stats_count_payload_once_in_each_direction() {
+async fn xudp_child_stats_count_payload_at_child_and_outbound_boundaries() {
     let registry = Arc::new(StatsRegistry::new());
     let stats = StatsSession::new(
         Arc::clone(&registry),
         StatsPolicy {
-            user_uplink: false,
-            user_downlink: false,
+            user_uplink: true,
+            user_downlink: true,
             user_online: false,
-            inbound_uplink: true,
-            inbound_downlink: true,
-            outbound_uplink: false,
-            outbound_downlink: false,
+            inbound_uplink: false,
+            inbound_downlink: false,
+            outbound_uplink: true,
+            outbound_downlink: true,
         },
         None,
         "vless-in".to_string(),
         "direct".to_string(),
-        None,
-        None,
+        Some("xudp@example.test".to_string()),
+        Some(0),
         None,
     );
     let manager = short_expiry_manager();
@@ -979,18 +998,142 @@ async fn xudp_stats_count_payload_once_in_each_direction() {
         .expect("response timeout")
         .expect("response");
 
-    assert_eq!(
-        registry
-            .get("inbound>>>vless-in>>>traffic>>>uplink", false)
-            .expect("uplink stat"),
-        payload.len() as i64
+    for name in [
+        "user>>>xudp@example.test>>>traffic>>>uplink",
+        "user>>>xudp@example.test>>>traffic>>>downlink",
+        "outbound>>>direct>>>traffic>>>uplink",
+        "outbound>>>direct>>>traffic>>>downlink",
+    ] {
+        assert_eq!(
+            registry.get(name, false).expect("traffic stat"),
+            payload.len() as i64,
+            "{name}"
+        );
+    }
+    assert!(registry.query("inbound>>>", false).is_empty());
+}
+
+#[tokio::test]
+async fn xudp_reattachment_keeps_global_association_accounting_owner_and_route() {
+    let registry = Arc::new(StatsRegistry::new());
+    let policy = StatsPolicy {
+        user_uplink: true,
+        user_downlink: true,
+        user_online: false,
+        inbound_uplink: false,
+        inbound_downlink: false,
+        outbound_uplink: true,
+        outbound_downlink: true,
+    };
+    let owner_a = StatsSession::new(
+        Arc::clone(&registry),
+        policy,
+        None,
+        "vless-a".to_string(),
+        "direct".to_string(),
+        Some("owner-a@example.test".to_string()),
+        Some(0),
+        None,
     );
-    assert_eq!(
-        registry
-            .get("inbound>>>vless-in>>>traffic>>>downlink", false)
-            .expect("downlink stat"),
-        payload.len() as i64
+    let owner_b = StatsSession::new(
+        Arc::clone(&registry),
+        policy,
+        None,
+        "vless-b".to_string(),
+        "unused-default".to_string(),
+        Some("owner-b@example.test".to_string()),
+        Some(0),
+        None,
     );
+    let manager = short_expiry_manager();
+    let mut route_a = test_route_env(freedom_router(), Arc::clone(&manager), false);
+    route_a.stats = Some(owner_a);
+    let mut route_b = test_route_env(
+        freedom_router_named("alternate"),
+        Arc::clone(&manager),
+        false,
+    );
+    route_b.stats = Some(owner_b);
+    let destination = bind_echo_udp().await;
+    let target = VlessDestination::Ip(destination.ip(), destination.port());
+    let global_id = [77, 77, 77, 77, 77, 77, 77, 77];
+    let before = Bytes::from_static(b"before-reattach");
+    let after = Bytes::from_static(b"after-reattach");
+    let current = Bytes::from_static(b"current-owner-only");
+
+    let (tx_a, mut rx_a) = mpsc::channel(16);
+    manager
+        .handle_new_with_owner(
+            global_id,
+            1,
+            101,
+            target.clone(),
+            before.clone(),
+            &route_a,
+            tx_a,
+        )
+        .await
+        .expect("initial association");
+    tokio::time::timeout(Duration::from_secs(1), rx_a.recv())
+        .await
+        .expect("initial response timeout")
+        .expect("initial response");
+
+    manager.detach_owned(global_id, 101).await;
+    assert_eq!(
+        manager.status_of(global_id).await,
+        Some(XudpStatus::Expiring)
+    );
+
+    let (tx_b, mut rx_b) = mpsc::channel(16);
+    manager
+        .handle_new_with_owner(global_id, 2, 202, target, after.clone(), &route_b, tx_b)
+        .await
+        .expect("reattach existing association");
+    tokio::time::timeout(Duration::from_secs(1), rx_b.recv())
+        .await
+        .expect("reattach response timeout")
+        .expect("reattach response");
+
+    // The old parent no longer owns this GlobalID. Its queued Keep cannot send
+    // traffic or move accounting to a replacement parent.
+    manager
+        .handle_keep_owned(
+            1,
+            global_id,
+            101,
+            None,
+            Bytes::from_static(b"stale-old-parent"),
+        )
+        .await
+        .expect("stale old-parent event is isolated");
+    manager
+        .handle_keep_owned(2, global_id, 202, None, current.clone())
+        .await
+        .expect("current parent packet");
+    tokio::time::timeout(Duration::from_secs(1), rx_b.recv())
+        .await
+        .expect("current response timeout")
+        .expect("current response");
+
+    let total = (before.len() + after.len() + current.len()) as i64;
+    for (name, value) in [
+        ("user>>>owner-a@example.test>>>traffic>>>uplink", total),
+        ("user>>>owner-a@example.test>>>traffic>>>downlink", total),
+        ("outbound>>>direct>>>traffic>>>uplink", total),
+        ("outbound>>>direct>>>traffic>>>downlink", total),
+    ] {
+        assert_eq!(registry.get(name, false), Ok(value), "{name}");
+    }
+    assert!(registry
+        .query("user>>>owner-b@example.test", false)
+        .is_empty());
+    assert!(registry.query("outbound>>>alternate", false).is_empty());
+
+    manager.detach_owned(global_id, 202).await;
+    manager.force_expired_for_test(global_id).await;
+    manager.remove_expired_candidate_for_test(global_id).await;
+    assert_eq!(manager.association_count().await, 0);
 }
 
 #[tokio::test]

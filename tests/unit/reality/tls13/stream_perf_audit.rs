@@ -194,6 +194,7 @@ fn perf_audit_flush_drains_pending_without_duplicate_payload_copy() {
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         ),
         direct_relay: writer_direct,
+        inbound_stats: None,
     };
     let waker = noop_waker();
     let mut cx = Context::from_waker(&waker);

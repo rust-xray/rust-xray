@@ -38,6 +38,7 @@ fn data_frame(id: u16, payload: &'static [u8]) -> MuxFrame {
 
 fn install_duplex_child(active: &mut MuxTcpSubstreams, mux_id: u16, stream: DuplexStream) -> u64 {
     let stream: RoutedProxyStream = Box::new(stream);
+    let stream = crate::stats::StatsIo::new(stream, None, crate::stats::StatsIoKind::OutboundRelay);
     let (reader, writer) = tokio::io::split(stream);
     let generation = active.next_generation();
     let activity = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -47,6 +48,7 @@ fn install_duplex_child(active: &mut MuxTcpSubstreams, mux_id: u16, stream: Dupl
         reader,
         active.downlink_tx.clone(),
         Arc::clone(&activity),
+        None,
     );
     active.streams.insert(
         mux_id,
@@ -56,6 +58,7 @@ fn install_duplex_child(active: &mut MuxTcpSubstreams, mux_id: u16, stream: Dupl
             reader_task,
             idle_task: None,
             activity,
+            stats: None,
         },
     );
     generation
@@ -140,6 +143,7 @@ fn failed_initial_payload_write_returns_end_without_registering_child() {
             48,
             Box::new(stream),
             Bytes::from_static(b"initial"),
+            None,
             None,
         )
         .await;
@@ -235,6 +239,7 @@ fn tcp_downlink_queue_applies_backpressure_without_losing_chunks() {
             reader,
             downlink_tx,
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            None,
         );
 
         tokio::time::timeout(Duration::from_secs(1), async {
@@ -278,6 +283,7 @@ fn outbound_read_error_emits_terminal_event_for_child_cleanup() {
             FailingReader,
             downlink_tx,
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            None,
         );
         reader_task.await.expect("reader task joins");
 
@@ -286,6 +292,91 @@ fn outbound_read_error_emits_terminal_event_for_child_cleanup() {
             (46, 7, TcpDownlinkEvent::Error)
         );
     });
+}
+
+#[tokio::test]
+async fn mux_tcp_child_accounts_selected_outbound_and_user_while_parent_is_open() {
+    let registry = Arc::new(crate::stats::StatsRegistry::new());
+    let stats = crate::stats::StatsSession::new(
+        Arc::clone(&registry),
+        crate::stats::StatsPolicy {
+            user_uplink: true,
+            user_downlink: true,
+            outbound_uplink: true,
+            outbound_downlink: true,
+            ..crate::stats::StatsPolicy::disabled()
+        },
+        None,
+        "mux-in".into(),
+        "default-out".into(),
+        Some("mux@example.com".into()),
+        None,
+        None,
+    )
+    .with_outbound_tag("child-route");
+    let (downlink_tx, mut downlink_rx) = MuxTcpSubstreams::downlink_channel();
+    let mut active = MuxTcpSubstreams::new(downlink_tx);
+    let (stream, mut target) = tokio::io::duplex(128);
+    let actions = open_tcp_child(
+        &mut active,
+        53,
+        Box::new(stream),
+        Bytes::from_static(b"init"),
+        None,
+        Some(stats),
+    )
+    .await;
+    assert!(actions.frames.is_empty());
+    let mut initial = [0; 4];
+    target
+        .read_exact(&mut initial)
+        .await
+        .expect("initial child payload");
+    assert_eq!(
+        registry.get("user>>>mux@example.com>>>traffic>>>uplink", false),
+        Ok(4)
+    );
+    assert_eq!(
+        registry.get("outbound>>>child-route>>>traffic>>>uplink", false),
+        Ok(4)
+    );
+    assert_eq!(
+        registry.get("outbound>>>default-out>>>traffic>>>uplink", false),
+        Ok(0)
+    );
+
+    target.write_all(b"down").await.expect("child downlink");
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), downlink_rx.recv())
+            .await
+            .expect("downlink event")
+            .expect("event")
+            .2,
+        TcpDownlinkEvent::Data(Bytes::from_static(b"down"))
+    );
+    assert_eq!(
+        registry.get("user>>>mux@example.com>>>traffic>>>downlink", false),
+        Ok(4)
+    );
+    assert_eq!(
+        registry.get("outbound>>>child-route>>>traffic>>>downlink", false),
+        Ok(4)
+    );
+
+    let actions = handle_mux_tcp_command(&mut active, data_frame(53, b"up"), None)
+        .await
+        .expect("mux child uplink");
+    assert!(actions.frames.is_empty());
+    let mut uplink = [0; 2];
+    target.read_exact(&mut uplink).await.expect("child uplink");
+    assert_eq!(
+        registry.get("user>>>mux@example.com>>>traffic>>>uplink", false),
+        Ok(6)
+    );
+    assert_eq!(
+        registry.get("outbound>>>child-route>>>traffic>>>uplink", false),
+        Ok(6)
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -299,6 +390,7 @@ async fn mux_tcp_child_uses_resolved_freedom_idle_timeout() {
         Box::new(stream),
         Bytes::new(),
         Some(Duration::from_millis(5)),
+        None,
     )
     .await;
     assert!(actions.frames.is_empty());

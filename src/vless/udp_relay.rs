@@ -151,13 +151,22 @@ where
                 while let Some(packet) = decoder.next_packet()? {
                     activity.store(true, Ordering::Relaxed);
                     if let Some(stats) = stats {
-                        stats.record_uplink(packet.len() as u64);
+                        // User uplink is measured when the decoded packet is
+                        // consumed from the dispatcher link. Outbound system
+                        // stats advance only after a successful datagram send.
+                        stats.record_user_uplink(packet.len() as u64);
                     }
                     if !blackhole {
                         if let Some(association) = &vless {
                             association.send(&packet).await?;
+                            if let Some(stats) = stats {
+                                stats.record_outbound_uplink(packet.len() as u64);
+                            }
                         } else if let (Some(socket), Some(addr)) = (&udp, target) {
                             socket.send_to(&packet, addr).await?;
+                            if let Some(stats) = stats {
+                                stats.record_outbound_uplink(packet.len() as u64);
+                            }
                             debug!(packet_len = packet.len(), %addr, "VLESS UDP uplink datagram sent");
                         }
                     }
@@ -199,7 +208,11 @@ where
 
                 activity.store(true, Ordering::Relaxed);
                 if let Some(stats) = stats {
-                    stats.record_downlink(payload.len() as u64);
+                    // The outbound datagram was successfully read; Xray's
+                    // outbound connection wrapper counts it even if writing
+                    // the response toward the client later fails.
+                    stats.record_outbound_downlink(payload.len() as u64);
+                    stats.record_user_downlink(payload.len() as u64);
                 }
                 let framed = encode_vless_udp_packet(payload)?;
                 writer.write_all(&framed).await?;

@@ -349,6 +349,7 @@ async fn fake_udp_server_returns_response() {
         },
         DnsEngineOptions {
             mux_udp_dns_timeout: Duration::from_secs(2),
+            mux_dns_upstream_mode: MuxDnsUpstreamMode::DestinationOnly,
             max_retries: 0,
             mux_udp_dns_max_retries: 0,
             ..DnsEngineOptions::for_test()
@@ -522,6 +523,7 @@ async fn concurrent_identical_queries_deduplicate_upstream() {
         },
         DnsEngineOptions {
             mux_udp_dns_timeout: Duration::from_secs(2),
+            mux_dns_upstream_mode: MuxDnsUpstreamMode::DestinationOnly,
             max_retries: 0,
             mux_udp_dns_max_retries: 0,
             cache_enabled: false,
@@ -927,6 +929,7 @@ async fn inflight_new_query_after_leader_cancel_becomes_leader() {
         DnsEngineOptions {
             default_timeout: Duration::from_secs(2),
             mux_udp_dns_timeout: Duration::from_secs(2),
+            mux_dns_upstream_mode: MuxDnsUpstreamMode::DestinationOnly,
             max_retries: 0,
             mux_udp_dns_max_retries: 0,
             cache_enabled: false,

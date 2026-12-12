@@ -48,7 +48,23 @@ struct MuxUdpSession {
     activity_window: AtomicBool,
     response_events: MuxOutTx,
     task_aborts: Weak<StdMutex<HashMap<u64, Vec<tokio::task::AbortHandle>>>>,
-    stats: Option<StatsSession>,
+    stats: StdMutex<Option<StatsSession>>,
+}
+
+impl MuxUdpSession {
+    fn stats(&self) -> Option<StatsSession> {
+        self.stats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set_stats(&self, stats: Option<StatsSession>) {
+        *self
+            .stats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = stats;
+    }
 }
 
 struct SessionTaskHandles {
@@ -153,7 +169,7 @@ impl MuxUdpSessionManager {
             activity_window: AtomicBool::new(false),
             response_events: udp_tx.clone(),
             task_aborts: Arc::downgrade(&self.task_aborts),
-            stats: route_env.and_then(|env| env.stats.clone()),
+            stats: StdMutex::new(route_env.and_then(|env| env.stats.clone())),
         });
         self.sessions
             .lock()
@@ -338,6 +354,9 @@ async fn initialize_udp_session(
         }
     };
     let has_downlink = outbound.has_downlink();
+    if let Some(stats) = outbound.stats_session() {
+        session.set_stats(Some(stats));
+    }
     session.set_idle_timeout(outbound.idle_timeout(session.idle_timeout()));
     {
         let mut status = session.status.lock().await;
@@ -360,6 +379,11 @@ async fn forward_packet(
 ) -> bool {
     let payload_len = packet.len();
     let tx = session.uplink_tx.lock().await.clone();
+    if let Some(stats) = session.stats() {
+        // Xray's dispatcher reader counts bytes when they are handed to the
+        // child writer, even if the child has already stopped accepting them.
+        stats.record_user_uplink(payload_len as u64);
+    }
     if tx
         .send(UdpPacket {
             destination: destination.cloned(),
@@ -371,9 +395,6 @@ async fn forward_packet(
         return false;
     }
     session.record_activity();
-    if let Some(stats) = session.stats.as_ref() {
-        stats.record_uplink(payload_len as u64);
-    }
     true
 }
 
@@ -416,7 +437,12 @@ fn start_session_workers(
                 .send_to(packet.destination.as_ref(), &packet.payload)
                 .await
             {
-                Ok(()) => uplink_session.record_activity(),
+                Ok(()) => {
+                    uplink_session.record_activity();
+                    if let Some(stats) = uplink_session.stats() {
+                        stats.record_outbound_uplink(packet.payload.len() as u64);
+                    }
+                }
                 Err(err) => {
                     warn!(
                         mux_id = uplink_session.mux_id,
@@ -459,9 +485,6 @@ fn start_session_workers(
             {
                 Ok(()) => {
                     response_session.record_activity();
-                    if let Some(stats) = response_session.stats.as_ref() {
-                        stats.record_downlink(payload.len() as u64);
-                    }
                 }
                 Err(err) => {
                     warn!(
@@ -544,6 +567,10 @@ async fn ensure_downlink_task(session: &Arc<MuxUdpSession>) {
                 Ok(Some((len, destination))) => {
                     let payload = recv_buf.split_to(len).freeze();
                     status.record_activity();
+                    if let Some(stats) = status.stats() {
+                        stats.record_outbound_downlink(payload.len() as u64);
+                        stats.record_user_downlink(payload.len() as u64);
+                    }
                     if downlink_tx.send((destination, payload)).await.is_err() {
                         break;
                     }

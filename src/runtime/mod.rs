@@ -40,6 +40,7 @@ use crate::observatory::{
 };
 use crate::outbound::runtime::OutboundConnectRuntime;
 use crate::stats::StatsRegistry;
+use crate::stats::StatsState;
 use crate::vless::reverse::{ReverseRegistry, ReverseRegistryConfig};
 
 /// Shared HandlerService runtime (inbound + outbound managers + routing).
@@ -53,6 +54,7 @@ pub struct HandlerRuntime {
     pub observatory: Option<ActiveObservatory>,
     pub standard_observatory: Option<Arc<RuntimeObservatory>>,
     pub burst_observatory: Option<Arc<RuntimeBurstObservatory>>,
+    pub stats: StatsState,
 }
 
 impl HandlerRuntime {
@@ -96,6 +98,10 @@ impl HandlerRuntime {
         if let Some(observatory) = self.burst_observatory.as_ref() {
             observatory.shutdown().await;
         }
+    }
+
+    pub fn register_outbound_stats(&self, tag: &str) {
+        self.stats.register_outbound_tag(tag);
     }
 
     /// Build a handler runtime for Standard Observatory + routing integration tests.
@@ -349,6 +355,11 @@ fn assemble_handler_runtime(
     enable_routing_stats: bool,
     observatories: ObservatoryRuntimeParts,
 ) -> Result<HandlerRuntime, crate::routing::RouteError> {
+    let stats = StatsState::from_xray_config_with_registry(
+        &xray,
+        Arc::clone(&stats_registry),
+        api_dokodemo_tag.clone().unwrap_or_default(),
+    );
     let health = observatories
         .active
         .as_ref()
@@ -374,6 +385,7 @@ fn assemble_handler_runtime(
         observatory: observatories.active,
         standard_observatory: observatories.standard,
         burst_observatory: observatories.burst,
+        stats,
     })
 }
 

@@ -31,7 +31,7 @@ use crate::runtime::{
     encode_inbound_handler_config, HandlerRuntime, LogicalInboundAuthError, LogicalInboundAuthSet,
     VlessInboundAuthContext,
 };
-use crate::stats::{StatsRegistry, StatsState};
+use crate::stats::{StatsIo, StatsIoKind, StatsRegistry, StatsState};
 use crate::tls::{read_client_hello_record, PrefixedStream, TlsClientHelloRecord};
 use crate::tunnel::start_tunnel_inbound;
 use crate::vless::encryption::{
@@ -119,12 +119,17 @@ pub(crate) fn build_inbound_auth_context(
         ));
         auth_set.register(manager)?;
         if stats_enabled {
+            let stats_inbound_tag = if inbound.tag.as_deref().is_some_and(|tag| !tag.is_empty()) {
+                tag.clone()
+            } else {
+                String::new()
+            };
             stats_by_tag.insert(
                 tag.clone(),
                 Arc::new(StatsState::from_xray_config_with_registry(
                     xray,
                     Arc::clone(stats_registry),
-                    tag.clone(),
+                    stats_inbound_tag,
                 )),
             );
         }
@@ -189,25 +194,25 @@ impl PreambleReadStats {
     }
 }
 
-struct CountingTcpStream {
-    inner: TcpStream,
+struct CountingTcpStream<T> {
+    inner: T,
     stats: PreambleReadStats,
 }
 
-impl CountingTcpStream {
-    fn new(inner: TcpStream) -> Self {
+impl<T> CountingTcpStream<T> {
+    fn new(inner: T) -> Self {
         Self {
             inner,
             stats: PreambleReadStats::new(),
         }
     }
 
-    fn into_inner(self) -> (TcpStream, PreambleReadStats) {
+    fn into_inner(self) -> (T, PreambleReadStats) {
         (self.inner, self.stats)
     }
 }
 
-impl AsyncRead for CountingTcpStream {
+impl<T: AsyncRead + Unpin> AsyncRead for CountingTcpStream<T> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -262,14 +267,18 @@ async fn relay_vless_fallback_with_log(
     hello: Option<&ClientHelloPayload>,
     reason: &str,
 ) -> std::io::Result<()> {
-    let stats = config
+    let inbound_stats = config
         .auth
-        .auth_set()
-        .tags()
-        .first()
-        .and_then(|tag| config.auth.stats_for(tag))
+        .stats_for(config.inbound_tag_label())
         .as_ref()
         .and_then(|state| state.session(None, None, None));
+    if let Some(stats) = inbound_stats.as_ref() {
+        // Preamble inspection consumed these bytes before the connection
+        // reached the accounting wrapper. Count them once at the listener
+        // boundary, including when fallback selection or dialing later fails.
+        stats.record_inbound_uplink(initial_client_bytes.len() as u64);
+    }
+    let client = StatsIo::new(client, inbound_stats, StatsIoKind::InboundTransport);
     let ctx = build_fallback_context(hello, initial_client_bytes);
     let selection = resolve_fallback_selection(
         &config.inbound.fallbacks,
@@ -318,7 +327,7 @@ async fn relay_vless_fallback_with_log(
             config.inbound.reality.limit_fallback_upload,
             config.inbound.reality.limit_fallback_download,
         ),
-        stats.as_ref(),
+        None,
     )
     .await
     .map_err(|e| {
@@ -399,6 +408,12 @@ pub async fn handle_inbound_client(
     conn_started: Instant,
 ) -> std::io::Result<()> {
     if config.plain_vless {
+        let inbound_stats = config
+            .auth
+            .stats_for(config.inbound_tag_label())
+            .as_ref()
+            .and_then(|state| state.session(None, None, None));
+        let stream = StatsIo::new(stream, inbound_stats, StatsIoKind::InboundTransport);
         return handle_plain_vless_client(stream, config, conn_id, conn_started).await;
     }
 
@@ -534,6 +549,11 @@ async fn handle_tls_client(
                 .reality
                 .mldsa65_seed
                 .map(crate::reality::Mldsa65Seed::from_bytes);
+            let inbound_stats = config
+                .auth
+                .stats_for(config.inbound_tag_label())
+                .as_ref()
+                .and_then(|state| state.session(None, None, peer.map(|peer| peer.ip())));
             if let Err(err) = handle_accepted_reality_client_traced(
                 stream,
                 record,
@@ -550,6 +570,7 @@ async fn handle_tls_client(
                 socket_meta,
                 config.router.clone(),
                 config.encryption_server.clone(),
+                inbound_stats,
             )
             .await
             {
@@ -600,7 +621,7 @@ async fn handle_tls_client(
 }
 
 async fn handle_plain_vless_client(
-    stream: TcpStream,
+    stream: StatsIo<TcpStream>,
     config: Arc<InboundListenerConfig>,
     _conn_id: u64,
     _conn_started: Instant,

@@ -206,7 +206,7 @@ where
         copy_bidirectional(&mut inbound, outbound).await?;
 
     if let Some(stats) = stats {
-        stats.record_relay(inbound_to_outbound, outbound_to_inbound);
+        stats.record_data_relay(inbound_to_outbound, outbound_to_inbound);
     }
 
     debug!(

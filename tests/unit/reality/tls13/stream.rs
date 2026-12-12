@@ -19,8 +19,12 @@ use super::*;
 
 use crate::reality::tls13::stream::ClientFinishedReadError;
 
+use crate::stats::{
+    inbound_traffic_downlink, inbound_traffic_uplink, StatsPolicy, StatsRegistry, StatsSession,
+};
 use crate::vless::inbound::{read_vless_request, VlessRequestRead};
 use crate::vless::protocol::{build_vless_domain_address, build_vless_request_wire};
+use std::sync::Arc;
 
 struct TestOverflowAlertWriter<W>(W);
 
@@ -77,6 +81,79 @@ fn block_on<F: Future>(future: F) -> F::Output {
         .build()
         .expect("tokio runtime")
         .block_on(future)
+}
+
+#[test]
+fn reality_application_stream_counts_decrypted_bytes_at_the_tls_boundary() {
+    block_on(async {
+        let registry = Arc::new(StatsRegistry::new());
+        let stats = StatsSession::new(
+            Arc::clone(&registry),
+            StatsPolicy {
+                inbound_uplink: true,
+                inbound_downlink: true,
+                ..StatsPolicy::disabled()
+            },
+            None,
+            "reality-in".to_string(),
+            String::new(),
+            None,
+            None,
+            None,
+        );
+
+        let (mut client_io, server_io) = duplex(8192);
+        let (mut client_encryptor, server_decryptor) = client_to_server_keys();
+        let (server_encryptor, _client_decryptor) = server_to_client_keys();
+        let request_payload = b"client-payload";
+        let encrypted_request = client_encryptor
+            .encrypt_application_data(request_payload)
+            .expect("encrypted request");
+        client_io
+            .write_all(&encrypted_request)
+            .await
+            .expect("write TLS application record");
+
+        let server_stream =
+            RealityTls13ApplicationStream::new(server_io, server_decryptor, server_encryptor)
+                .with_inbound_stats(Some(stats));
+        let split = server_stream
+            .split_for_relay()
+            .expect("split accepted application stream");
+        let mut reader = split.reader;
+        let mut writer = split.writer;
+
+        let mut received = [0u8; 64];
+        let read = reader
+            .read(&mut received)
+            .await
+            .expect("read client payload");
+        assert_eq!(&received[..read], request_payload);
+        assert_eq!(
+            registry
+                .get(&inbound_traffic_uplink("reality-in"), false)
+                .expect("registered inbound uplink"),
+            request_payload.len() as i64,
+        );
+
+        writer
+            .write_all(b"server-reply")
+            .await
+            .expect("write server payload");
+        assert_eq!(
+            registry
+                .get(&inbound_traffic_downlink("reality-in"), false)
+                .expect("registered inbound downlink"),
+            b"server-reply".len() as i64,
+        );
+
+        let mut encrypted_reply = [0u8; 128];
+        let wire_read = client_io
+            .read(&mut encrypted_reply)
+            .await
+            .expect("read encrypted server record");
+        assert!(wire_read > b"server-reply".len());
+    });
 }
 
 async fn read_client_finished_io<S>(
@@ -1262,6 +1339,7 @@ where
         inner,
         write: Tls13ClientWriteState::new(write_encryptor, Arc::new(AtomicBool::new(false))),
         direct_relay: writer_direct,
+        inbound_stats: None,
     }
 }
 
