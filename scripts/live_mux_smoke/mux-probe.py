@@ -8,6 +8,7 @@ import struct
 import sys
 import threading
 import time
+import os
 
 
 def recv_exact(sock: socket.socket, size: int) -> bytes:
@@ -18,6 +19,19 @@ def recv_exact(sock: socket.socket, size: int) -> bytes:
             raise RuntimeError(f"peer closed after {len(chunks)} of {size} bytes")
         chunks.extend(chunk)
     return bytes(chunks)
+
+
+def wait_for_runtime_observation() -> None:
+    ready = os.environ.get("MUX_PROBE_READY_FILE")
+    release = os.environ.get("MUX_PROBE_RELEASE_FILE")
+    if not ready or not release:
+        return
+    open(ready, "w").close()
+    deadline = time.monotonic() + 15
+    while not os.path.exists(release) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    if not os.path.exists(release):
+        raise RuntimeError("runtime observation gate was not released")
 
 
 def read_socks_address(sock: socket.socket, atyp: int) -> bytes:
@@ -32,7 +46,8 @@ def read_socks_address(sock: socket.socket, atyp: int) -> bytes:
 
 
 class TcpTarget:
-    def __init__(self) -> None:
+    def __init__(self, read_timeout: float = 2) -> None:
+        self.read_timeout = read_timeout
         self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.listener.bind(("127.0.0.1", 0))
@@ -57,7 +72,7 @@ class TcpTarget:
                     continue
             if conn is None:
                 return
-            conn.settimeout(2)
+            conn.settimeout(self.read_timeout)
             self.accepted.set()
             while True:
                 data = conn.recv(65536)
@@ -84,10 +99,11 @@ class TcpTarget:
 
 
 class UdpTarget:
-    def __init__(self, marker: bytes) -> None:
+    def __init__(self, marker: bytes, host: str = "127.0.0.1") -> None:
         self.marker = marker
-        self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.socket.bind(("127.0.0.1", 0))
+        family = socket.AF_INET6 if ":" in host else socket.AF_INET
+        self.socket = socket.socket(family, socket.SOCK_DGRAM)
+        self.socket.bind((host, 0))
         self.socket.settimeout(0.1)
         self.port = self.socket.getsockname()[1]
         self.stop = threading.Event()
@@ -165,17 +181,22 @@ class SocksUdpAssociation:
         # an echoed datagram.
         self.udp.settimeout(12)
 
-    def exchange(self, target_port: int, payload: bytes) -> bytes:
-        packet = (
-            b"\x00\x00\x00\x01\x7f\x00\x00\x01"
-            + struct.pack("!H", target_port)
-            + payload
-        )
+    def exchange(self, target_port: int, payload: bytes, target_host: str = "127.0.0.1") -> bytes:
+        if ":" in target_host:
+            address = socket.inet_pton(socket.AF_INET6, target_host)
+            packet = b"\x00\x00\x00\x04" + address + struct.pack("!H", target_port) + payload
+        else:
+            address = socket.inet_pton(socket.AF_INET, target_host)
+            packet = b"\x00\x00\x00\x01" + address + struct.pack("!H", target_port) + payload
         self.udp.sendto(packet, self.relay)
         response, _ = self.udp.recvfrom(65535)
-        if len(response) < 10 or response[:3] != b"\x00\x00\x00" or response[3] != 1:
+        if len(response) < 4 or response[:3] != b"\x00\x00\x00" or response[3] not in (1, 3, 4):
             raise RuntimeError(f"invalid SOCKS UDP response envelope: {response[:16]!r}")
-        return response[10:]
+        payload_offset = {1: 10, 4: 22}.get(response[3])
+        if response[3] == 3:
+            payload_offset = 7 + response[4]
+        assert payload_offset is not None
+        return response[payload_offset:]
 
     def close(self) -> None:
         self.udp.close()
@@ -197,6 +218,7 @@ def run_tcp(proxy_port: int, barrier: threading.Barrier | None = None) -> None:
                 raise RuntimeError("TCP initial payload integrity failed")
         if not all(target.accepted.wait(5) for target in targets):
             raise RuntimeError("both TCP target substreams were not accepted")
+        wait_for_runtime_observation()
 
         clients[0].close()
         clients[0] = None  # type: ignore[assignment]
@@ -221,6 +243,37 @@ def run_tcp(proxy_port: int, barrier: threading.Barrier | None = None) -> None:
                 sock.close()
         for target in targets:
             target.finish()
+
+
+def run_single_tcp(proxy_port: int) -> None:
+    # packet-up's existing download GET receive timeout is 30 seconds; retain
+    # enough bounded target/client time to observe its normal EOF.
+    target = TcpTarget(read_timeout=40)
+    client: socket.socket | None = None
+    try:
+        client = socks_connect(proxy_port, target.port)
+        client.settimeout(45)
+        payload = b"xhttp-single-tcp-current-release-payload"
+        client.sendall(payload)
+        if recv_exact(client, len(payload)) != payload:
+            raise RuntimeError("ordinary TCP payload integrity failed")
+        if not target.accepted.wait(5):
+            raise RuntimeError("ordinary TCP target was not accepted")
+        wait_for_runtime_observation()
+        client.close()
+        client = None
+        eof_timeout = 40 if os.environ.get("SMOKE_XHTTP_MODE") == "packet-up" else 5
+        if not target.closed.wait(eof_timeout):
+            raise RuntimeError("ordinary TCP target did not observe logical EOF")
+        print(
+            "PASS ordinary_tcp payload_integrity=exact logical_eof=1 "
+            "selected_route_observation=1 cleanup=1"
+        )
+        print(f"TCP target port: {target.port}")
+    finally:
+        if client is not None:
+            client.close()
+        target.finish()
 
 
 def run_udp(
@@ -311,6 +364,26 @@ def run_udp(
             target.finish()
 
 
+def run_native_udp_ipv6(proxy_port: int) -> None:
+    target = UdpTarget(b"IPv6:", "::1")
+    association: SocksUdpAssociation | None = None
+    payloads = [b"v6", bytes(range(17)), bytes(range(255))]
+    try:
+        association = SocksUdpAssociation(proxy_port)
+        for payload in payloads:
+            if association.exchange(target.port, payload, "::1") != b"IPv6:" + payload:
+                raise RuntimeError("IPv6 Native UDP payload or datagram boundary mismatch")
+        print(
+            "PASS native_udp_ipv6 target=::1 datagrams=3 lengths=2,17,255 "
+            "payload_integrity=exact boundaries=exact cleanup=1"
+        )
+        print(f"IPv6 UDP target port: {target.port}; received lengths: {target.lengths}")
+    finally:
+        if association is not None:
+            association.close()
+        target.finish()
+
+
 def _capture_error(errors: list[BaseException], action) -> None:
     try:
         action()
@@ -343,14 +416,20 @@ def run_mixed(proxy_port: int) -> None:
 
 def main() -> int:
     if len(sys.argv) not in (3, 4):
-        print("usage: mux-probe.py tcp|udp|xudp|mixed SOCKS_PORT", file=sys.stderr)
+        print("usage: mux-probe.py tcp|single-tcp|udp|xudp|native-udp|native-udp-ipv6|mixed SOCKS_PORT", file=sys.stderr)
         return 2
     mode = sys.argv[1]
     proxy_port = int(sys.argv[2])
     if mode == "tcp":
         run_tcp(proxy_port)
+    elif mode == "single-tcp":
+        run_single_tcp(proxy_port)
     elif mode in ("udp", "xudp"):
         run_udp(proxy_port, packet_encoding=mode)
+    elif mode == "native-udp":
+        run_udp(proxy_port, packet_encoding="native")
+    elif mode == "native-udp-ipv6":
+        run_native_udp_ipv6(proxy_port)
     elif mode == "mixed":
         run_mixed(proxy_port)
     else:

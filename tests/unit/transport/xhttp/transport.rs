@@ -369,6 +369,25 @@ async fn packet_down_returns_unsupported_without_bridge() {
 }
 
 #[tokio::test]
+async fn stream_one_http1_chunked_upload_is_explicitly_unsupported() {
+    let settings = XHttpSettings {
+        path: "/xhttp".to_string(),
+        mode: Some("stream-one".to_string()),
+        ..XHttpSettings::default()
+    };
+    let response = run_request(
+        settings,
+        b"POST /xhttp HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ntest\r\n0\r\n\r\n",
+    )
+    .await;
+    assert!(
+        String::from_utf8_lossy(&response).starts_with("HTTP/1.1 501 Not Implemented"),
+        "{}",
+        String::from_utf8_lossy(&response)
+    );
+}
+
+#[tokio::test]
 async fn packet_up_http1_post_creates_session_and_returns_ok() {
     let settings = XHttpSettings {
         path: "/xhttp".to_string(),

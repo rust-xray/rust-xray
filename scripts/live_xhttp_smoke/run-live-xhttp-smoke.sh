@@ -16,8 +16,11 @@ XHTTP_REQUEST_PAYLOAD_FILE="${XHTTP_REQUEST_PAYLOAD_FILE:-}"
 XHTTP_EXPECT_RESPONSE_FILE="${XHTTP_EXPECT_RESPONSE_FILE:-}"
 XHTTP_WORK_DIR="${XHTTP_WORK_DIR:-${SMOKE_WORK_DIR:-/tmp/rust-xray-live-xhttp-smoke-$$}}"
 XHTTP_REPORT_PATH="${XHTTP_REPORT_PATH:-${XHTTP_WORK_DIR}/report.txt}"
+XHTTP_PROCESS_STATUS_PATH="${XHTTP_PROCESS_STATUS_PATH:-${XHTTP_WORK_DIR}/process-status.log}"
 XHTTP_SKIP_BUILD="${XHTTP_SKIP_BUILD:-${SMOKE_SKIP_BUILD:-0}}"
 XHTTP_MODE_TIMEOUT="${XHTTP_MODE_TIMEOUT:-${SMOKE_TIMEOUT:-90}}"
+XHTTP_ONLY_MODE="${XHTTP_ONLY_MODE:-all}"
+XHTTP_SERVER_MODE="${XHTTP_SERVER_MODE:-}"
 XHTTP_RUST_LOG="${XHTTP_RUST_LOG:-rust_xray::transport::xhttp=debug,rust_xray::xhttp::diagnostics=warn,rust_xray::xhttp::bridge=debug,rust_xray::app=debug,rust_xray::vless=debug,warn}"
 XHTTP_RUST_XRAY_BIN="${XHTTP_RUST_XRAY_BIN:-${SMOKE_RUST_XRAY_BIN:-${RUST_XRAY_BIN:-${REPO_ROOT}/target/release/rust-xray}}}"
 XHTTP_XRAY_BIN="${XHTTP_XRAY_BIN:-${SMOKE_XRAY_BIN:-${XRAY_BIN:-xray}}}"
@@ -120,18 +123,33 @@ set_mode_result() {
 
 stop_process() {
   local pid="${1:-}"
-  if [[ -n "${pid}" ]] && kill -0 "${pid}" >/dev/null 2>&1; then
-    kill "${pid}" >/dev/null 2>&1 || true
+  local name="${2:-child}"
+  local signal="none"
+  local wait_exit=0
+  if [[ -z "${pid}" ]]; then
+    return 0
+  fi
+  if kill -0 "${pid}" >/dev/null 2>&1; then
+    kill -TERM "${pid}" >/dev/null 2>&1 || true
+    signal="TERM"
     local waited=0
     while kill -0 "${pid}" >/dev/null 2>&1 && (( waited < 50 )); do
       sleep 0.1
       waited=$((waited + 1))
     done
     if kill -0 "${pid}" >/dev/null 2>&1; then
-      kill -9 "${pid}" >/dev/null 2>&1 || true
+      kill -KILL "${pid}" >/dev/null 2>&1 || true
+      signal="KILL"
     fi
-    wait "${pid}" 2>/dev/null || true
   fi
+  if wait "${pid}" 2>/dev/null; then
+    wait_exit=0
+  else
+    wait_exit=$?
+  fi
+  local status_line="process_cleanup: name=${name} pid=${pid} signal=${signal} wait_exit=${wait_exit}"
+  echo "${status_line}"
+  echo "${status_line}" >>"${XHTTP_PROCESS_STATUS_PATH}"
 }
 
 assert_tcp_port_available() {
@@ -166,8 +184,8 @@ wait_port() {
 }
 
 stop_stack() {
-  stop_process "${CLIENT_PID}"
-  stop_process "${SERVER_PID}"
+  stop_process "${CLIENT_PID}" "official Xray client"
+  stop_process "${SERVER_PID}" "rust-xray server"
   CLIENT_PID=""
   SERVER_PID=""
 }
@@ -241,6 +259,7 @@ write_configs() {
 
   MODE="${mode_value}" \
   MODE_KEY="${mode_key}" \
+  SERVER_MODE="${XHTTP_SERVER_MODE}" \
   SERVER_PORT="${XHTTP_SERVER_PORT}" \
   SOCKS_PORT="${XHTTP_SOCKS_PORT}" \
   HTTP_PORT="${XHTTP_HTTP_PORT}" \
@@ -256,6 +275,7 @@ from pathlib import Path
 
 mode = os.environ["MODE"]
 mode_key = os.environ.get("MODE_KEY", "")
+server_mode = os.environ.get("SERVER_MODE", "")
 server = json.loads(Path(os.environ["SERVER_TEMPLATE"]).read_text())
 client = json.loads(Path(os.environ["CLIENT_TEMPLATE"]).read_text())
 
@@ -268,11 +288,15 @@ client["outbounds"][0]["streamSettings"]["realitySettings"]["publicKey"] = os.en
 server_xhttp = server["inbounds"][0]["streamSettings"]["xhttpSettings"]
 client_xhttp = client["outbounds"][0]["streamSettings"]["xhttpSettings"]
 if mode:
-    server_xhttp["mode"] = mode
     client_xhttp["mode"] = mode
 else:
-    server_xhttp.pop("mode", None)
     client_xhttp.pop("mode", None)
+if server_mode:
+    server_xhttp["mode"] = server_mode
+elif mode:
+    server_xhttp["mode"] = mode
+else:
+    server_xhttp.pop("mode", None)
 
 if mode_key in ("packet_up", "stream_up", "auto_download"):
     packet_up_extra = {
@@ -805,33 +829,43 @@ write_summary() {
 assert_acceptance() {
   local failures=0
 
-  for required_mode in default auto stream_one packet_up auto_download stream_up; do
+  local -a required_modes
+  if [[ "${XHTTP_ONLY_MODE}" == "server_auto_packet_up" ]]; then
+    required_modes=(packet_up)
+  elif [[ "${XHTTP_ONLY_MODE}" == "all" ]]; then
+    required_modes=(default auto stream_one packet_up auto_download stream_up)
+  else
+    required_modes=("${XHTTP_ONLY_MODE}")
+  fi
+  for required_mode in "${required_modes[@]}"; do
     if [[ "$(mode_result "${required_mode}")" != "PASS" ]]; then
       echo "acceptance failed: mode_${required_mode} must PASS" >&2
       failures=1
     fi
   done
 
-  for unsupported_mode in packet_down; do
-    case "$(mode_result "${unsupported_mode}")" in
-      PASS|UNSUPPORTED) ;;
-      *)
-        echo "acceptance failed: mode_${unsupported_mode} must be PASS or UNSUPPORTED, got $(mode_result "${unsupported_mode}")" >&2
+  if [[ "${XHTTP_ONLY_MODE}" == "all" || "${XHTTP_ONLY_MODE}" == "packet_down" ]]; then
+    for unsupported_mode in packet_down; do
+      case "$(mode_result "${unsupported_mode}")" in
+        PASS|UNSUPPORTED) ;;
+        *)
+          echo "acceptance failed: mode_${unsupported_mode} must be PASS or UNSUPPORTED, got $(mode_result "${unsupported_mode}")" >&2
+          failures=1
+          ;;
+      esac
+      if [[ "$(mode_classification "${unsupported_mode}" '')" == "timeout" ]]; then
+        echo "acceptance failed: mode_${unsupported_mode} hung (timeout)" >&2
         failures=1
-        ;;
-    esac
-    if [[ "$(mode_classification "${unsupported_mode}" '')" == "timeout" ]]; then
-      echo "acceptance failed: mode_${unsupported_mode} hung (timeout)" >&2
-      failures=1
-    fi
-  done
+      fi
+    done
+  fi
 
   if [[ ! -f "${XHTTP_REPORT_PATH}" ]]; then
     echo "acceptance failed: report.txt missing" >&2
     failures=1
   fi
 
-  if [[ "${H1_CHUNKED_UNIT_SMOKE}" != "PASS" ]]; then
+  if [[ "${XHTTP_ONLY_MODE}" == "all" && "${H1_CHUNKED_UNIT_SMOKE}" != "PASS" ]]; then
     echo "acceptance failed: h1_chunked_upload_unit_smoke must PASS" >&2
     failures=1
   fi
@@ -857,6 +891,7 @@ main() {
   mkdir -p "${XHTTP_WORK_DIR}"
   init_xhttp_ports
   : >"${XHTTP_REPORT_PATH}"
+  : >"${XHTTP_PROCESS_STATUS_PATH}"
 
   build_rust_xray
   if [[ ! -x "${XHTTP_RUST_XRAY_BIN}" ]]; then
@@ -877,18 +912,30 @@ main() {
     echo "socks_port: ${XHTTP_SOCKS_PORT}"
     echo "http_port: ${XHTTP_HTTP_PORT}"
     echo "mode_timeout_sec: ${XHTTP_MODE_TIMEOUT}"
+    echo "process_status_log: ${XHTTP_PROCESS_STATUS_PATH}"
     echo
   } >>"${XHTTP_REPORT_PATH}"
 
-  run_mode default
-  run_mode auto
-  run_mode stream_one
-  run_mode packet_up
-  run_mode stream_up
-  run_mode auto_download
-  run_mode packet_down
-
-  run_h1_chunked_unit_smoke
+  if [[ "${XHTTP_ONLY_MODE}" == "all" ]]; then
+    run_mode default
+    run_mode auto
+    run_mode stream_one
+    run_mode packet_up
+    run_mode stream_up
+    run_mode auto_download
+    run_mode packet_down
+    run_h1_chunked_unit_smoke
+  elif [[ "${XHTTP_ONLY_MODE}" == "server_auto_packet_up" ]]; then
+    XHTTP_SERVER_MODE=auto
+    run_mode packet_up
+  else
+    case "${XHTTP_ONLY_MODE}" in
+      default|auto|stream_one|packet_up|stream_up|auto_download|packet_down)
+        run_mode "${XHTTP_ONLY_MODE}"
+        ;;
+      *) echo "error: unknown XHTTP_ONLY_MODE=${XHTTP_ONLY_MODE}" >&2; exit 2 ;;
+    esac
+  fi
 
   write_summary
   cat "${XHTTP_REPORT_PATH}"

@@ -1,6 +1,6 @@
 # XHTTP Compatibility Notes
 
-Status as of VLESS-4F.4E (2026-12-13). This is a scoped server-side
+Status as of VLESS-4F.5D (2026-12-13). This is a scoped server-side
 integration record. XHTTP modes remain experimental; this document does not
 claim full Xray transport parity.
 
@@ -169,7 +169,7 @@ creates VLESS REALITY listeners.
 | --- | --- | --- | --- | --- | --- | --- |
 | `raw` / `tcp` | REALITY | empty or TCP Vision where valid | VLESS none, 1RTT and supported 0RTT | both aliases normalize to RawTcp | shared raw transport; ordinary TCP, Vision, Native UDP, Mux and XUDP live paths | Supported scoped path |
 | `xhttp` / `splithttp` | REALITY | empty flow | VLESS Encryption is rejected | both normalize to XHTTP | accepted REALITY app stream → HTTP parser → stream-one, stream-up, packet-up or auto → shared VLESS handler | Experimental, scoped HTTP/2 path |
-| XHTTP supported mode | REALITY | empty flow | none | startup and HandlerService typed configs | default, stream-one, stream-up, packet-up, client auto, server auto, auto with tested separate download settings; Native UDP/Mux TCP/generic Mux UDP/XUDP over stream-one | Experimental, official-client evidence |
+| XHTTP supported mode | REALITY | empty flow | none | startup and HandlerService typed configs | default, stream-one, stream-up, packet-up, client auto, server auto packet-up, and tested separate-download auto; ordinary TCP, Native UDP, Mux TCP, generic Mux UDP, XUDP, and mixed Mux TCP/UDP were each exercised in stream-one, stream-up, and packet-up | Experimental, scoped HTTP/2 official-client evidence; 18/18 candidate rows passed on the identified 5D release |
 | Plain `raw` / legacy `tcp` | none | empty flow tested | none tested | startup JSON explicitly rejected; HandlerService accepts `security_type=none` | dynamic raw listener reaches the plain VLESS handler | Supported dynamic path only |
 | Raw/TCP | TLS only | any | any | startup normalization rejects | no TLS-only VLESS listener | Unsupported combination |
 | XHTTP/SplitHTTP | none or TLS only | any | any | startup normalization rejects; HandlerService rejects before registration | no plaintext/TLS XHTTP listener and no downgrade to raw | Unsupported combination |

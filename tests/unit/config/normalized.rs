@@ -241,6 +241,19 @@ fn unsupported_grpc_rejected() {
 }
 
 #[test]
+fn xhttp_http3_server_network_is_explicitly_rejected() {
+    for network in ["h3", "http3"] {
+        let config: XrayConfig =
+            serde_json::from_str(&vless_reality_json(network, true)).expect("parse network");
+        let err = normalize_config(&config).expect_err("HTTP/3 server is not implemented");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err
+            .to_string()
+            .contains("unsupported REALITY transport network"));
+    }
+}
+
+#[test]
 fn api_dokodemo_door_normalizes() {
     let json = r#"{
             "api": {

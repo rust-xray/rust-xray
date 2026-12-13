@@ -13,12 +13,18 @@ SMOKE_SKIP_BUILD="${SMOKE_SKIP_BUILD:-1}"
 SMOKE_SERVER_PID=""
 SMOKE_CLIENT_PID=""
 SMOKE_PROBE_PID=""
+SMOKE_ONLINE_PROBE_PID=""
 SMOKE_REALITY_TARGET_PID=""
 SMOKE_FAILED=0
 SMOKE_ENC_APPEARANCE_MODE="${SMOKE_ENC_APPEARANCE_MODE:-}"
+SMOKE_TRANSPORT="${SMOKE_TRANSPORT:-raw}"
+SMOKE_XHTTP_MODE="${SMOKE_XHTTP_MODE:-stream-one}"
+SMOKE_CAPTURE_ACTIVE_STATS="${SMOKE_CAPTURE_ACTIVE_STATS:-0}"
+SMOKE_CAPTURE_SOURCE_IP="${SMOKE_CAPTURE_SOURCE_IP:-}"
 
 cleanup() {
   smoke_stop_process "${SMOKE_PROBE_PID}" "Mux probe"
+  smoke_stop_process "${SMOKE_ONLINE_PROBE_PID}" "OnlineMap probe"
   smoke_stop_process "${SMOKE_CLIENT_PID}" "official Xray client"
   smoke_stop_process "${SMOKE_SERVER_PID}" "rust-xray server"
   smoke_stop_process "${SMOKE_REALITY_TARGET_PID}" "REALITY local target"
@@ -29,6 +35,7 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 mkdir -p "${SMOKE_WORK_DIR}"
+exec > >(tee -a "${SMOKE_WORK_DIR}/execution.log") 2>&1
 smoke_require_commands python3 shasum openssl grpcurl
 if [[ -z "${SMOKE_XRAY_BIN}" || ! -x "${SMOKE_XRAY_BIN}" ]]; then
   echo "error: set XRAY_BIN to the verified Xray 26.9.9 client" >&2
@@ -44,6 +51,14 @@ if [[ -n "${SMOKE_ENC_APPEARANCE_MODE}" ]]; then
     *) echo "error: unsupported SMOKE_ENC_APPEARANCE_MODE=${SMOKE_ENC_APPEARANCE_MODE}" >&2; exit 2 ;;
   esac
 fi
+if [[ "${SMOKE_TRANSPORT}" != "raw" && "${SMOKE_TRANSPORT}" != "xhttp" ]]; then
+  echo "error: unsupported SMOKE_TRANSPORT=${SMOKE_TRANSPORT}" >&2
+  exit 2
+fi
+case "${SMOKE_XHTTP_MODE}" in
+  stream-one|stream-up|packet-up) ;;
+  *) echo "error: unsupported SMOKE_XHTTP_MODE=${SMOKE_XHTTP_MODE}" >&2; exit 2 ;;
+esac
 
 RUST_SHA="$(smoke_binary_sha256 "${SMOKE_RUST_XRAY_BIN}")"
 XRAY_SHA="$(smoke_binary_sha256 "${SMOKE_XRAY_BIN}")"
@@ -64,6 +79,10 @@ write_configs() {
   SMOKE_CASE_LABEL="${label}" \
     SMOKE_CASE_MODE="${mode}" \
     SMOKE_PACKET_ENCODING="${packet_encoding}" \
+    SMOKE_TRANSPORT="${SMOKE_TRANSPORT}" \
+    SMOKE_XHTTP_MODE="${SMOKE_XHTTP_MODE}" \
+    SMOKE_CAPTURE_ACTIVE_STATS="${SMOKE_CAPTURE_ACTIVE_STATS}" \
+    SMOKE_SERVER_HOST="${SMOKE_SERVER_HOST:-127.0.0.1}" \
     REPO_ROOT="${REPO_ROOT}" \
     SMOKE_REALITY_DEST="${SMOKE_REALITY_DEST:-}" \
     SMOKE_SERVER_PORT="${SMOKE_SERVER_PORT}" \
@@ -105,8 +124,22 @@ else:
     )
 
 server["inbounds"][0]["port"] = int(os.environ["SMOKE_SERVER_PORT"])
+server["inbounds"][0]["listen"] = os.environ["SMOKE_SERVER_HOST"]
 client["inbounds"][0]["port"] = int(os.environ["SMOKE_SOCKS_PORT"])
 client["outbounds"][0]["settings"]["vnext"][0]["port"] = int(os.environ["SMOKE_SERVER_PORT"])
+client["outbounds"][0]["settings"]["vnext"][0]["address"] = os.environ["SMOKE_SERVER_HOST"]
+if os.environ["SMOKE_TRANSPORT"] == "xhttp":
+    if mode != "plain":
+        raise SystemExit("XHTTP matrix only supports VLESS Encryption none")
+    for settings in (
+        server["inbounds"][0]["streamSettings"],
+        client["outbounds"][0]["streamSettings"],
+    ):
+        settings["network"] = "xhttp"
+        settings["xhttpSettings"] = {
+            "path": "/xhttp",
+            "mode": os.environ["SMOKE_XHTTP_MODE"],
+        }
 # Make the Mux route observable: unmatched traffic hits blackhole. The route
 # requires the authenticated user and original client source IP on each child.
 server["outbounds"] = [
@@ -118,10 +151,12 @@ server["routing"] = {
     "rules": [{
         "type": "field",
         "user": [server["inbounds"][0]["settings"]["clients"][0]["email"]],
-        "source": ["127.0.0.1/32"],
+        "source": [os.environ["SMOKE_SERVER_HOST"] + "/32"],
         "outboundTag": "mux-alt-direct",
     }],
 }
+if os.environ.get("SMOKE_CAPTURE_ACTIVE_STATS") == "1":
+    client["outbounds"][0]["sendThrough"] = os.environ["SMOKE_SERVER_HOST"]
 server["api"] = {
     "tag": "api",
     "listen": f"127.0.0.1:{os.environ['SMOKE_API_PORT']}",
@@ -133,18 +168,28 @@ server["policy"] = {
         "0": {
             "statsUserUplink": True,
             "statsUserDownlink": True,
+            "statsUserOnline": os.environ.get("SMOKE_CAPTURE_ACTIVE_STATS") == "1",
         }
     },
     "system": {
+        "statsInboundUplink": True,
+        "statsInboundDownlink": True,
         "statsOutboundUplink": True,
         "statsOutboundDownlink": True,
     },
 }
-if os.environ["SMOKE_PACKET_ENCODING"]:
+if os.environ["SMOKE_PACKET_ENCODING"] == "native":
+    user.pop("packetEncoding", None)
+    client["outbounds"][0].pop("mux", None)
+elif os.environ["SMOKE_PACKET_ENCODING"] == "single-tcp":
+    user.pop("packetEncoding", None)
+    client["outbounds"][0].pop("mux", None)
+elif os.environ["SMOKE_PACKET_ENCODING"]:
     user["packetEncoding"] = os.environ["SMOKE_PACKET_ENCODING"]
 else:
     user.pop("packetEncoding", None)
-client["outbounds"][0]["mux"] = {"enabled": True, "concurrency": 8}
+if os.environ["SMOKE_PACKET_ENCODING"] not in ("native", "single-tcp"):
+    client["outbounds"][0]["mux"] = {"enabled": True, "concurrency": 8}
 Path(os.environ["SMOKE_SERVER_OUTPUT"]).write_text(json.dumps(server, indent=2) + "\n")
 Path(os.environ["SMOKE_CLIENT_OUTPUT"]).write_text(json.dumps(client, indent=2) + "\n")
 PY
@@ -184,6 +229,72 @@ print(
 if selected_up <= 0 or selected_down <= 0 or default_up != 0 or default_down != 0:
     raise SystemExit("selected/default outbound accounting did not match routed Mux traffic")
 PY
+}
+
+assert_logical_stats() {
+  local label="$1"
+  local base="${SMOKE_WORK_DIR}/stats-${label}-logical"
+  local email="fixture@example.test"
+  grpcurl -plaintext -d '{"name":"inbound>>>vless-reality-in>>>traffic>>>uplink"}' \
+    "127.0.0.1:${SMOKE_API_PORT}" xray.app.stats.command.StatsService/GetStats >"${base}.in-up.json" && \
+  grpcurl -plaintext -d '{"name":"inbound>>>vless-reality-in>>>traffic>>>downlink"}' \
+    "127.0.0.1:${SMOKE_API_PORT}" xray.app.stats.command.StatsService/GetStats >"${base}.in-down.json" && \
+  grpcurl -plaintext -d "{\"name\":\"user>>>${email}>>>traffic>>>uplink\"}" \
+    "127.0.0.1:${SMOKE_API_PORT}" xray.app.stats.command.StatsService/GetStats >"${base}.user-up.json" && \
+  grpcurl -plaintext -d "{\"name\":\"user>>>${email}>>>traffic>>>downlink\"}" \
+    "127.0.0.1:${SMOKE_API_PORT}" xray.app.stats.command.StatsService/GetStats >"${base}.user-down.json" || return 1
+  python3 - "${label}" "${base}" <<'PY'
+import json
+import sys
+label, base = sys.argv[1:]
+def value(suffix):
+    with open(base + suffix + ".json") as stream:
+        return int(json.load(stream).get("stat", {}).get("value", 0))
+in_up, in_down = value(".in-up"), value(".in-down")
+user_up, user_down = value(".user-up"), value(".user-down")
+print(f"logical stats {label}: inbound={in_up}/{in_down}; user=fixture@example.test {user_up}/{user_down}")
+if min(in_up, in_down, user_up, user_down) <= 0:
+    raise SystemExit("inbound or authenticated-user counters did not record both directions")
+PY
+}
+
+assert_online_map_active() {
+  local label="$1"
+  local users="${SMOKE_WORK_DIR}/online-${label}-users.json"
+  local ips="${SMOKE_WORK_DIR}/online-${label}-ips.json"
+  if ! grpcurl -plaintext -d '{}' "127.0.0.1:${SMOKE_API_PORT}" \
+      xray.app.stats.command.StatsService/GetAllOnlineUsers >"${users}" \
+      || ! grep -Fq 'fixture@example.test' "${users}"; then
+    echo "authenticated user missing from active GetAllOnlineUsers (${label})" >&2
+    return 1
+  fi
+  if ! grpcurl -plaintext -d '{"name":"user>>>fixture@example.test>>>online"}' \
+      "127.0.0.1:${SMOKE_API_PORT}" xray.app.stats.command.StatsService/GetStatsOnlineIpList >"${ips}" \
+      || ! grep -Fq "${SMOKE_SERVER_HOST}" "${ips}"; then
+    echo "active OnlineMap did not retain the original ${SMOKE_SERVER_HOST} source (${label})" >&2
+    return 1
+  fi
+  cat "${users}" "${ips}" >"${SMOKE_WORK_DIR}/online-${label}-active.json"
+  echo "PASS active user OnlineMap source=${SMOKE_SERVER_HOST} artifact=${SMOKE_WORK_DIR}/online-${label}-active.json"
+}
+
+assert_online_map_cleared() {
+  local label="$1"
+  local max_attempts="${2:-50}"
+  local output="${SMOKE_WORK_DIR}/online-${label}-final.json"
+  local attempt=0
+  while (( attempt < max_attempts )); do
+    if grpcurl -plaintext -d '{}' "127.0.0.1:${SMOKE_API_PORT}" \
+      xray.app.stats.command.StatsService/GetAllOnlineUsers >"${output}" 2>/dev/null \
+      && ! grep -Fq 'fixture@example.test' "${output}"; then
+      echo "PASS OnlineMap cleared after XHTTP/VLESS session termination"
+      return 0
+    fi
+    sleep 0.1
+    attempt=$((attempt + 1))
+  done
+  echo "OnlineMap retained authenticated user after session termination" >&2
+  return 1
 }
 
 assert_session_correlation() {
@@ -277,7 +388,8 @@ wait_for_log_count() {
   local text="$2"
   local expected="$3"
   local attempts=0
-  while (( attempts < 50 )); do
+  local max_attempts="${4:-50}"
+  while (( attempts < max_attempts )); do
     local count
     count="$(grep -Fc "${text}" "${path}" 2>/dev/null || true)"
     if (( count >= expected )); then
@@ -312,7 +424,12 @@ run_case() {
   SMOKE_SERVER_PORT="$(smoke_pick_ephemeral_port)"
   SMOKE_SOCKS_PORT="$(smoke_pick_ephemeral_port)"
   SMOKE_API_PORT="$(smoke_pick_ephemeral_port)"
+  SMOKE_SERVER_HOST="127.0.0.1"
+  if [[ "${SMOKE_CAPTURE_ACTIVE_STATS}" == "1" && -n "${SMOKE_CAPTURE_SOURCE_IP}" ]]; then
+    SMOKE_SERVER_HOST="${SMOKE_CAPTURE_SOURCE_IP}"
+  fi
   export SMOKE_SERVER_PORT SMOKE_SOCKS_PORT SMOKE_API_PORT
+  export SMOKE_SERVER_HOST
   write_configs "${label}" "${mode}" "${packet_encoding}"
 
   echo "--- case ${label}: mode=${mode} packet_encoding=${packet_encoding:-generic/default} ---"
@@ -320,10 +437,10 @@ run_case() {
     "${SMOKE_RUST_XRAY_BIN}" "${SMOKE_WORK_DIR}/server-${label}.json" \
     >"${server_log}" 2>&1 &
   SMOKE_SERVER_PID=$!
-  smoke_wait_port 127.0.0.1 "${SMOKE_SERVER_PORT}" "rust-xray ${label}" 40
+  smoke_wait_port "${SMOKE_SERVER_HOST}" "${SMOKE_SERVER_PORT}" "rust-xray ${label}" 40
   smoke_wait_port 127.0.0.1 "${SMOKE_API_PORT}" "rust-xray StatsService ${label}" 40
 
-  if [[ "${probe}" == "udp" || "${probe}" == "mixed" ]]; then
+  if [[ "${probe}" == "udp" || "${probe}" == "mixed" || "${probe}" == "native-udp" || "${probe}" == "native-udp-ipv6" ]]; then
     XRAY_CONE_DISABLED=true "${SMOKE_XRAY_BIN}" run -config "${SMOKE_WORK_DIR}/client-${label}.json" \
       >"${client_log}" 2>&1 &
   else
@@ -334,8 +451,51 @@ run_case() {
   smoke_wait_port 127.0.0.1 "${SMOKE_SOCKS_PORT}" "Xray SOCKS ${label}" 40
 
   local probe_exit=0
-  if python3 "${SCRIPT_DIR}/mux-probe.py" "${probe}" "${SMOKE_SOCKS_PORT}" \
-    >"${probe_log}" 2>&1; then
+  if [[ "${SMOKE_CAPTURE_ACTIVE_STATS}" == "1" && ( "${probe}" == "tcp" || "${probe}" == "single-tcp" ) ]]; then
+    local ready_file="${SMOKE_WORK_DIR}/probe-${label}.ready"
+    local release_file="${SMOKE_WORK_DIR}/probe-${label}.release"
+    local ready_attempt=0
+    rm -f "${ready_file}" "${release_file}"
+    MUX_PROBE_READY_FILE="${ready_file}" MUX_PROBE_RELEASE_FILE="${release_file}" \
+      python3 "${SCRIPT_DIR}/mux-probe.py" "${probe}" "${SMOKE_SOCKS_PORT}" \
+      >"${probe_log}" 2>&1 &
+    SMOKE_PROBE_PID=$!
+    while [[ ! -f "${ready_file}" ]] && (( ready_attempt < 150 )); do
+      if ! kill -0 "${SMOKE_PROBE_PID}" >/dev/null 2>&1; then
+        break
+      fi
+      sleep 0.1
+      ready_attempt=$((ready_attempt + 1))
+    done
+    local online_ok=0
+    local stats_ok=0
+    if [[ -f "${ready_file}" ]] && assert_online_map_active "${label}"; then
+      online_ok=1
+    fi
+    if [[ -f "${ready_file}" ]] && assert_logical_stats "${label}"; then
+      stats_ok=1
+    fi
+    if [[ ! -f "${ready_file}" || "${online_ok}" != "1" || "${stats_ok}" != "1" ]]; then
+      touch "${release_file}"
+      smoke_stop_process "${SMOKE_PROBE_PID}" "Mux probe"
+      SMOKE_PROBE_PID=""
+      cat "${probe_log}" >&2 || true
+      stop_case_processes
+      return 1
+    fi
+    touch "${release_file}"
+    if wait "${SMOKE_PROBE_PID}"; then
+      cat "${probe_log}"
+    else
+      probe_exit=$?
+      cat "${probe_log}" >&2
+      SMOKE_PROBE_PID=""
+      stop_case_processes
+      return 1
+    fi
+    SMOKE_PROBE_PID=""
+  elif python3 "${SCRIPT_DIR}/mux-probe.py" "${probe}" "${SMOKE_SOCKS_PORT}" \
+      >"${probe_log}" 2>&1; then
     cat "${probe_log}"
   else
     probe_exit=$?
@@ -348,6 +508,24 @@ run_case() {
     return 1
   fi
   echo "probe exit_status=${probe_exit} artifact=${probe_log}"
+
+  if [[ "${SMOKE_TRANSPORT}" == "xhttp" ]]; then
+    if ! grep -Fq 'xhttp request received' "${server_log}" \
+      || ! grep -Fq 'HTTP/2' "${server_log}"; then
+      echo "XHTTP HTTP/2 request evidence missing (${label})" >&2
+      stop_case_processes
+      return 1
+    fi
+  fi
+
+  if [[ "${probe}" == "native-udp" || "${probe}" == "native-udp-ipv6" ]]; then
+    if ! grep -Fq 'command=Udp' "${server_log}" \
+      || grep -Fq 'command=Mux' "${server_log}"; then
+      echo "native UDP command evidence mismatch (${label})" >&2
+      stop_case_processes
+      return 1
+    fi
+  fi
 
   if [[ -n "${correlation_kind}" ]]; then
     assert_session_correlation "${server_log}" "${correlation_kind}" "${minimum_sessions}"
@@ -390,11 +568,75 @@ run_case() {
 
   smoke_stop_process "${SMOKE_CLIENT_PID}" "official Xray client"
   SMOKE_CLIENT_PID=""
-  if ! wait_for_log "${server_log}" "mux session completed"; then
-    smoke_stop_process "${SMOKE_SERVER_PID}" "rust-xray server"
-    SMOKE_SERVER_PID=""
-    echo "parent did not log cleanup after client termination (${label})" >&2
-    return 1
+  if [[ "${probe}" == "native-udp" || "${probe}" == "native-udp-ipv6" ]]; then
+    local udp_bridges_completed
+    local udp_cleanup_attempts=50
+    local expected_udp_sessions=2
+    if [[ "${probe}" == "native-udp-ipv6" ]]; then
+      expected_udp_sessions=1
+    fi
+    # packet-up keeps the download GET alive until its bounded receive timeout
+    # even after the client has closed the upload body. Let that response path
+    # close the logical VLESS association before judging cleanup.
+    if [[ "${SMOKE_TRANSPORT}" == "xhttp" && "${SMOKE_XHTTP_MODE}" == "packet-up" ]]; then
+      udp_cleanup_attempts=400
+    fi
+    if [[ "${SMOKE_XHTTP_MODE}" == "stream-one" ]]; then
+      udp_bridges_completed="$(wait_for_log_count "${server_log}" "xhttp bridge completed" "${expected_udp_sessions}" "${udp_cleanup_attempts}" && echo 1 || echo 0)"
+    else
+      udp_bridges_completed="$(wait_for_log_count "${server_log}" "xhttp packet-up bridge completed" "${expected_udp_sessions}" "${udp_cleanup_attempts}" && echo 1 || echo 0)"
+    fi
+    if ! wait_for_log_count "${server_log}" "VLESS UDP relay completed" "${expected_udp_sessions}" "${udp_cleanup_attempts}" \
+      || [[ "${udp_bridges_completed}" != "1" ]]; then
+      smoke_stop_process "${SMOKE_SERVER_PID}" "rust-xray server"
+      SMOKE_SERVER_PID=""
+      echo "native UDP relay/bridge cleanup marker missing (${label})" >&2
+      return 1
+    fi
+  elif ! wait_for_log "${server_log}" "mux session completed"; then
+    # A client process close resets the HTTP/2 request body, so stream-one and
+    # packet-up can end the VLESS Mux read with client_disconnect. The Mux
+    # dispatcher still unwinds its owned child sessions on that error; the
+    # probes above require TCP EOF or UDP association closure before reaching
+    # this point. Keep the transport-close marker as the parent termination
+    # evidence instead of requiring the normal-EOF-only completion log.
+    local xhttp_parent_terminated=0
+    if [[ "${SMOKE_TRANSPORT}" == "xhttp" ]] \
+      && grep -Fq 'transport bridge completed kind="xhttp"' "${server_log}" \
+      && grep -Fq 'REALITY accepted path complete' "${server_log}"; then
+      xhttp_parent_terminated=1
+    elif [[ "${SMOKE_TRANSPORT}" == "xhttp" ]] \
+      && grep -Fq 'xhttp bridge failed' "${server_log}" \
+      && grep -Fq 'reason="client_disconnect"' "${server_log}"; then
+      xhttp_parent_terminated=1
+    fi
+    if [[ "${xhttp_parent_terminated}" != "1" ]]; then
+      smoke_stop_process "${SMOKE_SERVER_PID}" "rust-xray server"
+      SMOKE_SERVER_PID=""
+      echo "parent did not log cleanup after client termination (${label})" >&2
+      return 1
+    fi
+  fi
+  if [[ "${probe}" == "xudp" ]]; then
+    # XUDP detaches from its Mux parent for the configured 60s grace and the
+    # manager sweeps every 60s. Allow a full expiry plus sweep interval.
+    if ! wait_for_log_count "${server_log}" "xudp association expired" 2 1300; then
+      smoke_stop_process "${SMOKE_SERVER_PID}" "rust-xray server"
+      SMOKE_SERVER_PID=""
+      echo "detached XUDP associations did not expire within grace+sweep (${label})" >&2
+      return 1
+    fi
+  fi
+  if [[ "${SMOKE_CAPTURE_ACTIVE_STATS}" == "1" ]]; then
+    local online_cleanup_attempts=50
+    if [[ "${SMOKE_TRANSPORT}" == "xhttp" && "${SMOKE_XHTTP_MODE}" == "packet-up" ]]; then
+      online_cleanup_attempts=400
+    fi
+    if ! assert_online_map_cleared "${label}" "${online_cleanup_attempts}"; then
+      smoke_stop_process "${SMOKE_SERVER_PID}" "rust-xray server"
+      SMOKE_SERVER_PID=""
+      return 1
+    fi
   fi
   smoke_stop_process "${SMOKE_SERVER_PID}" "rust-xray server"
   SMOKE_SERVER_PID=""
@@ -410,8 +652,17 @@ case "${SMOKE_ONLY_CASE:-all}" in
   plain-tcp)
     run_case plain-tcp plain tcp "" tcp 2
     ;;
+  plain-single-tcp)
+    run_case plain-single-tcp plain single-tcp single-tcp "" 0
+    ;;
   plain-generic-udp)
     run_case plain-generic-udp plain udp "" udp 2
+    ;;
+  plain-native-udp)
+    run_case plain-native-udp plain native-udp native "" 0
+    ;;
+  plain-native-udp-ipv6)
+    run_case plain-native-udp-ipv6 plain native-udp-ipv6 native "" 0
     ;;
   mixed-sessions)
     run_case mixed-sessions plain mixed "" mixed 2
@@ -472,7 +723,7 @@ case "${SMOKE_ONLY_CASE:-all}" in
     run_xudp_cases
     ;;
   *)
-    echo "error: unknown SMOKE_ONLY_CASE=${SMOKE_ONLY_CASE}; expected plain-tcp, plain-generic-udp, mixed-sessions, encrypted-mixed-sessions, encrypted-tcp, encrypted-generic-udp, encrypted-xudp, encrypted-all, plain-xudp, xudp, or all" >&2
+    echo "error: unknown SMOKE_ONLY_CASE=${SMOKE_ONLY_CASE}; expected plain-single-tcp, plain-tcp, plain-generic-udp, plain-native-udp, plain-native-udp-ipv6, mixed-sessions, encrypted-mixed-sessions, encrypted-tcp, encrypted-generic-udp, encrypted-xudp, encrypted-all, plain-xudp, xudp, or all" >&2
     exit 2
     ;;
 esac

@@ -98,8 +98,11 @@ Transport gaps are separate: REALITY over gRPC/WebSocket is rejected. XHTTP
 `stream-one`, `stream-up`, `packet-up`, and server `auto` are experimental and
 verified with HTTP/2 over REALITY. Packet-down and XHTTP transport XMUX remain
 unavailable; Vision and VLESS Encryption over XHTTP are rejected at startup.
-Native UDP and VLESS Mux TCP, generic UDP, and XUDP have scoped client evidence
-over the tested XHTTP stream-one path. Startup JSON VLESS listeners require
+Ordinary TCP, Native UDP, VLESS Mux TCP, generic Mux UDP, XUDP, and mixed Mux
+TCP/UDP have scoped official-client evidence over each tested XHTTP
+`stream-one`, `stream-up`, and `packet-up` mode (18/18 combinations on the
+identified 5D release). These combinations remain experimental and HTTP/2 over
+REALITY only. Startup JSON VLESS listeners require
 REALITY; plain VLESS raw/TCP is available through the supported HandlerService
 dynamic path. TLS-only VLESS and plaintext/TLS-only XHTTP are rejected during
 configuration normalization instead of falling through to raw VLESS.

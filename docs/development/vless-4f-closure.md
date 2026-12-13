@@ -4743,3 +4743,260 @@ failure and is retained as before/after evidence.
 - Static and build validation passed: `cargo fmt --all -- --check`, `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo build --release`, Python smoke acceptance, shell syntax checks, Python compilation checks, and `git diff --check`. The required `bash scripts/check-project-consistency.sh` exited 0. Its single full workspace test run emitted 42 suite summaries: 2,194 passed, 0 failed, 16 ignored. The 16 ignored tests remain the 11 external API cases and five performance benchmarks. The separate 5B complete workspace aggregate was not recorded and is not estimated; the 5A historical baseline remains 2,188 passed, 0 failed, 16 ignored over 42 suite summaries. The 11 external API cases had passed separately during 4F.4E.
 - Final repository state: branch `experiment`, local HEAD and cached `origin/experiment` both `63a80477c1a89ee9a766f2d6814bf4ac7ecfbed7`, divergence `0 0`; `git fetch origin experiment` remained unavailable because the sandbox denied writes to `.git/FETCH_HEAD`. The supplied independently verified published baseline matches local HEAD; the remote was not freshly refreshed. The worktree contains only the recorded 5C source, test, harness, and documentation changes plus the two new Mux probe/target scripts. No unrelated changes were present initially or discarded.
 - VLESS-4F.5D is the next stage for XHTTP and dynamic runtime behavior. It was not started here and can safely begin using the actual 5C resumed-0RTT capability matrix above. VLESS-4F.5 overall remains **NOT_READY** pending 5D and 5E; VLESS-4F overall remains **NOT_READY** pending 5D, 5E, and 4F.6.
+
+## VLESS-4F.5D — XHTTP and Dynamic Runtime Interoperability Matrix
+
+**Status: READY (scoped 5D matrix).** This closes VLESS-4F.5D only; it does
+not close VLESS-4F.5 or VLESS-4F.
+
+### Baseline, artifacts, and source-backed applicability
+
+- Branch: `experiment`. Initial local HEAD and freshly fetched
+  `origin/experiment`: `89fde31a69d1da910ec45674a2ca213e658cdbec`; divergence
+  `0 0`; initial worktree clean. The first fetch was blocked because the
+  sandbox denied writing `.git/FETCH_HEAD`; the requested elevated fetch then
+  succeeded. No reset, merge, rebase, commit, push, or discard occurred.
+- Pinned Xray source: `/private/tmp/vless4d2-upstream/xray-core`, commit
+  `52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120` (26.9.9). The official client is
+  `/private/tmp/vless4d2-upstream/official-client/xray`, Xray 26.9.9,
+  `darwin/arm64`, SHA-256
+  `7616e4d8d5b8bedaee14ebe167954e24f35ccea58cdb941600e2ff76509fc31c`.
+  Pinned REALITY reference remains `8cdf7bf9c7f09cb9814bf08c3eb877f68b85fba8`.
+- Current source was built with `rustc 1.97.1`, `cargo 1.97.1`, default Cargo
+  features (`default = []`). Release path:
+  `target/release/rust-xray`; SHA-256
+  `e152f2f3ef23850d562e5435fd5fecc43d840a496f554ecdf067941414722929`.
+  This is the same digest as the independently identified 5C release; this
+  stage rebuilt and rehashed it before its live cases. It is not combined with
+  the historical 5A/5B executable digest.
+- Source applicability was checked against pinned
+  `transport/internet/splithttp/{dialer.go,hub.go,client.go}` and
+  `proxy/vless/{outbound/outbound.go,inbound/inbound.go}` plus the completed
+  4D.2/4D.3/4E comparisons. `run_inbound_transport` sends every accepted XHTTP
+  logical stream to `run_xhttp_transport`; stream-one, stream-up, and packet-up
+  differ in HTTP assembly and split-session ownership, then call the same VLESS
+  handler. That handler parses and dispatches TCP, UDP, or Mux. No source-backed
+  restriction makes the shared VLESS command path stream-one-only. Ordinary
+  UDP is kept separate from Generic Mux UDP and XUDP. Vision and VLESS
+  Encryption over XHTTP remain rejected because the XHTTP wrapper does not
+  implement those flow layers; XHTTP XMUX is unrelated to VLESS Mux.
+- The updated existing `scripts/live_mux_smoke/run-live-mux-smoke.sh` supports
+  `SMOKE_TRANSPORT=xhttp` and `SMOKE_XHTTP_MODE=stream-one|stream-up|packet-up`.
+  It keeps one artifact directory per case. On a client HTTP/2 reset, it
+  accepts the recorded `client_disconnect` bridge termination only when the
+  relevant child probes also verified TCP EOF or UDP association closure.
+  XUDP lifecycle waits use the runtime's existing 60-second detach grace and
+  60-second sweep interval. The first harness run's failed normal-EOF-only
+  completion assertion is retained separately and is not counted as a product
+  failure or as a passing case.
+
+### Frozen 18-row candidate matrix
+
+All rows are source-applicable over REALITY + HTTP/2, empty VLESS flow, VLESS
+Encryption `none` (Encryption handshake N/A). Initial classification is
+`REQUIRED_SUPPORTED`: the VLESS command is independent of XHTTP mode in both
+the pinned client and the current shared handler. Final classification and
+completion are recorded per row below; payload success by itself does not
+close lifecycle evidence.
+
+| Case | Data path | Requested mode | Expected request pattern | VLESS command | Initial class | Current evidence / final class |
+| --- | --- | --- | --- | --- | --- | --- |
+| D01-O | Ordinary TCP | stream-one | one POST `/xhttp/` body stream | Tcp | REQUIRED_SUPPORTED | `REQUIRED_SUPPORTED; PASS`; exact echo, logical EOF, selected route and active/final stats |
+| D01-S | Ordinary TCP | stream-up | GET and POST `/xhttp/{session}` | Tcp | REQUIRED_SUPPORTED | `REQUIRED_SUPPORTED; PASS`; split mode, exact echo, logical EOF, selected route and active/final stats |
+| D01-P | Ordinary TCP | packet-up | GET plus sequenced POST `/xhttp/{session}/{seq}` | Tcp | REQUIRED_SUPPORTED | `REQUIRED_SUPPORTED; PASS`; exact echo, logical EOF after bounded GET wait, selected route and active/final stats |
+| D02-O | Native UDP | stream-one | one logical body stream | Udp | REQUIRED_SUPPORTED | `REQUIRED_SUPPORTED; PASS`; no Mux; exact 1/17/128 and 3/33/255-byte datagrams; selected 463/477, default 0/0; session/socket cleanup |
+| D02-S | Native UDP | stream-up | GET + POST split session | Udp | REQUIRED_SUPPORTED | `REQUIRED_SUPPORTED; PASS`; no Mux; exact datagrams, selected route and independent relay/session cleanup |
+| D02-P | Native UDP | packet-up | download GET + sequenced upload POSTs | Udp | REQUIRED_SUPPORTED | `REQUIRED_SUPPORTED; PASS`; exact datagrams, selected route and cleanup after bounded GET receive window |
+| D03-O | Mux TCP | stream-one | one POST body containing one Mux parent | Mux | REQUIRED_SUPPORTED | `REQUIRED_SUPPORTED; PASS`; one parent, 2 concurrent distinct TCP children, exact payloads, independent EOF and survivor, selected 63/63, default 0/0 |
+| D03-S | Mux TCP | stream-up | GET + POST split session, one Mux parent | Mux | REQUIRED_SUPPORTED | `REQUIRED_SUPPORTED; PASS`; one parent, 2 concurrent distinct children, exact payloads, independent EOF/survivor and route counters |
+| D03-P | Mux TCP | packet-up | sequenced POSTs + GET, one Mux parent | Mux | REQUIRED_SUPPORTED | `REQUIRED_SUPPORTED; PASS`; one parent, 2 children, exact payloads, independent EOF/survivor and cleanup |
+| D04-O | Generic Mux UDP | stream-one | one POST body containing Mux frames, no GlobalID | Mux | REQUIRED_SUPPORTED | `REQUIRED_SUPPORTED; PASS`; 2 independent associations, exact variable datagrams/boundaries, no XUDP markers, selected route and cleanup |
+| D04-S | Generic Mux UDP | stream-up | GET + POST split session, one Mux parent | Mux | REQUIRED_SUPPORTED | `REQUIRED_SUPPORTED; PASS`; 2 isolated associations, exact datagrams/boundaries, no GlobalID, route and parent cleanup |
+| D04-P | Generic Mux UDP | packet-up | sequenced POSTs + GET, one Mux parent | Mux | REQUIRED_SUPPORTED | `REQUIRED_SUPPORTED; PASS`; 2 associations, exact datagrams/boundaries, no GlobalID, selected route and cleanup |
+| D05-O | XUDP | stream-one | one POST body containing GlobalID Mux frames | Mux | REQUIRED_SUPPORTED | `REQUIRED_SUPPORTED; PASS`; distinct GlobalIDs, exact datagrams and route; detached associations expired after grace+sweep |
+| D05-S | XUDP | stream-up | GET + POST split session, one Mux parent | Mux | REQUIRED_SUPPORTED | `REQUIRED_SUPPORTED; PASS`; distinct GlobalIDs, exact datagrams, parent detach and eventual association release |
+| D05-P | XUDP | packet-up | sequenced POSTs + GET, one Mux parent | Mux | REQUIRED_SUPPORTED | `REQUIRED_SUPPORTED; PASS`; distinct GlobalIDs, exact datagrams, 60s grace+sweep and logical cleanup |
+| D06-O | Mixed TCP + Generic UDP | stream-one | one POST body, one Mux parent with concurrent children | Mux | REQUIRED_SUPPORTED | `REQUIRED_SUPPORTED; PASS`; concurrent TCP/UDP children, distinct IDs, exact payloads/boundaries, route and independent child close |
+| D06-S | Mixed TCP + Generic UDP | stream-up | GET + POST split session, one Mux parent | Mux | REQUIRED_SUPPORTED | `REQUIRED_SUPPORTED; PASS`; concurrent children, exact TCP/UDP payloads, child route attribution and parent cleanup |
+| D06-P | Mixed TCP + Generic UDP | packet-up | sequenced POSTs + GET, one Mux parent | Mux | REQUIRED_SUPPORTED | `REQUIRED_SUPPORTED; PASS`; concurrent children, exact payloads/boundaries, selected 526/540, default 0/0, cleanup |
+
+### Current-release XHTTP mode and combination evidence
+
+The official mode runner used a deterministic loopback HTTP target that echoed
+the exact 4,096-byte binary request body. Payload and response SHA-256 were
+both `e2a73ee8b9388ddf288b95a3b182de9fef3be583ff30d58c85fe41458748b396`.
+The final pinned run is `/private/tmp/vless4f5d-xhttp-modes-r4/`; named
+process exits are in `process-status.log`. The separate D01 routed runtime
+probes used exact 40-byte payloads and their own per-case artifacts below.
+The same release hash and pinned client hash above apply to every case here.
+
+| Case | Requested mode / actual request | Command and result | Route/statistics | Lifecycle / artifact |
+| --- | --- | --- | --- | --- |
+| D01-O | stream-one; HTTP/2 POST `/xhttp/` | Tcp; exact 40-byte routed probe and response; clean logical EOF | Selected `mux-alt-direct` 40/40; default `mux-default-block` 0/0; active inbound 66/42, user 40/40, OnlineMap source `192.168.30.220` then cleared | official client/server/probe 0; target 143; `/private/tmp/vless4f5d-xhttp-ordinary-stream-one-r3/` |
+| D01-S | stream-up; HTTP/2 GET + POST `/xhttp/{session}` | Tcp; exact 40-byte routed probe and response; clean logical EOF | Same selected/default and active stats; OnlineMap cleared | official client/server/probe 0; target 143; `/private/tmp/vless4f5d-xhttp-ordinary-stream-up-r3/` |
+| D01-P | packet-up; HTTP/2 GET + sequenced POST requests | Tcp; exact 40-byte routed probe and response; logical EOF after existing 30s GET receive window | Same selected/default and active stats; OnlineMap cleared | official client/server/probe 0; target 143; `/private/tmp/vless4f5d-xhttp-ordinary-packet-up-r3/` |
+| D07 | Default client/server mode | Client selected stream-one under REALITY; exact 4,096-byte payload PASS | Mode runner | `/private/tmp/vless4f5d-xhttp-modes-r4/server-default.log` |
+| D08 | Explicit client auto | REALITY + no separate download settings selected stream-one; exact 4,096-byte payload PASS | Mode runner | `/private/tmp/vless4f5d-xhttp-modes-r4/server-auto.log` |
+| D10 | Auto plus the previously supported separate-download config | GET attachment and POST upload used stream-up; exact 4,096-byte payload PASS | Mode runner | `/private/tmp/vless4f5d-xhttp-modes-r4/server-auto-download.log` |
+| D02-O | stream-one Native UDP | Udp, no Mux; two associations and variable datagrams of 1/17/128 and 3/33/255 bytes exact | Selected Freedom 463/477; default Blackhole 0/0 | Client/server/probe 0; targets SIGTERM wait-exit 143; `/private/tmp/vless4f5d-xhttp-combinations-rerun/stream-one-plain-native-udp/` |
+| D03-O | stream-one Mux TCP | One Mux parent; two concurrent TCP children, distinct child IDs/target ports, exact echo and independent EOF | Selected Freedom 63/63; default Blackhole 0/0 | Parent bridge reset recorded as `client_disconnect`; child EOF verified; client/server/probe 0; targets SIGTERM wait-exit 143; `/private/tmp/vless4f5d-xhttp-combinations-rerun/stream-one-plain-tcp/` |
+| D02-S | stream-up Native UDP | HTTP/2 GET + POST; command Udp, no Mux; exact variable datagrams and boundaries | Selected Freedom 463/477; default Blackhole 0/0 | Relay/session/socket cleanup; client/server/probe 0; targets SIGTERM wait-exit 143; `/private/tmp/vless4f5d-xhttp-combinations-r2/stream-up-plain-native-udp/` |
+| D02-P | packet-up Native UDP | HTTP/2 sequenced POST + GET; command Udp, no Mux; exact variable datagrams and boundaries | Selected Freedom 463/477; default Blackhole 0/0 | Bounded GET window elapsed; association/session cleanup; client/server/probe 0; targets SIGTERM wait-exit 143; `/private/tmp/vless4f5d-xhttp-combinations-r3/packet-up-native-udp/` |
+| D03-S | stream-up Mux TCP | HTTP/2 GET + POST; one Mux parent and 2 concurrent TCP children; exact bodies | Selected Freedom 63/63; default Blackhole 0/0 | Distinct child IDs; independent EOF and survivor; parent/session cleanup; client/server/probe 0; targets SIGTERM wait-exit 143; `/private/tmp/vless4f5d-xhttp-combinations-rerun/stream-up-plain-tcp/` |
+| D03-P | packet-up Mux TCP | HTTP/2 sequenced POST + GET; one Mux parent and 2 TCP children; exact bodies | Selected Freedom 63/63; default Blackhole 0/0 | Distinct child IDs; independent EOF and survivor; parent/session cleanup; client/server/probe 0; targets SIGTERM wait-exit 143; `/private/tmp/vless4f5d-xhttp-combinations-r2/packet-up-plain-tcp/` |
+| D04-O | stream-one Generic Mux UDP | HTTP/2 POST; one Mux parent; 2 ordinary UDP associations; no GlobalID; exact variable datagrams | Selected Freedom 463/477; default Blackhole 0/0 | Associations isolated and independently closed; client/server/probe 0; targets SIGTERM wait-exit 143; `/private/tmp/vless4f5d-xhttp-combinations-rerun/stream-one-plain-generic-udp/` |
+| D04-S | stream-up Generic Mux UDP | HTTP/2 GET + POST; one Mux parent; 2 independent ordinary UDP associations; no GlobalID | Selected Freedom 463/477; default Blackhole 0/0 | Exact boundaries, survivor and parent cleanup; client/server/probe 0; targets SIGTERM wait-exit 143; `/private/tmp/vless4f5d-xhttp-combinations-rerun/stream-up-plain-generic-udp/` |
+| D04-P | packet-up Generic Mux UDP | HTTP/2 sequenced POST + GET; one Mux parent; 2 ordinary UDP associations; no GlobalID | Selected Freedom 463/477; default Blackhole 0/0 | Exact boundaries and independent termination; client/server/probe 0; targets SIGTERM wait-exit 143; `/private/tmp/vless4f5d-xhttp-combinations-r2/packet-up-plain-generic-udp/` |
+| D05-O | stream-one XUDP | HTTP/2 POST; Mux command with XUDP GlobalIDs; exact datagrams | Selected Freedom 463/477; default Blackhole 0/0 | Two IDs observed; detached associations expired after grace+sweep; client/server/probe 0; targets SIGTERM wait-exit 143; `/private/tmp/vless4f5d-xhttp-combinations-rerun/stream-one-plain-xudp/` |
+| D05-S | stream-up XUDP | HTTP/2 GET + POST; Mux parent with distinct GlobalIDs; exact datagrams | Selected Freedom 463/477; default Blackhole 0/0 | Parent detached; both associations eventually expired; client/server/probe 0; targets SIGTERM wait-exit 143; `/private/tmp/vless4f5d-xhttp-combinations-rerun/stream-up-plain-xudp/` |
+| D05-P | packet-up XUDP | HTTP/2 sequenced POST + GET; Mux parent with GlobalIDs `(2,7,...)` and `(5,19,...)`; exact datagrams | Selected Freedom 463/477; default Blackhole 0/0 | 60s grace+sweep observed; session/parent cleanup; client/server/probe 0; targets SIGTERM wait-exit 143; `/private/tmp/vless4f5d-xhttp-combinations-r2/packet-up-plain-xudp/` |
+| D06-O | stream-one mixed Mux | HTTP/2 POST; one parent with concurrent TCP and Generic UDP children; exact payloads | Selected Freedom 526/540; default Blackhole 0/0 | Distinct child IDs, independent close and survivor; client/server/probe 0; targets SIGTERM wait-exit 143; `/private/tmp/vless4f5d-xhttp-combinations-rerun/stream-one-mixed-sessions/` |
+| D06-S | stream-up mixed Mux | HTTP/2 GET + POST; one parent with concurrent TCP/UDP children; exact TCP body and UDP boundaries | Selected Freedom 526/540; default Blackhole 0/0 | Per-child route attribution, independent close and parent cleanup; client/server/probe 0; targets SIGTERM wait-exit 143; `/private/tmp/vless4f5d-xhttp-combinations-rerun/stream-up-mixed-sessions/` |
+| D06-P | packet-up mixed Mux | HTTP/2 sequenced POST + GET; one parent with concurrent TCP/UDP children; exact payloads | Selected Freedom 526/540; default Blackhole 0/0 | Distinct child IDs, independent close and parent cleanup; client/server/probe 0; targets SIGTERM wait-exit 143; `/private/tmp/vless4f5d-xhttp-combinations-r2/packet-up-mixed-sessions/` |
+
+The first 15-row harness execution is preserved under
+`/private/tmp/vless4f5d-xhttp-combinations/`. Exact child payloads and route
+counters passed, but the runner required a normal Mux EOF log after the client
+closed the HTTP/2 request. Those initial attempts are `HARNESS_FAILURE` and are
+not counted. The corrected harness accepts the client-disconnect bridge
+termination only after child probes prove EOF/association closure. All final
+rows use successful reruns under the case paths in the table above. The
+packet-up Native UDP rerun waits through the existing GET receive timeout; the
+XUDP reruns observe the existing 60-second detach grace and sweep.
+
+The pinned client rejects `packet-down` during config parsing
+(`unsupported mode: packet-down`), before sending XHTTP traffic. The final
+current-release mode report is
+`/private/tmp/vless4f5d-xhttp-modes-r4/report.txt`; named client/server exits
+are retained in its `process-status.log`. A separate accidental run using the
+installed Xray 26.3.27 and default target is retained under
+`/tmp/rust-xray-live-xhttp-smoke-86699`; it is classified
+`ARTIFACT_PROVENANCE_FAILURE` and is not evidence. The first pinned run under
+`/private/tmp/vless4f5d-xhttp-modes-r2` pointed at a stopped local target and
+is retained as `HARNESS_FAILURE`; the exact-target current pinned rerun is the
+`r4` artifact above.
+### Auto and separate-download cases
+
+| Case | Initial/final class | Requested / observed HTTP pattern | Authenticated VLESS result | Payload and route | Lifecycle, exit status, artifact |
+| --- | --- | --- | --- | --- | --- |
+| D07 | REQUIRED_SUPPORTED / PASS | Default client and server settings; HTTP/2 POST `/xhttp/`; actual stream-one | One TCP authentication per logical session, empty flow, Encryption none | 4,096-byte exact request/response SHA-256 `e2a73ee8b9388ddf288b95a3b182de9fef3be583ff30d58c85fe41458748b396`; actual mode and payload in mode report | Official client/server each wait-exit 0; target wait-exit 143; `/private/tmp/vless4f5d-xhttp-modes-r4/` |
+| D08 | REQUIRED_SUPPORTED / PASS | Explicit client `auto`; HTTP/2 POST `/xhttp/`; actual stream-one | One TCP authentication per logical session | Same exact 4,096-byte body; explicit selected Freedom route/stats also pass in D01-O | Client/server 0; target 143; `/private/tmp/vless4f5d-xhttp-modes-r4/` |
+| D09 | REQUIRED_SUPPORTED / PASS | Server mode `auto`; packet-up client emitted POST `/xhttp/{id}/0` and GET `/xhttp/{id}`, both HTTP/2; POST arrived first | Two curl operations each created one logical TCP VLESS authentication; no duplicate dispatch within either session | Both 4,096-byte responses exact; `/private/tmp/vless4f5d-xhttp-server-auto-r2/server-packet-up.log` shows POST then GET and one auth per session | Client/server 0; target 143; named exits in `/private/tmp/vless4f5d-xhttp-server-auto-r2/process-status.log` |
+| D10 | REQUIRED_SUPPORTED / PASS | Client `auto` with the previously tested `downloadSettings`; observed GET attachment plus POST upload, HTTP/2 stream-up | One TCP authentication per logical session | Exact 4,096-byte request/response; source and selected route separately captured in D01-S | Client/server 0; target 143; `/private/tmp/vless4f5d-xhttp-modes-r4/` |
+
+For default, auto, stream-one, stream-up, packet-up and separate-download mode
+cases the common payload and response SHA-256 is
+`e2a73ee8b9388ddf288b95a3b182de9fef3be583ff30d58c85fe41458748b396`. The
+separate-download result establishes only the recorded configuration, not an
+unrestricted settings cross-product. Server `auto` selected packet-up from the
+actual POST/GET request pattern; it is not an independent wire protocol.
+
+### D11 selected Freedom timeout and D12 logical accounting
+
+| Case | Initial/final class | Runtime policy and traffic | Actual expiry/completion | Statistics/source | Artifact |
+| --- | --- | --- | --- | --- | --- |
+| D11-O | REQUIRED_SUPPORTED / PASS | stream-one over REALITY HTTP/2; authenticated user level 0 `connIdle=15s`, selected Freedom level 1 `connIdle=5s`, XHTTP idle 30s; 66 exact paced bytes over 2.729s | Target socket EOF 7.275s after last activity; client HTTP stream EOF 8.258s; client/server exit 0, target SIGINT exit -2 | Loopback OnlineMap is intentionally filtered; D12 provides non-loopback source coverage | `/private/tmp/vless4f5d-freedom-timeout/stream-one/` |
+| D11-S | REQUIRED_SUPPORTED / PASS | stream-up split GET/POST under the same distinct policy values; 66 bytes exact over 2.727s | Target socket EOF 7.273s after last activity; client logical stream EOF 8.255s; no 30s XHTTP expiry wait; client/server 0, target -2 | Existing deterministic test proves queued response drain and GET sender drop on relay completion | `/private/tmp/vless4f5d-freedom-timeout/stream-up/` |
+| D12-O | REQUIRED_SUPPORTED / PASS | stream-one logical VLESS Mux TCP sample; active probe held while API counters were read | Inbound tag `vless-reality-in`; authenticated user `fixture@example.test`; active OnlineMap showed original source `192.168.30.220` and cleared after termination | Inbound 92/59; user 114/98; selected Freedom 63/63; default Blackhole 0/0 | `/private/tmp/vless4f5d-xhttp-accounting-lan/stream-one/` |
+| D12-S | REQUIRED_SUPPORTED / PASS | stream-up logical VLESS Mux TCP sample; GET source attached to the logical session | Same source visible while active and removed after close | Inbound 92/59; user 114/98; selected 63/63; default 0/0 | `/private/tmp/vless4f5d-xhttp-accounting-lan/stream-up/` |
+| D12-P | REQUIRED_SUPPORTED / PASS | packet-up logical VLESS Mux TCP sample; active read allowed for the existing 30s download GET window | OnlineMap cleared after session termination | Inbound 92/59; user 114/98; selected 63/63; default 0/0 | `/private/tmp/vless4f5d-xhttp-accounting-lan/packet-up-r2/` |
+
+The current-release logical-boundary test is
+`xhttp_inbound_counters_measure_logical_vless_stream_without_http_framing`:
+HTTP headers and HTTP/2 frames are excluded from inbound bytes, VLESS framing
+is included, and user/outbound counters keep their own boundaries. Counter
+reset and persistence behavior is exercised through StatsService. The prior
+paired pinned-Go/Rust stream-one values `233/228` inbound and `207/226` user
+and selected outbound remain tied to their exact prior fixture; they are not
+reused as 5D payload totals because accounting production code did not change.
+Deterministic GET-first/upload-first tests continue to prove distinct upload
+and download peers choose the GET source. The official client uses the same
+source on both legs. No forwarded-address header was trusted.
+
+### D13-D17 dynamic runtime and API
+
+| Case | Initial/final class | Actual behavior and route evidence | Lifecycle/status | Artifact or test |
+| --- | --- | --- | --- | --- |
+| D13 dynamic plain VLESS | REQUIRED_SUPPORTED / PASS | HandlerService AddInbound created a plain raw/TCP listener; pinned Xray 26.9.9 delivered a 4,096-byte exact echo through the shared router | RemoveInbound succeeded, listener port rebound; client/server 0, local echo and REALITY targets -15 (SIGTERM); same release/client hashes as above | `/private/tmp/vless4f5d-dynamic-plain-r2/` |
+| D14 dynamic REALITY | REQUIRED_SUPPORTED / PASS | HandlerService-created raw/TCP REALITY listener; pinned client used matching `xtls-rprx-vision`; actual Tcp command and exact 4,096-byte response | RemoveInbound and listener reuse passed; client/server 0, local echo and REALITY targets -15 (SIGTERM) | `/private/tmp/vless4f5d-dynamic-reality-vision/` |
+| D14 empty-flow attempt | REQUIRED_SUPPORTED / CLIENT_CONFIGURATION_FAILURE | First client omitted flow while the RemnaNode-shaped dynamic runtime inferred Vision; accepted REALITY log showed `request_flow=""` versus `account_flow="xtls-rprx-vision"`, then closed before dispatch | No fallback or payload success claimed; retry with matching explicit Vision is the D14 pass above | Failed attempt retained under `/private/tmp/vless4f5d-dynamic-reality/` |
+| D15 dynamic XHTTP | REQUIRED_SUPPORTED / PASS | HandlerService AddInbound created dynamic XHTTP/REALITY; official client used HTTP/2 stream-one; actual Tcp command and exact 4,096-byte echo | RemoveInbound and socket rebind passed; client/server 0, local echo and REALITY targets -15 (SIGTERM) | `/private/tmp/vless4f5d-dynamic-xhttp-r3/` |
+| D16 dynamic user/outbound/routing | REQUIRED_SUPPORTED / PASS | HandlerService AddOutbound, AddInbound, dynamic user and RoutingService rule selected the added Freedom outbound; TestRoute matched actual VLESS traffic and exact `route`/`reply`; counters attributed to selected outbound | User removal blocks future authentication; outbound and handler removals clean up; failed config leaves no partial objects | `cargo test --test api_handler_crud` 10/10; `cargo test --test routing_transport` 10/10; `cargo test --test routing_dataplane` 13/13 |
+| D17 external API | REQUIRED_SUPPORTED / PASS | Pinned Xray CLI + grpcurl covered HandlerService, RoutingService, StatsService and ObservatoryService, dynamic user data plane, counter reset, online stats, balancer and health integration | Current release binary was explicitly supplied; 11/11 pass, one filtered harness test; grpcurl `/opt/homebrew/bin/grpcurl` | Exact command output retained in execution log; no live RemnaNode deployment claimed |
+| RemnaNode fixture contract | DETERMINISTIC_ONLY / PASS | Current RemnaNode 3.3.2 configs and flow fixtures parse/validate | No deployment claim | `cargo test --test remnanode_compat` 3/3; `cargo test --test vless_flow_remna` 3/3 |
+
+### Required negatives, deterministic-only and conditional rows
+
+| Case/boundary | Classification | Evidence and observed rejection layer |
+| --- | --- | --- |
+| Startup JSON plain VLESS raw/TCP | REQUIRED_NEGATIVE / PASS | `startup_plain_vless_and_tls_only_inbounds_are_explicitly_rejected`; explicit dynamic HandlerService-only message before listener creation |
+| TLS-only VLESS | REQUIRED_NEGATIVE / PASS | Same normalization test; explicit Unsupported result |
+| Plaintext or TLS-only XHTTP | REQUIRED_NEGATIVE / PASS | `xhttp_rejects_non_reality_security_during_normalization`; startup/API normalization rejects before listener registration, no raw downgrade |
+| Vision or VLESS Encryption over XHTTP | REQUIRED_NEGATIVE / PASS | Vision config and HandlerService tests plus `xhttp_reality_rejects_vless_encryption_at_startup`; no listener/downgrade |
+| REALITY over gRPC/WebSocket | REQUIRED_NEGATIVE / PASS | `first_reality_inbound_runtime_rejects_grpc_transport`, `first_reality_inbound_runtime_rejects_websocket_transport`; explicit error before listener |
+| XHTTP packet-down | UNSUPPORTED / PASS | Pinned client 26.9.9 rejects config (`unsupported mode: packet-down`) before sending; deterministic server request returns HTTP 501 and never bridges VLESS |
+| XHTTP XMUX | UNSUPPORTED / PASS | `xmux_returns_unsupported_without_bridge`; not VLESS Mux |
+| HTTP/3 XHTTP server | UNSUPPORTED / PASS | New `xhttp_http3_server_network_is_explicitly_rejected` test covers `h3` and `http3`; normalization returns explicit unknown transport error |
+| HTTP/1.1 stream-one chunked upload | REQUIRED_NEGATIVE / PASS | New `stream_one_http1_chunked_upload_is_explicitly_unsupported`; server returns 501 before VLESS dispatch |
+| HTTP/1.1 packet-up chunked upload | DETERMINISTIC_ONLY / PASS | Seven local parser/integration tests preserve bounded chunk parsing, malformed/oversize/EOF behavior; no official H1 origin claim |
+| Generic Mux UDP empty OptionData | DETERMINISTIC_ONLY / PASS | `generic_mux_udp_zero_length_datagram_and_unknown_keep_are_consumed`; exact present-empty datagram boundary maintained. The official SOCKS client did not round-trip its Native UDP empty-datagram attempt; nonempty variable datagrams passed all Native UDP rows |
+| XUDP empty keep / GlobalID lifecycle | DETERMINISTIC_ONLY / PASS | XUDP-specific keep tests retain its own frame semantics; GlobalID rows pass live and expire after grace+sweep |
+| Local IPv6 XHTTP UDP | CONDITIONAL_ENVIRONMENT / PASS | Native UDP stream-one to `::1`; exact datagrams 2/17/255 bytes, `command=Udp`, selected 274/289, Blackhole 0/0, all sockets closed; `/private/tmp/vless4f5d-xhttp-native-udp-ipv6-r2/` |
+| External UDP/443 | CONDITIONAL_ENVIRONMENT / NOT_RUN | Prior documented external network restriction; no repeated retry. Local IPv4/IPv6 paths are separate evidence |
+| REALITY accepted-path and XHTTP lifecycle negatives | DETERMINISTIC_ONLY / PASS | Full suite preserves malformed VLESS/no-fallback, failed VLESS auth without HTTP success, duplicate GET, abandoned leg cancellation, expiry, ID reuse, stale-worker ownership, bounded queues and listener shutdown; no validation case falls back after REALITY acceptance |
+
+### Validation, fixes and resource cleanup
+
+- 5D made no production Rust code changes. Rust changes add only the HTTP/1.1
+  stream-one rejection regression and `h3`/`http3` normalization tests. The
+  random-mode resumed 0RTT frame XOR correction from 5C remains untouched;
+  `zero_rtt_random_download_uses_frame_level_xor_after_prewrite` passed and the
+  focused adjacent Encryption suite passed 204/204.
+- Targeted suites: `cargo test --lib transport::xhttp` 145/145;
+  `cargo test --lib vless::inbound` 45/45; `cargo test --lib vless::udp` 40/40;
+  `cargo test --lib mux::` 150 passed, 0 failed, 1 ignored;
+  `cargo test --lib freedom` 24/24; `cargo test --lib vless::encryption` 204/204;
+  `cargo test --test api_handler_crud` 10/10; RoutingService 8/8; StatsService
+  19/19; ObservatoryService 17/17; HTTP/1.1 fixture 7/7; external APIs 11/11;
+  RemnaNode fixtures 3/3 and VLESS flow fixtures 3/3. Smoke acceptance Python
+  tests passed 6/6.
+- `bash scripts/check-project-consistency.sh` exited 0 after formatting. Its
+  full workspace run reported 42 suite summaries: 2,196 passed, 0 failed,
+  16 ignored. The 11 external API tests are ignored by default and were run
+  separately above; the other five ignored tests are performance benchmarks.
+  An earlier full consistency attempt also passed its Cargo tests but returned
+  failure because rustfmt requested formatting on the new HTTP/3 test. The test
+  was formatted and the final full gate passed.
+- Static checks passed: `cargo fmt --all -- --check`,
+  `cargo check --workspace --all-targets`,
+  `cargo clippy --workspace --all-targets -- -D warnings`,
+  `cargo build --release`, Python smoke acceptance 6/6, shell syntax checks,
+  Python compilation checks, and `git diff --check`. Release SHA-256 remains
+  `e152f2f3ef23850d562e5435fd5fecc43d840a496f554ecdf067941414722929`.
+- Case harness failures were retained and classified: the initial Mux completion
+  assertion and packet-up cleanup window were `HARNESS_FAILURE` and passed on
+  corrected, bounded reruns; initial D01 selector attempts invoked Mux and are
+  not counted; a five-second packet-up EOF wait was corrected to respect the
+  existing 30-second download GET timeout. A run with the stopped local echo
+  target is not counted. A separate shell environment mistake selected the
+  installed older Xray 26.3.27; that artifact is `ARTIFACT_PROVENANCE_FAILURE`
+  and is not used. All final live rows use only Xray 26.9.9 and release SHA
+  above. The initial sandbox denial for external API socket binds was followed
+  by an approved run of the same suite, which passed 11/11.
+- The D11 rebind helper reported several false values while TCP sockets were in
+  reuse delay. `lsof -nP -iTCP -sTCP:LISTEN` showed no stage-owned listener on
+  those ports; target socket EOF and client EOF were directly observed. No
+  process was terminated outside stage-owned handles.
+- Final current repository state is branch `experiment`, local HEAD and freshly
+  fetched `origin/experiment` both
+  `89fde31a69d1da910ec45674a2ca213e658cdbec`, divergence `0 0`; initial
+  worktree was clean. Current changes are docs, the existing live smoke
+  harnesses, and two unit regressions. No production transport/runtime source
+  changed. Client/server/probe statuses and per-case artifacts are listed above;
+  every required live row uses the same tested release and pinned client.
+
+### Handoff
+
+VLESS-4F.5D is **READY** for its scoped HTTP/2-over-REALITY and dynamic-runtime
+matrix. VLESS-4F.5 overall and VLESS-4F overall remain **NOT_READY** pending
+5E and 4F.6. Do not begin 5E as part of this stage.

@@ -261,7 +261,7 @@ and environment, so it is not a universal live CI claim.
 | raw / legacy TCP with REALITY | Working | — |
 | Plain raw/TCP without REALITY | HandlerService dynamic path only | Scoped support |
 | XHTTP `stream-one`, `stream-up`, `packet-up`, server `auto` over REALITY HTTP/2 | Experimental, LIVE PASS | TRANSPORT GAP; stream-up selected Freedom expiry and response EOF verified in 4F.4E |
-| Native UDP and VLESS Mux TCP / generic UDP / XUDP over tested XHTTP `stream-one` | Experimental, LIVE PASS | TRANSPORT GAP |
+| Ordinary TCP, Native UDP, VLESS Mux TCP, generic Mux UDP, XUDP, and mixed Mux TCP/UDP over XHTTP `stream-one`, `stream-up`, and `packet-up` | Experimental, LIVE PASS (18/18 scoped HTTP/2 candidates in 5D) | TRANSPORT GAP |
 | XHTTP HTTP/1.1 packet-up chunked upload | Partial, DETERMINISTIC PASS | TRANSPORT GAP |
 | XHTTP packet-down, XHTTP XMUX | Gated/unavailable | TRANSPORT GAP |
 | Vision or VLESS Encryption over XHTTP | Rejected at startup | TRANSPORT GAP |
