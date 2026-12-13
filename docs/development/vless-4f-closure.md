@@ -4226,11 +4226,11 @@ VLESS-4F READY.
 - N07 command combinations were checked against pinned Xray source
   `proxy/vless/inbound/inbound.go` and `proxy/vless/outbound/outbound.go`:
   inbound Vision explicitly rejects `RequestCommandUDP`; Vision Mux permits
-  only XUDP UDP children (`isMuxAndNotXUDP`); ordinary Vision TCP remains
-  supported. The pinned outbound converts Vision SOCKS UDP to Mux, so the
-  stock client could not originate a native `Udp` negative. The server flow
-  validator regression covers that rejection; A07 covers the permitted
-  Vision+XUDP path.
+  UDP child substreams, while `isMuxAndNotXUDP` rejects TCP children; ordinary
+  Vision TCP remains supported. The pinned outbound converts Vision SOCKS UDP
+  to Mux, so the stock client could not originate a native `Udp` negative.
+  Deterministic Mux tests cover Generic UDP acceptance and TCP-child rejection;
+  A07 covers the permitted Vision+XUDP path live.
 - Local IPv6 TCP/UDP loopback was available. Native UDP, Generic Mux UDP, and
   XUDP to `[::1]` all passed exact payload and runtime-path checks. External
   UDP/443 was not retried because the previous environment record already
@@ -4293,3 +4293,258 @@ VLESS-4F.5 remains NOT_READY pending its separate 5B, 5C, 5D, and 5E stages;
 VLESS-4F remains NOT_READY pending the final closure and 4F.6 smoke runs. The
 plain VLESS evidence is complete enough for VLESS-4F.5B to begin as a separate
 stage. No VLESS Encryption case was executed here.
+
+## VLESS-4F.5B — VLESS Encryption Fresh 1RTT Interoperability
+
+### Frozen candidate matrix
+
+Initial state: branch `experiment`, local HEAD and freshly fetched
+`origin/experiment` both `b9b62dffcf59a8364f00257bb47744fa508556ae`, divergence
+`0 0`, clean worktree before this section and harness work. The fetch succeeded
+after the sandbox denied the initial metadata write. The independently supplied
+published baseline matches the fetched branch.
+
+Pinned source: Xray-core 26.9.9 at
+`52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120`; REALITY reference remains
+`8cdf7bf9c7f09cb9814bf08c3eb877f68b85fba8`. The Xray checkout is
+`/private/tmp/vless4d2-upstream/xray-core`. Its VLESS Encryption server
+`ClientInstance.XorMode` changes NFS relay appearance and the `random` XOR
+connection wrapper before returning a `CommonConn`; the subsequent inbound
+path parses Addons and `RequestCommand` independently. `proxy/vless/inbound/inbound.go`
+allows Vision TCP, rejects Vision `RequestCommandUDP`, and allows Vision Mux UDP
+children while rejecting TCP children through `isMuxAndNotXUDP`. No
+appearance-mode condition is present in those flow/command checks. Rust follows
+the same layer boundary: `handshake_and_wrap`
+returns an encrypted stream before shared VLESS parse/dispatch, with explicit
+Vision command checks. Thus the 24 listed appearance/command candidates have
+implementation paths; prior lack of mode-specific live evidence is classified
+`IMPLEMENTED_UNVERIFIED`, not `UNSUPPORTED`.
+
+Pinned source files inspected: [Xray Encryption server](https://github.com/XTLS/Xray-core/blob/52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120/proxy/vless/encryption/server.go), [VLESS inbound](https://github.com/XTLS/Xray-core/blob/52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120/proxy/vless/inbound/inbound.go), and [VLESS outbound flow validation](https://github.com/XTLS/Xray-core/blob/52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120/proxy/vless/outbound/outbound.go). The pinned Xray `go.mod` and `go.sum` resolve REALITY to `v0.0.0-20260908062103-8cdf7bf9c7f0`; the source is cached at `/Users/iphizic/go/pkg/mod/github.com/xtls/reality@v0.0.0-20260908062103-8cdf7bf9c7f0`. The [upstream REALITY commit](https://github.com/XTLS/REALITY/commit/8cdf7bf9c7f09cb9814bf08c3eb877f68b85fba8) was checked against that pin.
+
+This matrix is frozen before 5B live execution. A fresh official Xray process
+and fresh per-case client config are required for every row. VLESS Encryption
+handshake evidence must be the server's `VLESS encryption 1-RTT handshake
+complete` marker; REALITY TLS completion alone is not evidence. All listed
+commands are after successful Encryption: `Tcp` for B01/B02, `Udp` for B03,
+and `Mux` for B04–B08. B07's Vision Mux must carry XUDP children. No 0RTT case
+is part of this matrix. Generated client configs use the pinned stock syntax
+`mlkem768x25519plus.<native|xorpub|random>.1rtt`; the server's corresponding
+appearance setting is generated from the same supported mode selector. The
+fixture's secret NFS material is not copied into this ledger.
+
+| Case | Data path | Flow | Appearance | Initial classification | Final classification / frozen expectation | Evidence required |
+| --- | --- | --- | --- | --- | --- | --- |
+| B01-N | Ordinary TCP | empty | native | REQUIRED_SUPPORTED | REQUIRED_SUPPORTED; fresh 1RTT, Tcp, encrypted common stream | Exact request/response, selected route/counters, handshake and cleanup |
+| B01-X | Ordinary TCP | empty | xorpub | REQUIRED_SUPPORTED | REQUIRED_SUPPORTED; fresh 1RTT, Tcp, encrypted common stream | Same as B01-N; actual xorpub config |
+| B01-R | Ordinary TCP | empty | random | REQUIRED_SUPPORTED | REQUIRED_SUPPORTED; fresh 1RTT, Tcp, encrypted common stream | Same as B01-N; actual random config |
+| B02-N | Vision TCP | Vision | native | REQUIRED_SUPPORTED | REQUIRED_SUPPORTED; fresh 1RTT, Tcp, Vision relay | Exact body, Vision path, route/accounting, cleanup |
+| B02-X | Vision TCP | Vision | xorpub | IMPLEMENTED_UNVERIFIED | REQUIRED_SUPPORTED; official client PASS | Same as B02-N; no Encryption bypass |
+| B02-R | Vision TCP | Vision | random | IMPLEMENTED_UNVERIFIED | REQUIRED_SUPPORTED; official client PASS | Same as B02-N; no Encryption bypass |
+| B03-N | Native UDP | empty | native | REQUIRED_SUPPORTED | REQUIRED_SUPPORTED; fresh 1RTT, Udp | Exact variable datagrams/boundaries, route, cancellation, release |
+| B03-X | Native UDP | empty | xorpub | IMPLEMENTED_UNVERIFIED | REQUIRED_SUPPORTED; official client PASS | Same as B03-N; cone rewriting disabled only here |
+| B03-R | Native UDP | empty | random | IMPLEMENTED_UNVERIFIED | REQUIRED_SUPPORTED; official client PASS | Same as B03-N; cone rewriting disabled only here |
+| B04-N | Mux TCP | empty | native | REQUIRED_SUPPORTED | REQUIRED_SUPPORTED; fresh 1RTT, Mux | Same-parent concurrent children, exact data, routes, cleanup |
+| B04-X | Mux TCP | empty | xorpub | IMPLEMENTED_UNVERIFIED | REQUIRED_SUPPORTED; official client PASS | Same as B04-N |
+| B04-R | Mux TCP | empty | random | IMPLEMENTED_UNVERIFIED | REQUIRED_SUPPORTED; official client PASS | Same as B04-N |
+| B05-N | Generic Mux UDP | empty | native | REQUIRED_SUPPORTED | REQUIRED_SUPPORTED; fresh 1RTT, Mux | Two associations, no GlobalID, exact datagrams, cleanup |
+| B05-X | Generic Mux UDP | empty | xorpub | IMPLEMENTED_UNVERIFIED | REQUIRED_SUPPORTED; official client PASS | Same as B05-N |
+| B05-R | Generic Mux UDP | empty | random | IMPLEMENTED_UNVERIFIED | REQUIRED_SUPPORTED; official client PASS | Same as B05-N |
+| B06-N | XUDP | empty | native | REQUIRED_SUPPORTED | REQUIRED_SUPPORTED; fresh 1RTT, Mux | Two GlobalIDs, exact datagrams, detach/release |
+| B06-X | XUDP | empty | xorpub | IMPLEMENTED_UNVERIFIED | REQUIRED_SUPPORTED; official client PASS | Same as B06-N |
+| B06-R | XUDP | empty | random | IMPLEMENTED_UNVERIFIED | REQUIRED_SUPPORTED; official client PASS | Same as B06-N |
+| B07-N | Vision plus XUDP | Vision | native | IMPLEMENTED_UNVERIFIED | REQUIRED_SUPPORTED; official client PASS | Fresh 1RTT, Vision flow, Mux/XUDP GlobalIDs, exact payload |
+| B07-X | Vision plus XUDP | Vision | xorpub | IMPLEMENTED_UNVERIFIED | REQUIRED_SUPPORTED; official client PASS | Same as B07-N |
+| B07-R | Vision plus XUDP | Vision | random | IMPLEMENTED_UNVERIFIED | REQUIRED_SUPPORTED; official client PASS | Same as B07-N |
+| B08-N | Mixed Mux TCP and Generic UDP | empty | native | IMPLEMENTED_UNVERIFIED | REQUIRED_SUPPORTED; official client PASS | One parent, concurrent distinct children, exact data/routes/cleanup |
+| B08-X | Mixed Mux TCP and Generic UDP | empty | xorpub | IMPLEMENTED_UNVERIFIED | REQUIRED_SUPPORTED; official client PASS | Same as B08-N |
+| B08-R | Mixed Mux TCP and Generic UDP | empty | random | IMPLEMENTED_UNVERIFIED | REQUIRED_SUPPORTED; official client PASS | Same as B08-N |
+
+Source-backed restrictions outside the cross-product are retained: Vision
+native UDP and Vision Mux TCP children are rejected. Vision Generic Mux UDP and
+XUDP child paths are supported by the Rust dispatcher; generic UDP acceptance
+is deterministic-only here, while B07 supplies live Vision+XUDP evidence in
+all three appearance modes. The stock Xray client is not modified. All 24
+candidate combinations completed with fresh-client 1RTT evidence; every row is
+now `REQUIRED_SUPPORTED` for this forward server scope.
+
+### 5B execution ledger
+
+**Status: READY.** This closes only the 5B fresh 1RTT server-side matrix; it
+does not close VLESS-4F.5 overall and makes no live 0RTT claim.
+
+Release identity R1 for every row: SHA-256
+`d56a182364cd902d25b2e156e5ad9dd194aeac4b32767bfebbc8a9306018b231`.
+Official client identity C1 for every row: SHA-256
+`7616e4d8d5b8bedaee14ebe167954e24f35ccea58cdb941600e2ff76509fc31c`.
+All were executed against fresh Xray client processes and independent case
+configs. Rust logs separately record REALITY TLS completion, selected REALITY
+key share group `X25519MLKEM768`, VLESS Encryption `1-RTT handshake complete`,
+auth, flow, command, and runtime markers. The TLS cipher suite was
+`TLS_AES_256_GCM_SHA384`. The stock client completed the ticket-bearing 1RTT
+response; ticket bytes remained opaque and were not reused between client
+processes. No shared secret, ticket, or private key was recorded.
+
+TCP payload rows use an exact 65,536-byte deterministic body, SHA-256
+`0bca3b5b2577c1341e7c61a10d9b664333ab04ed8976c8b594a75353dc2fb0ef`.
+Native UDP rows echoed exact datagrams with lengths 1, 17, and 255 and retained
+each boundary and hash. Generic Mux UDP rows used two independent associations
+and exact 1/17/255-byte datagrams per association, with no XUDP GlobalID
+markers. XUDP rows used two distinct GlobalIDs and exact variable-sized
+datagrams. Vision+XUDP rows carried the Vision flow and XUDP markers on the
+same encrypted parent. The stock client did not round-trip an empty UDP packet;
+existing deterministic present-empty OptionData and XUDP Keep tests remain the
+evidence for those protocol-specific semantics.
+
+The expected and observed route matched: `matrix-freedom` for the TCP/UDP
+runner and `mux-alt-direct` for the Mux runner. The TCP/UDP fixture authenticated
+user level 1 while Freedom used `userLevel: 0`; its route matched both the
+authenticated email and original source `127.0.0.1/32`. Selected-outbound
+counters and authenticated user counters increased while the connection was
+live. The configured `matrix-blackhole` default outbound remained at 0/0.
+Inbound raw/REALITY totals retain the established transport-accounting
+boundary; randomized handshake overhead was not compared to application-byte
+counters. Mixed-Mux tests used one
+parent and concurrent TCP/Generic UDP children, verified distinct child
+identities and target connections, independent termination, and surviving
+child traffic. All required harness probes exited 0; official Xray and Rust
+server processes were reaped with wait status 0. Owned local targets were
+terminated with SIGTERM and wait status 143. The encrypted HTTP rows preserved
+both request and exact response bytes; HTTP status by itself was not accepted.
+
+| Case | Final classification | Transport/security/flow/appearance | Actual command and runtime path | Payload, route, counters | Lifecycle and exits | Artifact directory | Binary identity | Result |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| B01-N | REQUIRED_SUPPORTED | raw/TCP + REALITY (X25519MLKEM768) + Encryption fresh 1RTT; empty; native | Tcp; encrypted raw relay then shared VLESS TCP dispatcher | 65,536 bytes exact SHA above; matrix-freedom + user positive; blackhole 0 | client/server/curl 0; target SIGTERM 143; relay complete | `/private/tmp/vless4f5b-final-native` | R1/C1 | PASS |
+| B01-X | REQUIRED_SUPPORTED | raw/TCP + REALITY (X25519MLKEM768) + Encryption fresh 1RTT; empty; xorpub | Tcp; xorpub NFS appearance then same encrypted raw relay | same exact body; selected/user positive; blackhole 0 | client/server/curl 0; target 143 | `/private/tmp/vless4f5b-final-xorpub` | R1/C1 | PASS |
+| B01-R | REQUIRED_SUPPORTED | raw/TCP + REALITY (X25519MLKEM768) + Encryption fresh 1RTT; empty; random | Tcp; random appearance wrapper then same encrypted raw relay | same exact body; selected/user positive; blackhole 0 | client/server/curl 0; target 143 | `/private/tmp/vless4f5b-final-random` | R1/C1 | PASS |
+| B02-N | REQUIRED_SUPPORTED | raw/TCP + REALITY (X25519MLKEM768) + Encryption fresh 1RTT; Vision; native | Tcp; encrypted Vision padded relay; VLESS Encryption remains in stream path | same exact body; matrix-freedom + authenticated Vision user positive; blackhole 0 | client/server/curl 0; clean relay; target 143 | `/private/tmp/vless4f5b-final-native` | R1/C1 | PASS |
+| B02-X | REQUIRED_SUPPORTED | raw/TCP + REALITY (X25519MLKEM768) + Encryption fresh 1RTT; Vision; xorpub | Tcp; xorpub appearance then encrypted Vision relay | same exact body; selected/user positive; blackhole 0 | client/server/curl 0; target 143 | `/private/tmp/vless4f5b-final-xorpub` | R1/C1 | PASS |
+| B02-R | REQUIRED_SUPPORTED | raw/TCP + REALITY (X25519MLKEM768) + Encryption fresh 1RTT; Vision; random | Tcp; random appearance then encrypted Vision relay | same exact body; selected/user positive; blackhole 0 | client/server/curl 0; target 143 | `/private/tmp/vless4f5b-final-random` | R1/C1 | PASS |
+| B03-N | REQUIRED_SUPPORTED | raw/TCP + REALITY (X25519MLKEM768) + Encryption fresh 1RTT; empty; native | Udp; native VLESS UDP relay (not Mux) | 1/17/255-byte exact datagrams and boundaries; matrix-freedom/user positive; blackhole 0 | probe/client/server 0; owned targets 143; association cancelled | `/private/tmp/vless4f5b-final-native` | R1/C1 | PASS |
+| B03-X | REQUIRED_SUPPORTED | raw/TCP + REALITY (X25519MLKEM768) + Encryption fresh 1RTT; empty; xorpub | Udp; native VLESS UDP relay (cone disabled for client) | same exact datagrams; selected/user positive; blackhole 0 | probe/client/server 0; targets 143; association cancelled | `/private/tmp/vless4f5b-final-xorpub` | R1/C1 | PASS |
+| B03-R | REQUIRED_SUPPORTED | raw/TCP + REALITY (X25519MLKEM768) + Encryption fresh 1RTT; empty; random | Udp; native VLESS UDP relay (cone disabled for client) | same exact datagrams; selected/user positive; blackhole 0 | probe/client/server 0; targets 143; association cancelled | `/private/tmp/vless4f5b-final-random` | R1/C1 | PASS |
+| B04-N | REQUIRED_SUPPORTED | raw/TCP + REALITY (X25519MLKEM768) + Encryption fresh 1RTT; empty; native | Mux; two concurrent TCP children under one encrypted parent | exact child payloads; mux-alt-direct/user counters positive; blackhole 0 | distinct sessions/targets; child end isolated; survivor active; parent cleanup; wait exits 0 | `/private/tmp/vless4f5b-mux-native` | R1/C1 | PASS |
+| B04-X | REQUIRED_SUPPORTED | raw/TCP + REALITY (X25519MLKEM768) + Encryption fresh 1RTT; empty; xorpub | Mux; two TCP child sessions under xorpub parent | exact payloads; selected/user positive; blackhole 0 | same-parent isolation/cleanup; client/server/probe 0 | `/private/tmp/vless4f5b-mux-xorpub` | R1/C1 | PASS |
+| B04-R | REQUIRED_SUPPORTED | raw/TCP + REALITY (X25519MLKEM768) + Encryption fresh 1RTT; empty; random | Mux; two TCP child sessions under random parent | exact payloads; selected/user positive; blackhole 0 | same-parent isolation/cleanup; client/server/probe 0 | `/private/tmp/vless4f5b-mux-random` | R1/C1 | PASS |
+| B05-N | REQUIRED_SUPPORTED | raw/TCP + REALITY (X25519MLKEM768) + Encryption fresh 1RTT; empty; native | Mux; Generic UDP associations (GlobalID absent) | two isolated associations; seven varied datagrams exact; selected/user positive; blackhole 0 | independent end/survivor; parent cleanup; empty echo unsupported by stock client | `/private/tmp/vless4f5b-mux-native` | R1/C1 | PASS |
+| B05-X | REQUIRED_SUPPORTED | raw/TCP + REALITY (X25519MLKEM768) + Encryption fresh 1RTT; empty; xorpub | Mux; Generic UDP associations (GlobalID absent) | same exact association evidence; selected/user positive; blackhole 0 | independent lifecycle; client/server/probe 0 | `/private/tmp/vless4f5b-mux-xorpub` | R1/C1 | PASS |
+| B05-R | REQUIRED_SUPPORTED | raw/TCP + REALITY (X25519MLKEM768) + Encryption fresh 1RTT; empty; random | Mux; Generic UDP associations (GlobalID absent) | same exact association evidence; selected/user positive; blackhole 0 | independent lifecycle; client/server/probe 0 | `/private/tmp/vless4f5b-mux-random` | R1/C1 | PASS |
+| B06-N | REQUIRED_SUPPORTED | raw/TCP + REALITY (X25519MLKEM768) + Encryption fresh 1RTT; empty; native | Mux; XUDP substreams with GlobalIDs | two distinct IDs; exact variable datagrams; selected/user positive; blackhole 0 | owner detach/grace cleanup markers; parent cleanup; exits 0 | `/private/tmp/vless4f5b-mux-native` | R1/C1 | PASS |
+| B06-X | REQUIRED_SUPPORTED | raw/TCP + REALITY (X25519MLKEM768) + Encryption fresh 1RTT; empty; xorpub | Mux; XUDP substreams with GlobalIDs | two distinct IDs; exact payloads; selected/user positive; blackhole 0 | detach/release markers and parent cleanup | `/private/tmp/vless4f5b-mux-xorpub` | R1/C1 | PASS |
+| B06-R | REQUIRED_SUPPORTED | raw/TCP + REALITY (X25519MLKEM768) + Encryption fresh 1RTT; empty; random | Mux; XUDP substreams with GlobalIDs | two distinct IDs; exact payloads; selected/user positive; blackhole 0 | detach/release markers and parent cleanup | `/private/tmp/vless4f5b-mux-random` | R1/C1 | PASS |
+| B07-N | REQUIRED_SUPPORTED | raw/TCP + REALITY (X25519MLKEM768) + Encryption fresh 1RTT; Vision; native | Mux; Vision+XUDP, no TCP warmup child | two distinct GlobalIDs; exact datagrams; matrix-freedom/user positive; blackhole 0 | distinct XUDP associations and parent clean; probe/client/server 0 | `/private/tmp/vless4f5b-final-native` | R1/C1 | PASS |
+| B07-X | REQUIRED_SUPPORTED | raw/TCP + REALITY (X25519MLKEM768) + Encryption fresh 1RTT; Vision; xorpub | Mux; Vision+XUDP | two distinct GlobalIDs; exact datagrams; selected/user positive; blackhole 0 | clean detach and parent shutdown; exits 0 | `/private/tmp/vless4f5b-final-xorpub` | R1/C1 | PASS |
+| B07-R | REQUIRED_SUPPORTED | raw/TCP + REALITY (X25519MLKEM768) + Encryption fresh 1RTT; Vision; random | Mux; Vision+XUDP | two distinct GlobalIDs; exact datagrams; selected/user positive; blackhole 0 | clean detach and parent shutdown; exits 0 | `/private/tmp/vless4f5b-final-random` | R1/C1 | PASS |
+| B08-N | REQUIRED_SUPPORTED | raw/TCP + REALITY (X25519MLKEM768) + Encryption fresh 1RTT; empty; native | Mux; one parent with concurrent TCP and Generic UDP children | exact TCP + 1/17/128 and 3/33/255/26 UDP bytes; selected/user positive; blackhole 0 | child identities isolated; independent end/survivor; parent cleanup; exits 0 | `/private/tmp/vless4f5b-mux-native` | R1/C1 | PASS |
+| B08-X | REQUIRED_SUPPORTED | raw/TCP + REALITY (X25519MLKEM768) + Encryption fresh 1RTT; empty; xorpub | Mux; same-parent TCP+Generic UDP | exact mixed payloads; selected/user positive; blackhole 0 | isolated child lifecycle and parent cleanup | `/private/tmp/vless4f5b-mux-xorpub` | R1/C1 | PASS |
+| B08-R | REQUIRED_SUPPORTED | raw/TCP + REALITY (X25519MLKEM768) + Encryption fresh 1RTT; empty; random | Mux; same-parent TCP+Generic UDP | exact mixed payloads; selected/user positive; blackhole 0 | isolated child lifecycle and parent cleanup | `/private/tmp/vless4f5b-mux-random` | R1/C1 | PASS |
+
+### Negative matrix and deterministic-only evidence
+
+| Case | Expected rejection boundary | Actual behavior | Fallback result | Evidence / result |
+| --- | --- | --- | --- | --- |
+| E01 | REALITY accepted; invalid Encryption NFS/key material | Official client reached TLS application stream; server rejected AEAD, did not emit Encryption completion or enter VLESS dispatch; request exit 56/HTTP 000 | No camouflage fallback and no plaintext forwarding | `/private/tmp/vless4f5b-negative-wrong-nfs-key`; PASS |
+| E02 | Initial Encryption handshake malformed | Parser rejects invalid/truncated handshake fields before completion | Not a successful fallback/dispatch path | `tests/unit/vless/encryption/malformed_handshake.rs`; PASS |
+| E03 | Initial Encryption handshake truncated | EOF in IV, X25519 relay, encrypted length/body is rejected | No successful VLESS dispatch | Same deterministic malformed-handshake suite; PASS |
+| E04 | Encryption record authentication invalid | Tampered tag/AAD/ciphertext and mid-record EOF rejected after handshake boundary | `encrypted_traffic_decrypt_failure_does_not_fallback` confirms accepted REALITY remains closed | `tests/unit/vless/encryption/malformed_traffic.rs`, `runtime_integration.rs`; PASS |
+| E05 | Successful fresh Encryption then invalid UUID | Authentication fails after the 1RTT marker; no route relay | Accepted path does not fallback | `encrypted_unknown_vless_uuid_fails_after_fresh_1rtt`; PASS |
+| E06 | Successful fresh Encryption then incompatible Vision flow | Flow validation rejects after Encryption, before transport relay | No fallback | `encrypted_incompatible_vless_flow_fails_after_fresh_1rtt`; PASS |
+| E07 | Successful fresh Encryption + Vision + native UDP command | Vision command validation rejects UDP; no UDP relay | No fallback | `encrypted_vision_udp_command_is_rejected_after_fresh_1rtt`; PASS |
+| E08 | Missing/incompatible Encryption config | Configuration validation rejects absent/malformed settings and Encryption with fallbacks | Startup rejected | `tests/unit/vless/encryption/config_tests.rs`, `handshake.rs`; PASS |
+| E09 | Vision Mux parent with TCP child | Runtime child validator rejects Vision TCP; Generic UDP is separately allowed, and encrypted Vision+XUDP is live in B07 | No target child dispatch for rejected TCP; accepted REALITY no-fallback boundary is covered by E07 and the accepted-malformed regression | `vision_mux_tcp_rejected_while_udp_path_unchanged`, `vision_mux_rejects_tcp_with_generic_udp_unchanged`; full suite PASS |
+
+Malformed protocol negatives use deterministic client-simulation fixtures and
+existing regressions; no modified upstream client was used. E01 is the live
+official-client key-material negative. The separate REALITY accepted-path
+malformed VLESS no-fallback test also passed. Rejected post-acceptance paths
+closed without camouflage fallback or unintended VLESS dispatch.
+
+### Provenance, corrections, IPv6, validation, and cleanup
+
+- Initial and final repository HEAD: `b9b62dffcf59a8364f00257bb47744fa508556ae`;
+  branch `experiment`; fetched `origin/experiment` matched, divergence `0 0`.
+  The published baseline is independently identified as the same commit.
+  Initial worktree was clean. Final changes are limited to this ledger/status,
+  Encryption and Mux smoke harnesses, the UDP probe, and deterministic
+  Encryption runtime regressions. No production Rust code changed; the
+  release uses HEAD production code while the worktree is dirty only in docs,
+  harnesses, probes, and `cfg(test)` regressions.
+- Pinned Xray source: `/private/tmp/vless4d2-upstream/xray-core`, commit
+  `52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120` (26.9.9), clean source checkout
+  apart from the retained untracked reference binary. The pinned REALITY module
+  is in the Go module cache at
+  `/Users/iphizic/go/pkg/mod/github.com/xtls/reality@v0.0.0-20260908062103-8cdf7bf9c7f0`;
+  Xray `go.mod`/`go.sum` resolve exactly to commit
+  `8cdf7bf9c7f09cb9814bf08c3eb877f68b85fba8`. The official client is
+  `/private/tmp/vless4d2-upstream/official-client/xray`, Xray 26.9.9,
+  `darwin/arm64`, SHA-256
+  `7616e4d8d5b8bedaee14ebe167954e24f35ccea58cdb941600e2ff76509fc31c`; pinned
+  official release archive SHA-256 remains
+  `b7cf765d60ccc703853d4218c49a1eacc5bca764543b9540bdeaf45c951afc7d`.
+- Local `experiment` HEAD and fetched published HEAD remain
+  `b9b62dffcf59a8364f00257bb47744fa508556ae`. Rust toolchain is
+  `rustc 1.97.1 (8bab26f4f 2026-07-14)`, Cargo `1.97.1 (c980f4866
+  2026-06-30)`, macOS arm64, default features. `cargo build --release`
+  succeeded. The single tested release is `target/release/rust-xray`, SHA-256
+  `d56a182364cd902d25b2e156e5ad9dd194aeac4b32767bfebbc8a9306018b231`.
+  This reproduces the previously validated digest; no claim was based on the
+  digest alone. The Xray Go reference binary at
+  `/private/tmp/vless4d2-upstream/xray-core/xray-reference` retains SHA-256
+  `65f7b06dcc5d6e523ef2b274b7008e1d89933f251f3557f922d7494b23e6d7e2`.
+- An initial case attempt was preserved at
+  `/private/tmp/vless4f5b-native-1rtt-approved`; server-side Encryption had
+  completed, but the harness expected a body file it had not created and got
+  HTTP 404. This was `HARNESS_FAILURE`, not a product result. The harness now
+  creates and hashes a deterministic 65,536-byte payload before the probe;
+  all 24 candidate rows passed on rerun. A sandbox-only socket permission
+  denial was rerun with approved local socket execution. A first default PATH
+  lookup reported an older Xray binary before any socket test; it was not used
+  for evidence. All successful cases explicitly named the pinned executable.
+- No production correctness defect was demonstrated, so no production fix or
+  binary rebuild was needed. Rust changes add deterministic accepted-1RTT
+  regressions for UUID, flow, and Vision command rejection; the cases passed
+  after implementation and preserve the positive flow support.
+- Local IPv6 loopback remained available. Native Encryption mode passed UDP to
+  `[::1]` for Native UDP, Generic Mux UDP, and XUDP, with exact datagram probes,
+  route markers/counters, and owned target cleanup under
+  `/private/tmp/vless4f5b-native-ipv6`. External UDP/443 was not retried; its
+  network restriction remains conditional.
+- Focused validation: `cargo test --lib vless::encryption` passed 201 tests;
+  `cargo test --lib vless::inbound` passed 45; `cargo test --lib
+  config::normalized` passed 15; `cargo test --lib context_parity` passed 17;
+  selected outbound active-accounting and Freedom half-close policy tests each
+  passed 1; accepted-malformed REALITY no-fallback passed 1; each of the three
+  new accepted-1RTT rejection tests passed 1. Existing deterministic 0RTT
+  tests ran in the Encryption unit suite as adjacent regression protection
+  only; no live 0RTT matrix was executed.
+- `cargo fmt --all -- --check`, `cargo check --workspace --all-targets`,
+  `cargo clippy --workspace --all-targets -- -D warnings`, and
+  `cargo build --release` all passed. Release digest remained R1. Modified
+  shell scripts passed `bash -n`; the UDP probe and acceptance Python files
+  passed `python3 -m py_compile`; `python3 test_acceptance.py` passed 6/6; and
+  `git diff --check` passed after removing a trailing blank line.
+- `bash scripts/check-project-consistency.sh` exited 0. Its full workspace
+  `cargo test` ran once after the test-source changes and reported no failures.
+  The library target summary was 1,856 passed, 0 failed, 5 ignored; all
+  integration target summaries passed. The 11 external Xray/grpcurl cases
+  remained ignored and the 5 ignored library cases are performance benchmarks.
+  The previous aggregate baseline was 2,188 passed, 0 failed, 16 ignored over
+  42 suite summaries. The consistency predicates for the transport boundary,
+  Mux source of truth, and XHTTP documentation all passed.
+- All successful live case artifacts retain per-case configs, server/client
+  logs, exact payload files/hashes, route stats, and probe outputs under the
+  paths above. Probe/client/server named waits succeeded. Owned HTTP, REALITY,
+  UDP, and TCP targets exited 143 on TERM; Mux children and parents logged
+  isolated close and completion. Online tracking was not enabled in these
+  fixtures, so they created no user-online entries; the existing online
+  lifecycle tests passed in the full suite. Final PID checks found no
+  validation-owned client/server/probe/target processes. `lsof` checked 73
+  configured listener and owned target ports across the case artifacts and
+  found no open socket owners.
+
+The next matrix input for 5C is: native, xorpub, and random each reached fresh
+1RTT for Tcp with empty flow and Vision, Native Udp with empty flow, Mux TCP,
+Generic Mux UDP, XUDP, Vision+XUDP, and same-parent mixed TCP+Generic UDP.
+No live 0RTT conclusion follows from this list. VLESS-4F.5C can safely begin as
+the separately scoped 0RTT stage. VLESS-4F.5 overall remains NOT_READY pending
+5C, 5D, and 5E; VLESS-4F overall remains NOT_READY.

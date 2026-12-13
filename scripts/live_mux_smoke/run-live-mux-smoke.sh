@@ -15,6 +15,7 @@ SMOKE_CLIENT_PID=""
 SMOKE_PROBE_PID=""
 SMOKE_REALITY_TARGET_PID=""
 SMOKE_FAILED=0
+SMOKE_ENC_APPEARANCE_MODE="${SMOKE_ENC_APPEARANCE_MODE:-}"
 
 cleanup() {
   smoke_stop_process "${SMOKE_PROBE_PID}" "Mux probe"
@@ -36,6 +37,12 @@ fi
 if [[ ! -x "${SMOKE_RUST_XRAY_BIN}" ]]; then
   echo "error: rust-xray release binary missing: ${SMOKE_RUST_XRAY_BIN}" >&2
   exit 1
+fi
+if [[ -n "${SMOKE_ENC_APPEARANCE_MODE}" ]]; then
+  case "${SMOKE_ENC_APPEARANCE_MODE}" in
+    native|xorpub|random) ;;
+    *) echo "error: unsupported SMOKE_ENC_APPEARANCE_MODE=${SMOKE_ENC_APPEARANCE_MODE}" >&2; exit 2 ;;
+  esac
 fi
 
 RUST_SHA="$(smoke_binary_sha256 "${SMOKE_RUST_XRAY_BIN}")"
@@ -85,6 +92,17 @@ else:
     server["inbounds"][0]["streamSettings"]["realitySettings"]["dest"] = os.environ["SMOKE_REALITY_DEST"]
     user = client["outbounds"][0]["settings"]["vnext"][0]["users"][0]
     user["flow"] = ""
+    appearance = os.environ.get("SMOKE_ENC_APPEARANCE_MODE", "native")
+    server_user = server["inbounds"][0]["settings"]["clients"][0]
+    server_settings = server["inbounds"][0]["settings"]
+    server_settings["decryption"] = server_settings["decryption"].replace(
+        "mlkem768x25519plus.native.",
+        "mlkem768x25519plus." + appearance + ".", 1
+    )
+    user["encryption"] = user["encryption"].replace(
+        "mlkem768x25519plus.native.",
+        "mlkem768x25519plus." + appearance + ".", 1
+    )
 
 server["inbounds"][0]["port"] = int(os.environ["SMOKE_SERVER_PORT"])
 client["inbounds"][0]["port"] = int(os.environ["SMOKE_SOCKS_PORT"])
@@ -315,10 +333,12 @@ run_case() {
   SMOKE_CLIENT_PID=$!
   smoke_wait_port 127.0.0.1 "${SMOKE_SOCKS_PORT}" "Xray SOCKS ${label}" 40
 
+  local probe_exit=0
   if python3 "${SCRIPT_DIR}/mux-probe.py" "${probe}" "${SMOKE_SOCKS_PORT}" \
     >"${probe_log}" 2>&1; then
     cat "${probe_log}"
   else
+    probe_exit=$?
     cat "${probe_log}" >&2
     echo "--- server log tail (${label}) ---" >&2
     tail -n 60 "${server_log}" >&2 || true
@@ -327,9 +347,20 @@ run_case() {
     stop_case_processes
     return 1
   fi
+  echo "probe exit_status=${probe_exit} artifact=${probe_log}"
 
   if [[ -n "${correlation_kind}" ]]; then
     assert_session_correlation "${server_log}" "${correlation_kind}" "${minimum_sessions}"
+  fi
+
+  if [[ "${mode}" == "encrypted" ]]; then
+    if ! grep -Fq "VLESS encryption 1-RTT handshake complete" "${server_log}" ||
+      ! grep -Fq "command=Mux" "${server_log}"; then
+      echo "fresh Encryption 1RTT or Mux parent marker missing (${label})" >&2
+      stop_case_processes
+      return 1
+    fi
+    echo "fresh Encryption handshake: 1RTT; VLESS command=Mux; appearance=${SMOKE_ENC_APPEARANCE_MODE}"
   fi
 
   if ! assert_routed_outbound_stats "${label}"; then
@@ -385,6 +416,44 @@ case "${SMOKE_ONLY_CASE:-all}" in
   mixed-sessions)
     run_case mixed-sessions plain mixed "" mixed 2
     ;;
+  encrypted-mixed-sessions)
+    if [[ -z "${SMOKE_ENC_APPEARANCE_MODE}" ]]; then
+      echo "error: encrypted-mixed-sessions requires SMOKE_ENC_APPEARANCE_MODE" >&2
+      exit 2
+    fi
+    run_case "encrypted-${SMOKE_ENC_APPEARANCE_MODE}-mixed" encrypted mixed "" mixed 2
+    ;;
+  encrypted-tcp)
+    if [[ -z "${SMOKE_ENC_APPEARANCE_MODE}" ]]; then
+      echo "error: encrypted-tcp requires SMOKE_ENC_APPEARANCE_MODE" >&2
+      exit 2
+    fi
+    run_case "encrypted-${SMOKE_ENC_APPEARANCE_MODE}-tcp" encrypted tcp "" tcp 2
+    ;;
+  encrypted-generic-udp)
+    if [[ -z "${SMOKE_ENC_APPEARANCE_MODE}" ]]; then
+      echo "error: encrypted-generic-udp requires SMOKE_ENC_APPEARANCE_MODE" >&2
+      exit 2
+    fi
+    run_case "encrypted-${SMOKE_ENC_APPEARANCE_MODE}-generic-udp" encrypted udp "" udp 2
+    ;;
+  encrypted-xudp)
+    if [[ -z "${SMOKE_ENC_APPEARANCE_MODE}" ]]; then
+      echo "error: encrypted-xudp requires SMOKE_ENC_APPEARANCE_MODE" >&2
+      exit 2
+    fi
+    run_case "encrypted-${SMOKE_ENC_APPEARANCE_MODE}-xudp" encrypted xudp xudp xudp 2
+    ;;
+  encrypted-all)
+    if [[ -z "${SMOKE_ENC_APPEARANCE_MODE}" ]]; then
+      echo "error: encrypted-all requires SMOKE_ENC_APPEARANCE_MODE" >&2
+      exit 2
+    fi
+    run_case "encrypted-${SMOKE_ENC_APPEARANCE_MODE}-tcp" encrypted tcp "" tcp 2
+    run_case "encrypted-${SMOKE_ENC_APPEARANCE_MODE}-generic-udp" encrypted udp "" udp 2
+    run_case "encrypted-${SMOKE_ENC_APPEARANCE_MODE}-xudp" encrypted xudp xudp xudp 2
+    run_case "encrypted-${SMOKE_ENC_APPEARANCE_MODE}-mixed" encrypted mixed "" mixed 2
+    ;;
   xudp)
     run_xudp_cases
     ;;
@@ -403,7 +472,7 @@ case "${SMOKE_ONLY_CASE:-all}" in
     run_xudp_cases
     ;;
   *)
-    echo "error: unknown SMOKE_ONLY_CASE=${SMOKE_ONLY_CASE}; expected plain-tcp, plain-generic-udp, mixed-sessions, plain-xudp, xudp, or all" >&2
+    echo "error: unknown SMOKE_ONLY_CASE=${SMOKE_ONLY_CASE}; expected plain-tcp, plain-generic-udp, mixed-sessions, encrypted-mixed-sessions, encrypted-tcp, encrypted-generic-udp, encrypted-xudp, encrypted-all, plain-xudp, xudp, or all" >&2
     exit 2
     ;;
 esac

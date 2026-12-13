@@ -71,6 +71,12 @@ The detailed matrix labels evidence as `LIVE PASS`, `DETERMINISTIC PASS`,
 `UPSTREAM CLIENT HARNESS LIMITATION`, or `REJECTED BY PROTOCOL`; deterministic
 coverage is never presented as a live smoke result.
 
+Inbound VLESS Encryption fresh 1RTT now has 24 pinned-client server-side live
+passes: native, xorpub, and random appearance modes across eight supported
+forward data paths, including Vision+XUDP and mixed Mux children. This is
+separate from the 0RTT matrix; it does not claim full Xray-core parity. See the
+[VLESS-4F.5B ledger](docs/development/vless-4f-closure.md#vless-4f5b--vless-encryption-fresh-1rtt-interoperability).
+
 ## Known gaps
 
 Protocol gaps include the remaining VLESS outbound surface (the plain-TCP

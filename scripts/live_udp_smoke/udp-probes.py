@@ -7,6 +7,7 @@ import socket
 import struct
 import sys
 import time
+import hashlib
 
 
 def socks5_udp_exchange(
@@ -132,7 +133,9 @@ def stun_binding_request() -> bytes:
     return b"\x00\x01\x00\x00\x21\x12\xa4\x42" + b"\x00" * 12
 
 
-def probe_echo(proxy_port: int, host: str, port: int, rounds: int = 3) -> None:
+def probe_echo(
+    proxy_port: int, host: str, port: int, rounds: int = 3, payload_offset: int = 0
+) -> None:
     control = socket.create_connection(("127.0.0.1", proxy_port), timeout=15.0)
     control.settimeout(15.0)
     try:
@@ -177,12 +180,16 @@ def probe_echo(proxy_port: int, host: str, port: int, rounds: int = 3) -> None:
             sizes = (1, 17, 255, 1024)
             for idx in range(rounds):
                 size = sizes[idx % len(sizes)]
-                payload = bytes((idx + offset) % 256 for offset in range(size))
+                payload = bytes((idx + payload_offset + offset) % 256 for offset in range(size))
                 udp.sendto(header + payload, ("127.0.0.1", relay_port))
                 data, _ = udp.recvfrom(65535)
                 response = data[len(header) :]
                 if response != payload:
                     raise RuntimeError(f"echo mismatch round={idx}: {response!r}")
+                print(
+                    f"echo datagram round={idx} bytes={size} "
+                    f"sha256={hashlib.sha256(response).hexdigest()} boundary=exact"
+                )
         finally:
             udp.close()
     finally:
@@ -235,6 +242,12 @@ def probe_multi_response(proxy_port: int, host: str, port: int) -> int:
     if count < 3:
         raise RuntimeError(f"expected 3 multi responses, got {count}")
     return count
+
+
+def probe_echo_multiple(proxy_port: int, host: str, port: int, associations: int) -> None:
+    for association in range(associations):
+        print(f"association={association + 1}/{associations}")
+        probe_echo(proxy_port, host, port, 3, payload_offset=association * 11)
 
 
 def probe_dns(proxy_port: int, host: str, port: int, qname: str, qtype: int) -> None:
@@ -303,6 +316,13 @@ def main() -> int:
         rounds = int(sys.argv[5]) if len(sys.argv) > 5 else 3
         probe_echo(port, host, dport, rounds)
         print(f"echo ok rounds={rounds}")
+        return 0
+    if mode == "echo-multiple":
+        host = sys.argv[3]
+        dport = int(sys.argv[4])
+        associations = int(sys.argv[5]) if len(sys.argv) > 5 else 2
+        probe_echo_multiple(port, host, dport, associations)
+        print(f"echo multiple ok associations={associations}")
         return 0
     if mode == "multi":
         host = sys.argv[3]

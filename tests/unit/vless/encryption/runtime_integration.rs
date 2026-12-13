@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::{io, io::ErrorKind};
 
 use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -32,16 +33,60 @@ fn build_vless_tcp_request_with_addons(
     port: u16,
     payload: &[u8],
 ) -> Vec<u8> {
+    build_vless_request(user_id, addons, 0x01, port, payload)
+}
+
+fn build_vless_request(
+    user_id: &[u8; 16],
+    addons: &[u8],
+    command: u8,
+    port: u16,
+    payload: &[u8],
+) -> Vec<u8> {
     let mut buf = Vec::new();
     buf.push(0);
     buf.extend_from_slice(user_id);
     buf.push(addons.len() as u8);
     buf.extend_from_slice(addons);
-    buf.push(0x01);
+    buf.push(command);
     buf.extend_from_slice(&port.to_be_bytes());
     buf.extend_from_slice(&[0x01, 127, 0, 0, 1]);
     buf.extend_from_slice(payload);
     buf
+}
+
+async fn run_encrypted_vless_rejection(
+    request: Vec<u8>,
+    auth: VlessInboundAuthContext,
+) -> io::Result<()> {
+    let secret = X25519SecretKey::from_bytes(core::array::from_fn(|i| (i + 1) as u8));
+    let config = server_config_from_single_x25519(&secret);
+    let server = build_encryption_server(&config).expect("server");
+    let (hello, parts) =
+        build_native_x25519_client_hello(&config, &secret, &mut TestHandshakeRng::new(42));
+    let (client_io, server_io) = duplex(65536);
+
+    let client = tokio::spawn(async move {
+        let mut encrypted =
+            client_complete_1rtt_handshake(client_io, &hello, &parts, &config, 99, config.xor_mode)
+                .await?;
+        encrypted.write_all(&request).await?;
+        encrypted.flush().await?;
+        Ok::<(), io::Error>(())
+    });
+
+    let encrypted =
+        handshake_and_wrap_with_rng(server.as_ref(), server_io, &mut TestHandshakeRng::new(99))
+            .await
+            .expect("fresh Encryption 1RTT completes before VLESS rejection");
+    let result =
+        handle_vless_tcp_inbound_with_auth_context(encrypted, &auth, &Default::default(), None)
+            .await;
+    client
+        .await
+        .expect("client task")
+        .expect("client handshake and request");
+    result
 }
 
 fn test_auth_context() -> VlessInboundAuthContext {
@@ -353,4 +398,52 @@ async fn encrypted_traffic_decrypt_failure_does_not_fallback() {
         result.is_err(),
         "malformed encrypted traffic must fail closed"
     );
+}
+
+#[tokio::test]
+async fn encrypted_unknown_vless_uuid_fails_after_fresh_1rtt() {
+    let mut unknown_id = USER_ID;
+    unknown_id[15] ^= 0x01;
+    let request = build_vless_tcp_request(&unknown_id, 443, b"must-not-dispatch");
+
+    let error = run_encrypted_vless_rejection(request, test_auth_context())
+        .await
+        .expect_err("unknown UUID must fail after Encryption succeeds");
+
+    assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+    assert!(error.to_string().contains("vless"));
+}
+
+#[tokio::test]
+async fn encrypted_incompatible_vless_flow_fails_after_fresh_1rtt() {
+    let request = build_vless_tcp_request_with_addons(
+        &USER_ID,
+        &encode_vision_flow_addons_protobuf(),
+        443,
+        b"must-not-dispatch",
+    );
+
+    let error = run_encrypted_vless_rejection(request, test_auth_context())
+        .await
+        .expect_err("incompatible Vision flow must fail after Encryption succeeds");
+
+    assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+}
+
+#[tokio::test]
+async fn encrypted_vision_udp_command_is_rejected_after_fresh_1rtt() {
+    let request = build_vless_request(
+        &USER_ID,
+        &encode_vision_flow_addons_protobuf(),
+        0x02,
+        53,
+        &[],
+    );
+
+    let error = run_encrypted_vless_rejection(request, vision_auth_context())
+        .await
+        .expect_err("Vision Native UDP command must fail after Encryption succeeds");
+
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+    assert!(error.to_string().contains("UDP"));
 }

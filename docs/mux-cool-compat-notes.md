@@ -45,15 +45,20 @@ their routed UDP association.
 
 ## Vision and VLESS Encryption
 
-Vision native UDP is rejected. Vision ordinary Mux is rejected at flow validation;
-the implemented XUDP form is permitted. VLESS Encryption is transparent to the
-Mux dispatcher: 1RTT is live-covered and 0RTT transport combinations have
+Vision native UDP is rejected. A Vision Mux parent accepts UDP child
+substreams, including Generic UDP and XUDP, and rejects TCP children during
+child dispatch. Generic UDP under Vision is deterministic-only here; the 5B
+fresh 1RTT live matrix covers Vision+XUDP. VLESS Encryption is transparent to
+the Mux dispatcher: 1RTT is live-covered and 0RTT transport combinations have
 deterministic coverage. Vision `COMMAND_DIRECT` is blocked under VLESS Encryption,
 so encrypted traffic cannot bypass CommonConn.
 
 ## Evidence
 
 - `tests/unit/mux/` covers parsing, TCP children, packet UDP, and XUDP lifecycle.
+- `vision_mux_accepts_generic_udp` and
+  `vision_mux_tcp_rejected_while_udp_path_unchanged` cover the Vision child
+  command restriction deterministically.
 - `scripts/live_udp_smoke/run-live-udp-smoke.sh` covers native UDP, generic Mux
   UDP, XUDP, persistence, and routing with local services.
 - `scripts/live_vless_encryption_smoke/` covers encrypted 1RTT Mux/XUDP and
