@@ -21,12 +21,14 @@ UDP_MULTI_PORT="${UDP_MULTI_PORT:-37002}"
 UDP_DNS_PORT="${UDP_DNS_PORT:-37053}"
 UDP_STUN_PORT="${UDP_STUN_PORT:-37047}"
 UDP_BLOCK_PORT="${UDP_BLOCK_PORT:-37999}"
+UDP_IPV6_ECHO_PORT="${UDP_IPV6_ECHO_PORT:-}"
 
 SMOKE_SERVER_LOG="${SMOKE_WORK_DIR}/server.log"
 SMOKE_CLIENT_LOG="${SMOKE_WORK_DIR}/client.log"
 SMOKE_RUST_XRAY_BIN="${SMOKE_RUST_XRAY_BIN:-${RUST_XRAY_BIN:-${REPO_ROOT}/target/release/rust-xray}}"
 SMOKE_XRAY_BIN="${SMOKE_XRAY_BIN:-${XRAY_BIN:-xray}}"
 SMOKE_UDP_SERVICES_PID=""
+SMOKE_IPV6_UDP_PID=""
 SMOKE_REALITY_TARGET_PID=""
 SMOKE_FAILED=0
 declare -a MATRIX_ROWS=()
@@ -207,6 +209,8 @@ PY
 
 cleanup() {
   smoke_stop_stack
+  smoke_stop_process "${SMOKE_IPV6_UDP_PID:-}"
+  SMOKE_IPV6_UDP_PID=""
   smoke_stop_process "${SMOKE_UDP_SERVICES_PID:-}"
   SMOKE_UDP_SERVICES_PID=""
   smoke_stop_process "${SMOKE_REALITY_TARGET_PID:-}"
@@ -284,13 +288,75 @@ run_case() {
 
 matrix_native_udp_raw() {
   local client="${SMOKE_WORK_DIR}/client-native-udp.json"
+  local server="${SMOKE_WORK_DIR}/server-native-udp-routing.json"
+  local selected_up_file="${SMOKE_WORK_DIR}/native-selected-up.json"
+  local selected_down_file="${SMOKE_WORK_DIR}/native-selected-down.json"
+  local default_up_file="${SMOKE_WORK_DIR}/native-default-up.json"
+  local default_down_file="${SMOKE_WORK_DIR}/native-default-down.json"
+  local user_up_file="${SMOKE_WORK_DIR}/native-user-up.json"
+  local user_down_file="${SMOKE_WORK_DIR}/native-user-down.json"
+  local stats_summary="${SMOKE_WORK_DIR}/native-stats-summary.txt"
+  SMOKE_TEMPLATE="${SERVER_EMPTY}" \
+    SMOKE_OUTPUT="${server}" \
+    UDP_ECHO_PORT="${UDP_ECHO_PORT}" \
+    python3 - <<'PY'
+import json
+import os
+from pathlib import Path
+
+server = json.loads(Path(os.environ["SMOKE_TEMPLATE"]).read_text())
+email = server["inbounds"][0]["settings"]["clients"][0].get("email", "fixture@example.test")
+server["outbounds"] = [
+    {"tag": "native-default-block", "protocol": "blackhole"},
+    {"tag": "native-alt", "protocol": "freedom", "settings": {"userLevel": 0}},
+]
+server["routing"] = {
+    "domainStrategy": "AsIs",
+    "rules": [{
+        "type": "field", "user": [email], "source": ["127.0.0.1/32"],
+        "network": "udp", "port": os.environ["UDP_ECHO_PORT"],
+        "outboundTag": "native-alt",
+    }],
+}
+server["api"] = {
+    "tag": "api", "listen": "127.0.0.1:10186",
+    "services": ["StatsService", "ReflectionService"],
+}
+server["stats"] = {}
+server["policy"] = {
+    "levels": {"0": {"statsUserUplink": True, "statsUserDownlink": True}},
+    "system": {"statsOutboundUplink": True, "statsOutboundDownlink": True},
+}
+Path(os.environ["SMOKE_OUTPUT"]).write_text(json.dumps(server, indent=2) + "\n")
+PY
   write_client_config "${client}" "" 0
-  if run_case "native-udp-raw" "${SERVER_EMPTY}" "${client}" \
-      python3 "${SCRIPT_DIR}/udp-probes.py" echo "${SMOKE_SOCKS_PORT}" "127.0.0.1" "${UDP_ECHO_PORT}" 3 &&
-    grep -Fq 'command=Udp' "${SMOKE_SERVER_LOG}" &&
-    grep -Fq 'VLESS UDP route selected' "${SMOKE_SERVER_LOG}"; then
+  if run_case "native-udp-raw" "${server}" "${client}" \
+      python3 "${SCRIPT_DIR}/udp-probes.py" echo "${SMOKE_SOCKS_PORT}" "127.0.0.1" "${UDP_ECHO_PORT}" 3 && \
+    grep -Fq 'command=Udp' "${SMOKE_SERVER_LOG}" && \
+    grep -Fq 'VLESS UDP route selected' "${SMOKE_SERVER_LOG}" && \
+    grpcurl -plaintext -d '{"name":"outbound>>>native-alt>>>traffic>>>uplink"}' \
+      "127.0.0.1:10186" xray.app.stats.command.StatsService/GetStats >"${selected_up_file}" && \
+    grpcurl -plaintext -d '{"name":"outbound>>>native-alt>>>traffic>>>downlink"}' \
+      "127.0.0.1:10186" xray.app.stats.command.StatsService/GetStats >"${selected_down_file}" && \
+    grpcurl -plaintext -d '{"name":"outbound>>>native-default-block>>>traffic>>>uplink"}' \
+      "127.0.0.1:10186" xray.app.stats.command.StatsService/GetStats >"${default_up_file}" && \
+    grpcurl -plaintext -d '{"name":"outbound>>>native-default-block>>>traffic>>>downlink"}' \
+      "127.0.0.1:10186" xray.app.stats.command.StatsService/GetStats >"${default_down_file}" && \
+    grpcurl -plaintext -d '{"name":"user>>>fixture@example.test>>>traffic>>>uplink"}' \
+      "127.0.0.1:10186" xray.app.stats.command.StatsService/GetStats >"${user_up_file}" && \
+    grpcurl -plaintext -d '{"name":"user>>>fixture@example.test>>>traffic>>>downlink"}' \
+      "127.0.0.1:10186" xray.app.stats.command.StatsService/GetStats >"${user_down_file}" && \
+    python3 - "${selected_up_file}" "${selected_down_file}" "${default_up_file}" \
+      "${default_down_file}" "${user_up_file}" "${user_down_file}" >"${stats_summary}" <<'PY'
+import json
+import sys
+values = [int(json.load(open(path)).get("stat", {}).get("value", 0)) for path in sys.argv[1:]]
+print(f"selected_outbound={values[0]}/{values[1]} default_outbound={values[2]}/{values[3]} user={values[4]}/{values[5]}")
+raise SystemExit(0 if values[0] > 0 and values[1] > 0 and values[2] == 0 and values[3] == 0 and values[4] > 0 and values[5] > 0 else 1)
+PY
+  then
     record_row "PASS" "Native UDP" "raw/REALITY" "127.0.0.1:${UDP_ECHO_PORT}" \
-      "3 exact echo datagrams" "command=Udp; VLESS UDP route selected"
+      "three exact variable-size echo datagrams" "command=Udp; no Mux; explicit native-alt route; $(cat "${stats_summary}")"
   else
     record_row "FAIL" "Native UDP" "raw/REALITY" "127.0.0.1:${UDP_ECHO_PORT}" \
       "echo probe failed" "see ${SMOKE_WORK_DIR}/native-udp-raw.log"
@@ -409,12 +475,82 @@ matrix_xudp_multi() {
 
 matrix_xudp_reality() {
   local client="${SMOKE_WORK_DIR}/client-xudp-vision.json"
+  local server="${SMOKE_WORK_DIR}/server-xudp-vision-routing.json"
+  SMOKE_TEMPLATE="${SERVER_VISION}" \
+    SMOKE_OUTPUT="${server}" \
+    UDP_ECHO_PORT="${UDP_ECHO_PORT}" \
+    python3 - <<'PY'
+import json
+import os
+from pathlib import Path
+
+server = json.loads(Path(os.environ["SMOKE_TEMPLATE"]).read_text())
+email = server["inbounds"][0]["settings"]["clients"][0].get("email", "fixture@example.test")
+server["outbounds"] = [
+    {"tag": "vision-xudp-default-block", "protocol": "blackhole"},
+    {"tag": "vision-xudp-alt", "protocol": "freedom", "settings": {"userLevel": 0}},
+]
+server["routing"] = {
+    "domainStrategy": "AsIs",
+    "rules": [{
+        "type": "field", "user": [email], "source": ["127.0.0.1/32"],
+        "network": "udp", "port": os.environ["UDP_ECHO_PORT"],
+        "outboundTag": "vision-xudp-alt",
+    }],
+}
+server["api"] = {
+    "tag": "api", "listen": "127.0.0.1:10186",
+    "services": ["StatsService", "ReflectionService"],
+}
+server["stats"] = {}
+server["policy"] = {
+    "levels": {"0": {"statsUserUplink": True, "statsUserDownlink": True}},
+    "system": {"statsOutboundUplink": True, "statsOutboundDownlink": True},
+}
+Path(os.environ["SMOKE_OUTPUT"]).write_text(json.dumps(server, indent=2) + "\n")
+PY
   write_client_config_with_encoding "${client}" "xtls-rprx-vision" 1 "xudp"
-  warm_stack "${SERVER_VISION}" "${client}"
+  warm_stack "${server}" "${client}"
   if python3 "${SCRIPT_DIR}/udp-probes.py" echo "${SMOKE_SOCKS_PORT}" "127.0.0.1" "${UDP_ECHO_PORT}" 2 \
     >>"${SMOKE_WORK_DIR}/xudp-vision.log" 2>&1; then
-    record_row "PASS" "XUDP + REALITY/Vision" "REALITY+Vision+Mux+XUDP" "127.0.0.1:${UDP_ECHO_PORT}" \
-      "accepted Vision+XUDP child" "$(extract_xudp_evidence)"
+    local selected_up_file="${SMOKE_WORK_DIR}/xudp-vision-selected-up.json"
+    local selected_down_file="${SMOKE_WORK_DIR}/xudp-vision-selected-down.json"
+    local default_up_file="${SMOKE_WORK_DIR}/xudp-vision-default-up.json"
+    local default_down_file="${SMOKE_WORK_DIR}/xudp-vision-default-down.json"
+    local user_up_file="${SMOKE_WORK_DIR}/xudp-vision-user-up.json"
+    local user_down_file="${SMOKE_WORK_DIR}/xudp-vision-user-down.json"
+    if grpcurl -plaintext -d '{"name":"outbound>>>vision-xudp-alt>>>traffic>>>uplink"}' \
+      "127.0.0.1:10186" xray.app.stats.command.StatsService/GetStats >"${selected_up_file}" && \
+      grpcurl -plaintext -d '{"name":"outbound>>>vision-xudp-alt>>>traffic>>>downlink"}' \
+        "127.0.0.1:10186" xray.app.stats.command.StatsService/GetStats >"${selected_down_file}" && \
+      grpcurl -plaintext -d '{"name":"outbound>>>vision-xudp-default-block>>>traffic>>>uplink"}' \
+        "127.0.0.1:10186" xray.app.stats.command.StatsService/GetStats >"${default_up_file}" && \
+      grpcurl -plaintext -d '{"name":"outbound>>>vision-xudp-default-block>>>traffic>>>downlink"}' \
+        "127.0.0.1:10186" xray.app.stats.command.StatsService/GetStats >"${default_down_file}" && \
+      grpcurl -plaintext -d '{"name":"user>>>fixture@example.test>>>traffic>>>uplink"}' \
+        "127.0.0.1:10186" xray.app.stats.command.StatsService/GetStats >"${user_up_file}" && \
+      grpcurl -plaintext -d '{"name":"user>>>fixture@example.test>>>traffic>>>downlink"}' \
+        "127.0.0.1:10186" xray.app.stats.command.StatsService/GetStats >"${user_down_file}" && \
+      python3 - "${selected_up_file}" "${selected_down_file}" "${default_up_file}" \
+        "${default_down_file}" "${user_up_file}" "${user_down_file}" <<'PY'
+import json
+import sys
+values = [int(json.load(open(path)).get("stat", {}).get("value", 0)) for path in sys.argv[1:]]
+raise SystemExit(0 if values[0] > 0 and values[1] > 0 and values[2] == 0 and values[3] == 0 and values[4] > 0 and values[5] > 0 else 1)
+PY
+    then
+      local selected_up selected_down user_up user_down
+      selected_up="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("stat",{}).get("value",0))' "${selected_up_file}")"
+      selected_down="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("stat",{}).get("value",0))' "${selected_down_file}")"
+      user_up="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("stat",{}).get("value",0))' "${user_up_file}")"
+      user_down="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("stat",{}).get("value",0))' "${user_down_file}")"
+      record_row "PASS" "XUDP + REALITY/Vision" "REALITY+Vision+Mux+XUDP" "127.0.0.1:${UDP_ECHO_PORT}" \
+        "accepted Vision+XUDP child; exact payload; explicit UDP route selected" \
+        "$(extract_xudp_evidence); outbound_stats=${selected_up}/${selected_down}; default=0/0; user_stats=${user_up}/${user_down}"
+    else
+      record_row "FAIL" "XUDP + REALITY/Vision" "REALITY+Vision+Mux+XUDP" "127.0.0.1:${UDP_ECHO_PORT}" \
+        "XUDP payload passed but route counter assertion failed" "see xudp-vision-selected-*.json"
+    fi
   else
     record_row "FAIL" "XUDP + REALITY/Vision" "REALITY+Vision+Mux+XUDP" "127.0.0.1:${UDP_ECHO_PORT}" \
       "Vision+XUDP failed" "see xudp-vision.log"
@@ -553,13 +689,117 @@ matrix_blackhole() {
 }
 
 matrix_ipv6() {
-  if ! ping6 -c 1 ::1 >/dev/null 2>&1; then
-    record_row "NOT TESTED — ENVIRONMENT" "IPv6 XUDP" "raw/REALITY+XUDP" "::1" \
-      "IPv6 unavailable" "ping6 ::1 failed"
+  local bind_log="${SMOKE_WORK_DIR}/ipv6-bind.log"
+  local target_log="${SMOKE_WORK_DIR}/ipv6-udp-target.log"
+  local client
+  if [[ -z "${UDP_IPV6_ECHO_PORT}" ]]; then
+    set +e
+    UDP_IPV6_ECHO_PORT="$(python3 - <<'PY' 2>"${bind_log}"
+import socket
+sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+sock.bind(("::1", 0))
+print(sock.getsockname()[1])
+sock.close()
+PY
+    )"
+    local bind_status=$?
+    set -e
+    if [[ "${bind_status}" -ne 0 || -z "${UDP_IPV6_ECHO_PORT}" ]]; then
+      record_row "NOT TESTED — ENVIRONMENT" "IPv6 Native UDP / Generic Mux UDP / XUDP" "raw/REALITY" "::1" \
+        "local IPv6 UDP bind unavailable" "$(cat "${bind_log}")"
+      return 0
+    fi
+  fi
+
+  python3 - "${UDP_IPV6_ECHO_PORT}" >"${target_log}" 2>&1 <<'PY' &
+import socket
+import sys
+sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+sock.bind(("::1", int(sys.argv[1])))
+print(f"ipv6-udp-echo listening=[::1]:{sys.argv[1]}", flush=True)
+while True:
+    payload, peer = sock.recvfrom(65535)
+    print(f"ipv6-udp-echo bytes={len(payload)} family=IPv6", flush=True)
+    sock.sendto(payload, peer)
+PY
+  SMOKE_IPV6_UDP_PID=$!
+
+  local ready=0 attempt
+  for ((attempt = 0; attempt < 40; attempt++)); do
+    if grep -Fq "ipv6-udp-echo listening=[::1]:${UDP_IPV6_ECHO_PORT}" "${target_log}" && \
+      python3 - "${UDP_IPV6_ECHO_PORT}" <<'PY'
+import socket
+import sys
+sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+sock.settimeout(0.25)
+sock.sendto(b"ipv6-ready", ("::1", int(sys.argv[1])))
+if sock.recvfrom(128)[0] != b"ipv6-ready":
+    raise SystemExit(1)
+sock.close()
+PY
+    then
+      ready=1
+      break
+    fi
+    sleep 0.1
+  done
+  if [[ "${ready}" != "1" ]]; then
+    record_row "FAIL" "IPv6 loopback target" "UDP/IPv6" "::1:${UDP_IPV6_ECHO_PORT}" \
+      "listener started but readiness echo failed" "see ipv6-udp-target.log and ipv6-bind.log"
     return 0
   fi
-  record_row "NOT TESTED — ENVIRONMENT" "IPv6 XUDP" "raw/REALITY+XUDP" "::1" \
-    "no local IPv6 UDP echo harness in this run" "environment partial"
+
+  client="${SMOKE_WORK_DIR}/client-native-udp-ipv6.json"
+  write_client_config "${client}" "" 0
+  warm_stack "${SERVER_EMPTY}" "${client}"
+  if python3 "${SCRIPT_DIR}/udp-probes.py" echo "${SMOKE_SOCKS_PORT}" "[::1]" "${UDP_IPV6_ECHO_PORT}" 3 \
+      >>"${SMOKE_WORK_DIR}/native-udp-ipv6.log" 2>&1 && \
+      grep -Fq 'command=Udp' "${SMOKE_SERVER_LOG}" && \
+      grep -Fq 'VLESS UDP route selected' "${SMOKE_SERVER_LOG}" && \
+      grep -Fq "target=[::1]:${UDP_IPV6_ECHO_PORT}" "${SMOKE_SERVER_LOG}"; then
+    record_row "PASS" "Native UDP IPv6" "raw/REALITY" "[::1]:${UDP_IPV6_ECHO_PORT}" \
+      "three exact variable-size datagrams" "command=Udp; IPv6 target; VLESS UDP route selected"
+  else
+    record_row "FAIL" "Native UDP IPv6" "raw/REALITY" "[::1]:${UDP_IPV6_ECHO_PORT}" \
+      "IPv6 echo or native-command assertion failed" "see native-udp-ipv6.log and server.log"
+  fi
+  cp "${SMOKE_SERVER_LOG}" "${SMOKE_WORK_DIR}/server-native-udp-ipv6.log"
+  cp "${SMOKE_CLIENT_LOG}" "${SMOKE_WORK_DIR}/client-native-udp-ipv6.log"
+
+  client="${SMOKE_WORK_DIR}/client-mux-generic.json"
+  write_client_config "${client}" "" 1
+  warm_stack "${SERVER_EMPTY}" "${client}"
+  if python3 "${SCRIPT_DIR}/udp-probes.py" echo "${SMOKE_SOCKS_PORT}" "[::1]" "${UDP_IPV6_ECHO_PORT}" 3 \
+      >>"${SMOKE_WORK_DIR}/generic-mux-udp-ipv6.log" 2>&1 && \
+      grep -Fq 'generic mux udp session opened' "${SMOKE_SERVER_LOG}" && \
+      grep -Fq "target=[::1]:${UDP_IPV6_ECHO_PORT}" "${SMOKE_SERVER_LOG}" && \
+      ! grep -Eq 'mux xudp substream opened|xudp association active' "${SMOKE_SERVER_LOG}"; then
+    record_row "PASS" "Generic Mux UDP IPv6" "raw/REALITY+Mux" "[::1]:${UDP_IPV6_ECHO_PORT}" \
+      "three exact variable-size datagrams" "generic association; no XUDP GlobalID"
+  else
+    record_row "FAIL" "Generic Mux UDP IPv6" "raw/REALITY+Mux" "[::1]:${UDP_IPV6_ECHO_PORT}" \
+      "IPv6 echo or generic-association assertion failed" "see generic-mux-udp-ipv6.log and server.log"
+  fi
+  cp "${SMOKE_SERVER_LOG}" "${SMOKE_WORK_DIR}/server-generic-mux-udp-ipv6.log"
+  cp "${SMOKE_CLIENT_LOG}" "${SMOKE_WORK_DIR}/client-generic-mux-udp-ipv6.log"
+
+  client="${SMOKE_WORK_DIR}/client-xudp-ipv6.json"
+  write_client_config_with_encoding "${client}" "" 1 "xudp"
+  warm_stack "${SERVER_EMPTY}" "${client}"
+  if python3 "${SCRIPT_DIR}/udp-probes.py" echo "${SMOKE_SOCKS_PORT}" "[::1]" "${UDP_IPV6_ECHO_PORT}" 3 \
+      >>"${SMOKE_WORK_DIR}/xudp-ipv6.log" 2>&1 && \
+      grep -Fq 'xudp association active' "${SMOKE_SERVER_LOG}" && \
+      grep -Fq "target=[::1]:${UDP_IPV6_ECHO_PORT}" "${SMOKE_SERVER_LOG}"; then
+    record_row "PASS" "XUDP IPv6" "raw/REALITY+Mux+XUDP" "[::1]:${UDP_IPV6_ECHO_PORT}" \
+      "three exact variable-size datagrams" "XUDP GlobalID path; IPv6 target"
+  else
+    record_row "FAIL" "XUDP IPv6" "raw/REALITY+Mux+XUDP" "[::1]:${UDP_IPV6_ECHO_PORT}" \
+      "IPv6 echo or XUDP assertion failed" "see xudp-ipv6.log and server.log"
+  fi
+  cp "${SMOKE_SERVER_LOG}" "${SMOKE_WORK_DIR}/server-xudp-ipv6.log"
+  cp "${SMOKE_CLIENT_LOG}" "${SMOKE_WORK_DIR}/client-xudp-ipv6.log"
+  smoke_stop_process "${SMOKE_IPV6_UDP_PID}"
+  SMOKE_IPV6_UDP_PID=""
 }
 
 matrix_xudp_reattach() {
@@ -638,6 +878,26 @@ main() {
   fi
   if [[ "${SMOKE_ONLY_CASE:-}" == "native-udp" ]]; then
     matrix_native_udp_raw
+    write_report
+    exit "${SMOKE_FAILED}"
+  fi
+  if [[ "${SMOKE_ONLY_CASE:-}" == "vision-xudp" ]]; then
+    matrix_xudp_reality
+    write_report
+    exit "${SMOKE_FAILED}"
+  fi
+  if [[ "${SMOKE_ONLY_CASE:-}" == "vision-negative-mux-tcp" ]]; then
+    matrix_vision_negative_mux_tcp
+    write_report
+    exit "${SMOKE_FAILED}"
+  fi
+  if [[ "${SMOKE_ONLY_CASE:-}" == "vision-negative-native-udp" ]]; then
+    matrix_vision_negative_native_udp
+    write_report
+    exit "${SMOKE_FAILED}"
+  fi
+  if [[ "${SMOKE_ONLY_CASE:-}" == "ipv6" ]]; then
+    matrix_ipv6
     write_report
     exit "${SMOKE_FAILED}"
   fi

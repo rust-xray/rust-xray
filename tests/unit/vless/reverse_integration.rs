@@ -216,6 +216,36 @@ async fn reality_accepted_forward_rvs_rejected_without_fallback_dest() {
 }
 
 #[tokio::test]
+async fn reality_accepted_malformed_vless_request_fails_without_fallback_dest() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind fallback");
+    let (hit_tx, hit_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        if listener.accept().await.is_ok() {
+            let _ = hit_tx.send(());
+        }
+    });
+
+    let mut request = build_vless_tcp_request(&FORWARD_USER, 443, &[]);
+    request[0] = 1;
+    let err = run_reality_accepted_vless(forward_auth(), None, request)
+        .await
+        .expect_err("malformed VLESS request must fail after REALITY acceptance");
+    assert_eq!(err.kind(), ErrorKind::InvalidData);
+    assert!(err
+        .to_string()
+        .contains("unsupported vless request version"));
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), hit_rx)
+            .await
+            .is_err(),
+        "fallback dest must not be contacted after REALITY accept"
+    );
+}
+
+#[tokio::test]
 async fn reverse_child_relay_records_exact_application_byte_counts() {
     let request_len = 1234usize;
     let response_len = 4321usize;

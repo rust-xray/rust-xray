@@ -154,7 +154,10 @@ def probe_echo(proxy_port: int, host: str, port: int, rounds: int = 3) -> None:
         else:
             raise RuntimeError(f"unexpected ATYP {atyp}")
         relay_port = struct.unpack("!H", bound[-2:])[0] or proxy_port
-        if host.replace(".", "").isdigit():
+        if host.startswith("[") and host.endswith("]"):
+            address = socket.inet_pton(socket.AF_INET6, host[1:-1])
+            header = b"\x00\x00\x00\x04" + address + struct.pack("!H", port)
+        elif host.replace(".", "").isdigit():
             header = (
                 b"\x00\x00\x00\x01"
                 + socket.inet_aton(host)
@@ -171,8 +174,10 @@ def probe_echo(proxy_port: int, host: str, port: int, rounds: int = 3) -> None:
         udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         udp.settimeout(15.0)
         try:
+            sizes = (1, 17, 255, 1024)
             for idx in range(rounds):
-                payload = f"echo-{idx}".encode()
+                size = sizes[idx % len(sizes)]
+                payload = bytes((idx + offset) % 256 for offset in range(size))
                 udp.sendto(header + payload, ("127.0.0.1", relay_port))
                 data, _ = udp.recvfrom(65535)
                 response = data[len(header) :]

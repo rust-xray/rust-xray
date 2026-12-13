@@ -17,10 +17,10 @@ SMOKE_REALITY_TARGET_PID=""
 SMOKE_FAILED=0
 
 cleanup() {
-  smoke_stop_process "${SMOKE_PROBE_PID}"
-  smoke_stop_process "${SMOKE_CLIENT_PID}"
-  smoke_stop_process "${SMOKE_SERVER_PID}"
-  smoke_stop_process "${SMOKE_REALITY_TARGET_PID}"
+  smoke_stop_process "${SMOKE_PROBE_PID}" "Mux probe"
+  smoke_stop_process "${SMOKE_CLIENT_PID}" "official Xray client"
+  smoke_stop_process "${SMOKE_SERVER_PID}" "rust-xray server"
+  smoke_stop_process "${SMOKE_REALITY_TARGET_PID}" "REALITY local target"
   SMOKE_PROBE_PID=""
   SMOKE_CLIENT_PID=""
   SMOKE_SERVER_PID=""
@@ -272,9 +272,9 @@ wait_for_log_count() {
 }
 
 stop_case_processes() {
-  smoke_stop_process "${SMOKE_PROBE_PID}"
-  smoke_stop_process "${SMOKE_CLIENT_PID}"
-  smoke_stop_process "${SMOKE_SERVER_PID}"
+  smoke_stop_process "${SMOKE_PROBE_PID}" "Mux probe"
+  smoke_stop_process "${SMOKE_CLIENT_PID}" "official Xray client"
+  smoke_stop_process "${SMOKE_SERVER_PID}" "rust-xray server"
   SMOKE_PROBE_PID=""
   SMOKE_CLIENT_PID=""
   SMOKE_SERVER_PID=""
@@ -357,15 +357,15 @@ run_case() {
       ;;
   esac
 
-  smoke_stop_process "${SMOKE_CLIENT_PID}"
+  smoke_stop_process "${SMOKE_CLIENT_PID}" "official Xray client"
   SMOKE_CLIENT_PID=""
   if ! wait_for_log "${server_log}" "mux session completed"; then
-    smoke_stop_process "${SMOKE_SERVER_PID}"
+    smoke_stop_process "${SMOKE_SERVER_PID}" "rust-xray server"
     SMOKE_SERVER_PID=""
     echo "parent did not log cleanup after client termination (${label})" >&2
     return 1
   fi
-  smoke_stop_process "${SMOKE_SERVER_PID}"
+  smoke_stop_process "${SMOKE_SERVER_PID}" "rust-xray server"
   SMOKE_SERVER_PID=""
   echo "PASS ${label}: runtime evidence and parent cleanup verified"
 }
@@ -376,6 +376,15 @@ run_xudp_cases() {
 }
 
 case "${SMOKE_ONLY_CASE:-all}" in
+  plain-tcp)
+    run_case plain-tcp plain tcp "" tcp 2
+    ;;
+  plain-generic-udp)
+    run_case plain-generic-udp plain udp "" udp 2
+    ;;
+  mixed-sessions)
+    run_case mixed-sessions plain mixed "" mixed 2
+    ;;
   xudp)
     run_xudp_cases
     ;;
@@ -394,7 +403,7 @@ case "${SMOKE_ONLY_CASE:-all}" in
     run_xudp_cases
     ;;
   *)
-    echo "error: unknown SMOKE_ONLY_CASE=${SMOKE_ONLY_CASE}" >&2
+    echo "error: unknown SMOKE_ONLY_CASE=${SMOKE_ONLY_CASE}; expected plain-tcp, plain-generic-udp, mixed-sessions, plain-xudp, xudp, or all" >&2
     exit 2
     ;;
 esac

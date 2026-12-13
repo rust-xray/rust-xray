@@ -242,7 +242,14 @@ smoke_free_ports() {
 
 smoke_stop_process() {
   local pid="${1:-}"
-  if [[ -n "${pid}" ]] && kill -0 "${pid}" >/dev/null 2>&1; then
+  local label="${2:-owned process}"
+  if [[ -z "${pid}" ]]; then
+    return 0
+  fi
+
+  local stop_signal="none"
+  if kill -0 "${pid}" >/dev/null 2>&1; then
+    stop_signal="TERM"
     kill "${pid}" >/dev/null 2>&1 || true
     local waited=0
     while kill -0 "${pid}" >/dev/null 2>&1 && (( waited < 40 )); do
@@ -250,15 +257,19 @@ smoke_stop_process() {
       waited=$((waited + 1))
     done
     if kill -0 "${pid}" >/dev/null 2>&1; then
+      stop_signal="KILL"
       kill -9 "${pid}" >/dev/null 2>&1 || true
     fi
-    wait "${pid}" 2>/dev/null || true
   fi
+
+  local wait_status=0
+  wait "${pid}" 2>/dev/null || wait_status=$?
+  echo "process cleanup: ${label} pid=${pid} signal=${stop_signal} wait_exit=${wait_status}"
 }
 
 smoke_stop_stack() {
-  smoke_stop_process "${SMOKE_CLIENT_PID:-}"
-  smoke_stop_process "${SMOKE_SERVER_PID:-}"
+  smoke_stop_process "${SMOKE_CLIENT_PID:-}" "official Xray client"
+  smoke_stop_process "${SMOKE_SERVER_PID:-}" "rust-xray server"
   SMOKE_CLIENT_PID=""
   SMOKE_SERVER_PID=""
   smoke_free_port "${SMOKE_SOCKS_PORT}"

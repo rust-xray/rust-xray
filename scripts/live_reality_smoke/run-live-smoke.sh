@@ -50,9 +50,9 @@ SMOKE_PHASE_SKIP_UNSUPPORTED=0
 export NO_COLOR=1
 export RUST_LOG_STYLE=never
 
-SERVER_EMPTY="${SCRIPT_DIR}/rust-xray-server.fixture.json"
-SERVER_VISION="${SCRIPT_DIR}/rust-xray-server.vision.fixture.json"
-SERVER_RAW="${SCRIPT_DIR}/rust-xray-server.raw.fixture.json"
+SERVER_EMPTY="${SMOKE_SERVER_EMPTY:-${SCRIPT_DIR}/rust-xray-server.fixture.json}"
+SERVER_VISION="${SMOKE_SERVER_VISION:-${SCRIPT_DIR}/rust-xray-server.vision.fixture.json}"
+SERVER_RAW="${SMOKE_SERVER_RAW:-${SCRIPT_DIR}/rust-xray-server.raw.fixture.json}"
 SERVER_MLDSA65_RAW="${SCRIPT_DIR}/rust-xray-server-mldsa65.raw.fixture.json"
 SERVER_MLDSA65_INVALID_SEED="${SCRIPT_DIR}/rust-xray-server-mldsa65.invalid-seed.fixture.json"
 SERVER_FALLBACKS="${SCRIPT_DIR}/rust-xray-server.fallbacks.fixture.json"
@@ -559,6 +559,13 @@ phase_network_raw_alias() {
   smoke_record_curl "network-alias-raw" -m 30 "${SMOKE_QUICK_URL}"
 }
 
+phase_network_raw_empty_alias() {
+  local client
+  client="$(client_config network-raw-empty "")"
+  smoke_start_stack "${SERVER_RAW}" "${client}"
+  smoke_record_curl "network-alias-raw-empty" -m 30 "${SMOKE_QUICK_URL}"
+}
+
 phase_mldsa65_seed_raw_vision() {
   local client http_code curl_exit log_before
   local removed_feature_marker="reality-mldsa65"
@@ -1051,6 +1058,9 @@ run_smoke_case() {
       ;;
     vision-flow)
       run_phase "regression flow=xtls-rprx-vision" phase_regression_vision_flow
+      ;;
+    raw-alias-empty)
+      run_phase "raw transport alias with flow empty" phase_network_raw_empty_alias
       ;;
     openssl-fallback)
       run_phase "regression openssl fallback" phase_regression_openssl_fallback
