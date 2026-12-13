@@ -1,6 +1,6 @@
 # VLESS-4F Forward VLESS Closure Record
 
-## Latest closure status — VLESS-4F.4D.1 (2026-12-12)
+## Latest closure status — VLESS-4F.4D.2 (2026-12-13)
 
 - VLESS-4F.0 through VLESS-4F.2: **READY**.
 - VLESS-4F.3A, VLESS-4F.3B, VLESS-4F.3C.1–3, VLESS-4F.3C overall, and
@@ -24,8 +24,14 @@
   adding active-session route/statistics evidence, and passing the full
   workspace and repository consistency gates. No production runtime defect
   was demonstrated; two live harness defects were corrected.
-- VLESS-4F.4D overall, VLESS-4F.4 overall, and VLESS-4F overall remain
-  **NOT_READY** while 4D.2, 4D.3, and later stages are open.
+- VLESS-4F.4D.2: **READY** for the scoped XHTTP/shared-forward-runtime
+  contract. Pinned Xray source semantics, all three current request patterns,
+  server auto selection, deterministic session/packet regressions, selected
+  route and statistics evidence, the supported Native UDP/Mux/XUDP paths, and
+  the final workspace gates are recorded below. This does not claim complete
+  XHTTP parity.
+- VLESS-4F.4D, VLESS-4F.4, and VLESS-4F remain **NOT_READY** while 4D.3 and
+  later stages are open.
 
 ## Status
 
@@ -34,8 +40,9 @@
 - VLESS-4F.2: **READY**.
 - VLESS-4F.3A / 3B / 3C / 3D / 3E: **READY**; details and current-binary
   evidence are recorded in the corresponding stage sections below.
-- VLESS-4F.4A, VLESS-4F.4B, VLESS-4F.4C, and VLESS-4F.4D.1: **READY**;
-  VLESS-4F.4D.2–4F remain open.
+- VLESS-4F.4A, VLESS-4F.4B, VLESS-4F.4C, VLESS-4F.4D.1, and
+  VLESS-4F.4D.2: **READY**;
+- VLESS-4F.4D.3 and subsequent VLESS-4F stages remain open.
 - VLESS-4F overall: **NOT_READY**; do not infer completion of 4F.4–4F.6.
 
 ## Historical VLESS-4F.0/4F.1 repository state
@@ -3178,4 +3185,317 @@ No validation-owned detached worker/listener remained.
   exhaustive handshake/transport/Encryption appearance matrix, reverse/outbound
   parity, performance-only work and complete Xray parity remain separate.
 - VLESS-4F.4D.1 is READY; VLESS-4F.4D, VLESS-4F.4 and VLESS-4F remain NOT_READY.
-  This record is sufficient to begin 4D.2; that stage was not started here.
+  This record was sufficient to begin 4D.2; its scoped closure is recorded
+  below. VLESS-4F.4D.3 has not started.
+
+## VLESS-4F.4D.2 — XHTTP and Shared Transport Integration
+
+**Status: READY**, scoped to the currently implemented XHTTP server contract
+and the shared forward VLESS runtime. This does not claim full Xray XHTTP
+parity. Packet-down, XHTTP XMUX, Vision-over-XHTTP, VLESS Encryption over
+XHTTP, plain/TLS-only XHTTP, and HTTP/3 server support remain outside the
+implemented contract.
+
+### Baseline and provenance
+
+- Initial and final local HEAD: `074f2504ac74a47e9f4035e3e82d1f930c427665`.
+- Branch: `experiment`. The cached `origin/experiment` was the same commit;
+  divergence was `0 0`. The initial worktree was clean. At close, only the
+  scoped Rust, XHTTP smoke, and documentation files listed below were modified.
+- `git fetch origin experiment` was attempted but could not refresh
+  `.git/FETCH_HEAD` under the filesystem sandbox. This is a remote-refresh
+  limitation, not evidence that the branch moved. The user-provided independent
+  published baseline is `074f2504ac74a47e9f4035e3e82d1f930c427665`.
+- Previous stages 4F.3 overall, 4F.4A, 4F.4B, 4F.4C, and 4F.4D.1 remain
+  preserved as READY. No REALITY cryptography or raw VLESS runtime behavior was
+  changed.
+- Pinned Xray source: `/private/tmp/vless4d2-upstream/xray-core`, commit
+  `52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120` (26.9.9).
+- Official client:
+  `/private/tmp/vless4d2-upstream/official-client/xray`, Xray 26.9.9,
+  SHA-256 `7616e4d8d5b8bedaee14ebe167954e24f35ccea58cdb941600e2ff76509fc31c`.
+- Rust toolchain: `rustc 1.97.1 (8bab26f4f 2026-07-14)` and
+  `cargo 1.97.1 (c980f4866 2026-06-30)`.
+- Final release: `target/release/rust-xray`, SHA-256
+  `4bf38941aa893da72900889a790f925b5b6e79a0444fb1ee484771ba5e03cc6d`.
+  Official-client runs below used this exact release. The source tree was dirty
+  with the scoped changes, so the binary provenance is the release path/hash
+  plus the described worktree, not a clean commit claim.
+
+### Pinned source comparison and capability matrix
+
+The upstream comparison covered:
+
+- `transport/internet/splithttp/dialer.go::decideHTTPVersion` and `Dial`:
+  client mode and HTTP-version selection; the client opens the download GET
+  before the upload path.
+- `transport/internet/splithttp/hub.go::ServeHTTP` and `upsertSession`:
+  request classification, session creation/lookup, GET/POST attachment,
+  logical connection construction, and peer metadata. The logical connection
+  is created from the GET request, so its peer is the GET socket peer. Forwarded
+  addresses are accepted only from configured trusted sockets.
+- `transport/internet/splithttp/upload_queue.go`: packet sequence queue,
+  reordering, and stale duplicate handling. Packet sequence starts at zero;
+  concurrent upload POSTs can arrive out of order.
+- `infra/conf/transport_method.go::SplitHTTPConfig.Build`: mode parsing and
+  `extra` merge behavior. `extra` replaces other settings, which is why the
+  live harness now nests `downloadSettings` there when sending it with client
+  `extra` values.
+- `proxy/vless/inbound/inbound.go` and `app/dispatcher/default.go`: the
+  listener-to-shared VLESS dispatch boundary.
+
+The pinned client auto mode is client-side selection: with REALITY it selects
+stream-one by default; with REALITY plus `downloadSettings` it selects
+stream-up. The server does not need a separate `auto` wire protocol. Pinned
+server auto classifies stream-one POST, stream-up session POST/GET, and
+packet-up sequence POST/GET request shapes. The Rust server now performs that
+server-side shape selection; a download GET waits for the upload request to
+identify stream-up versus packet-up. HTTP/2 is observed for the pinned
+REALITY client. Upstream supports HTTP/1.1, HTTP/2, h2c, and HTTP/3 as configured;
+this Rust listener is reached after accepted REALITY and does not provide
+plaintext/TLS-only XHTTP or HTTP/3.
+
+| Mode or combination | HTTP/security | Current server behavior | Evidence | Classification |
+| --- | --- | --- | --- | --- |
+| Default / stream-one | HTTP/2 / REALITY | One POST body is one logical duplex stream | Official client, exact local target responses | `EXPERIMENTAL_VERIFIED` |
+| Client auto, no download settings | HTTP/2 / REALITY | Client selects stream-one; server auto accepts its POST | Client selection logs and request logs | `EXPERIMENTAL_VERIFIED` |
+| stream-up | HTTP/2 / REALITY | GET and POST attach to one session; either attachment order works | Official client and deterministic order/race tests | `EXPERIMENTAL_VERIFIED` |
+| Client auto with separate download settings | HTTP/2 / REALITY | Client selects stream-up; shared GET/POST session | Official client and exact response | `EXPERIMENTAL_VERIFIED` |
+| packet-up | HTTP/2 / REALITY | GET plus numbered POST bodies assemble one ordered VLESS upload | Official client and packet sequence regressions | `EXPERIMENTAL_VERIFIED` |
+| Server auto with packet-up client | HTTP/2 / REALITY | Sequence POST selects packet-up; GET attaches to that session | Final release, exact payload and request-shape evidence | `EXPERIMENTAL_VERIFIED` |
+| HTTP/1.1 packet-up | HTTP/1.1 fixture | Chunked upload is bounded and streamed | 7 TCP integration tests | `PARTIAL` |
+| HTTP/1.1 stream-one | HTTP/1.1 | Chunked path is rejected | Deterministic parser/integration tests | `UNSUPPORTED_COMBINATION` |
+| Native UDP over stream-one | HTTP/2 / REALITY | Shared VLESS UDP relay | Official local datagram echo and counters | `EXPERIMENTAL_VERIFIED` |
+| Mux TCP, generic Mux UDP, XUDP over stream-one | HTTP/2 / REALITY | Shared VLESS Mux path; XUDP is VLESS packet encoding | Official TCP/UDP probes, isolation and counters | `EXPERIMENTAL_VERIFIED` |
+| packet-down | N/A | Client rejects config before dialing; direct Rust path returns 501 | Official parse error and deterministic 501 rejection test | `UNSUPPORTED_FEATURE` |
+| XHTTP XMUX | HTTP/2 client pooling | No server implementation | Source and config boundary | `UNSUPPORTED_FEATURE` |
+| Vision or VLESS Encryption over XHTTP | HTTP/2 / REALITY | Configuration rejected; no protocol wrapper is skipped | Startup validation regression | `UNSUPPORTED_COMBINATION` |
+| Plaintext/TLS-only or HTTP/3 server | N/A | No matching listener implementation | Listener boundary inspection | `UNSUPPORTED_COMBINATION` |
+
+The user-facing matrix is also in [XHTTP compatibility notes](../xhttp-compat-notes.md)
+and `docs/compatibility-status.md`. VLESS Mux over XHTTP is not XHTTP XMUX.
+Likewise, XUDP here means VLESS Mux packet encoding over stream-one, not an
+XHTTP packet-down transport.
+
+### Rust runtime trace and integration findings
+
+Accepted REALITY application stream → XHTTP HTTP parser → mode/session
+classification → logical duplex stream →
+`handle_vless_tcp_inbound_with_socket_meta` shared forward handler → optional
+features allowed by this transport contract → strict VLESS parse and
+authentication → `RuntimeRouter` → actual selected outbound → relay and
+independent accounting. All implemented XHTTP modes reach the same VLESS
+handler; HTTP requests making up a split session do not each create a separate
+VLESS authentication context. The handler retains the inbound tag, authenticated
+email and level, destination/network, and `RouteSocketMeta` supplied by the
+transport.
+
+The split-mode Rust path starts VLESS dispatch on the upload leg and therefore
+uses the upload request's peer metadata. Upstream constructs its logical
+connection from the download GET and uses that peer. The official live case
+used the same peer for both legs and verified source-IP routing. Rust does not
+trust arbitrary `X-Forwarded-For`; it has no trusted-proxy configuration.
+Different GET and POST peers or source ports can consequently differ from
+upstream behavior and remain a documented `PARTIAL` source-context edge.
+
+Stream-one retains buffered request-body bytes while handing the body to the
+shared parser, so fragmentation and VLESS-header-plus-payload coalescing remain
+intact. Its response is streamed while the request upload remains open. For
+stream-up and packet-up, request EOF only closes the request leg, not the
+logical upload. Both split managers support download-before-upload and
+upload-before-download attachment, isolate session IDs, and route one logical
+session into one VLESS invocation. Because stream-up and packet-up have
+separate runtime registries, upload-mode attachment is serialized across them;
+a same-ID cross-mode collision returns HTTP 409 instead of creating parallel
+VLESS contexts. Session close and idle cleanup take the same guard so a mode
+switch can occur after the old session is removed. Packet-up holds chunks from later packets
+until the preceding packet is complete, accepts duplicate sequence bodies
+without forwarding them twice, and bounds unique pending packets and bytes.
+
+The mode bridges previously buffered an early response without a cap or could
+silently fail to deliver response chunks if the download leg had not attached.
+They now retain at most 32 chunks / 512 KiB, return queue-full/closed errors to
+the VLESS relay, and serialize attachment registration. This is distinct from
+the 30-second packet-up download receive timeout and 30-second default session
+idle expiry. Upload post size, pending count, channel capacity and active
+session counts remain bounded. HTTP leg lifetimes are not used as Freedom relay
+timeouts.
+
+Freedom forwarding remains in the shared handler and selects timeout policy
+from the actually chosen Freedom outbound's `settings.userLevel`; authenticated
+VLESS level still controls user-stat policy. Existing Freedom `connIdle` and
+directional completion semantics are preserved. The live route case proves the
+selected outbound and accounting, but no dedicated wall-clock XHTTP timeout
+expiry probe was run. Routed non-Freedom handlers do not inherit Freedom
+timeouts. This does not reopen the 4A policy audit.
+
+Accounting has different physical boundaries from the upstream XHTTP listener.
+Rust accepted-REALITY inbound system counters observe decrypted application
+bytes before HTTP/2 parsing, so they include HTTP/2 request/response framing
+and headers. User and selected-outbound VLESS stream counters attach after
+XHTTP assembly and count VLESS framing and forwarded bytes, excluding HTTP
+framing. The pinned Go XHTTP `stat.Connection` boundary is the logical body
+stream. The final routed run recorded user/selected-outbound uplink 207 and
+downlink 226; default Blackhole counters were zero. These are same-run
+boundary observations, not cross-run byte equality claims. The final routed
+artifact does not include an inbound system-counter snapshot.
+
+The logical XHTTP session owns its online entry and reference count. The official
+route case observed online=1 and source IP `192.168.30.220` during the held
+response, then an empty online map after the official client shut down. Separate
+simultaneous Native UDP/Mux/XUDP live cases and deterministic session tests
+verify independent routing and cleanup. Dynamic/static user routing semantics
+continue through the shared runtime; no XHTTP-specific authentication fork was
+introduced.
+
+VLESS Encryption over XHTTP is rejected during normalization because the
+current XHTTP logical-stream wrapper does not run the Encryption handshake.
+Passing ciphertext to VLESS parsing would be incorrect. The supported
+XHTTP contract therefore has no Encryption 1RTT/0RTT case; this does not change
+existing VLESS Encryption support over raw/REALITY. The shared runtime's Native
+UDP, Mux TCP, generic Mux UDP, and XUDP paths do work over tested stream-one.
+Vision remains fail-fast. No separate XHTTP+REALITY cryptographic code was
+added; HTTP processing starts only after the accepted REALITY stream boundary.
+
+### Defects, fixes, and regression evidence
+
+Eight bounded integration defects were reproduced before correction:
+
+1. Packet-up forwarded chunks from a later sequence before an earlier packet
+   body had completed. `in_flight_out_of_order_packet_keeps_chunks_buffered_until_commit`
+   failed before the fix with packet-body interleaving and passes after ordered
+   packet commit.
+2. Duplicate sequence handling advanced the expected sequence even though the
+   duplicate body was not forwarded. `duplicate_packet_sequence_is_accepted_but_not_forwarded_twice`
+   failed before the fix and passes after the sequence cursor became monotonic.
+3. If the VLESS handler produced a packet-up response before GET attachment,
+   the response could be lost; a live pre-fix run returned curl exit 52, and
+   `upload_before_download_attachment_preserves_early_downlink` failed by
+   timing out before the fix. The early response queue now retains it.
+4. Stream-up's pre-attachment downlink vector grew beyond its intended channel
+   capacity. `early_downlink_buffer_does_not_grow_past_channel_limit` failed
+   before the fix; the bounded queue now returns an I/O error on overflow.
+5. In server auto mode, stream-up and packet-up used separate registries, so
+   concurrent upload shapes with one session ID could create two runtimes.
+   `auto_mode_rejects_cross_mode_session_id_collision` failed before the fix
+   because the second manager accepted that ID. A shared synchronous
+   attachment guard now makes the second mode fail with `ModeConflict`/HTTP
+   409. Close and idle cleanup take the same guard, and the regression covers
+   both attachment orders.
+6. A stale worker could append to or close a replacement session after reuse
+   of the same session ID. Pointer-scoped checks now guard append, finish,
+   detach, and close. `stale_upload_worker_cannot_mutate_reused_session_id`
+   failed before the fix and passes after it.
+7. A stale upload worker could launch its VLESS bridge against the replacement
+   runtime because lookup by session ID returned the new session. The bridge
+   now carries and verifies the original runtime identity.
+   `stale_packet_bridge_does_not_bind_to_reused_session_runtime` and the
+   extended stale-upload regression failed before the fix and pass after it.
+8. A download GET arriving first in server-auto mode could attach across the
+   stream-up/packet-up registries without checking the mode selected by the
+   later upload. GET attachment now shares the same mode guard as upload
+   attachment. `split_mode_download_attachments_reject_cross_mode_session_id_collision`
+   failed before the fix and passes after it.
+
+The deterministic pre-fix reproductions exited 101; the same regression cases
+passed after correction. Pre-fix logs for the last three cases are preserved
+at `/private/tmp/vless4d2-upstream/pre-fix-stale-packet-bridge.log`,
+`/private/tmp/vless4d2-upstream/pre-fix-stale-stream-launch.log`, and
+`/private/tmp/vless4d2-upstream/pre-fix-cross-mode-download-only.log`. The
+Encryption startup rejection regression
+`xhttp_reality_rejects_vless_encryption_at_startup` passes. No full HTTP
+transport rewrite or unrelated VLESS refactor was made.
+
+Production changes are in `src/config/normalized.rs` and
+`src/transport/xhttp/{bridge,diagnostics,mode,packet_up,stream_up,transport}.rs`.
+Focused tests are in the matching files under `tests/unit/config/` and
+`tests/unit/transport/xhttp/`. The official smoke harness now nests
+`downloadSettings` in Xray client `extra`, matching pinned `SplitHTTPConfig.Build`
+merge semantics. The Mux/UDP helper scripts also received bounded Python
+timeout handling so the combinations harnesses run on supported Python
+versions; no production Mux or UDP code changed.
+
+### Official-client evidence and artifacts
+
+All live XHTTP runs used the pinned Xray 26.9.9 binary and final release SHA
+above, with deterministic local targets. The main harness requested default,
+auto, stream-one, packet-up, stream-up, and auto with separate download
+settings. All six modes passed through HTTP/2 over REALITY; 12 curl requests
+returned HTTP 200, with client mode-selection logs and server XHTTP request
+logs. Exact response bytes are additionally recorded for packet-up/server-auto
+and the route case; HTTP 200 alone is not used as integrity proof. The main
+report is `/private/tmp/vless4d2-upstream/xhttp-live-final-rerun/report.txt`;
+its execution log and response bodies are in the same directory.
+
+| Case | Requested / actual path | Result and payload evidence | Artifact |
+| --- | --- | --- | --- |
+| Main modes | Default, auto, stream-one, stream-up, packet-up, auto+download settings; all HTTP/2 REALITY | Each mode PASS; 12 curls returned 200 and all six mode payloads matched the 55-byte request/response SHA-256 `a7a73cc6f68e6044e28abcecd194cd810ba4886da1db97c47f7bf21d26477416`; client/server logs show HTTP/2 | `/private/tmp/vless4d2-upstream/xhttp-live-final-rerun/` |
+| Server auto | Explicit client packet-up; HTTP/2; POST `/{session}/0` plus GET `/{session}` | One authenticated TCP VLESS request; exact 55-byte target response, SHA-256 `a7a73cc6f68e6044e28abcecd194cd810ba4886da1db97c47f7bf21d26477416`; HTTP 200 | `/private/tmp/vless4d2-upstream/xhttp-auto-server-packet-up-final/report.json` |
+| Required route/context | stream-one; HTTP/2 REALITY; route requires email `xhttp-routed@example.test` and source `192.168.30.220/32` | Exact 55-byte response/hash above; selected `xhttp-alt-freedom`; user and selected outbound 207/226; default Blackhole 0/0; online source observed and removed on disconnect | `/private/tmp/vless4d2-upstream/xhttp-routed-final/report.json` |
+| Native UDP | stream-one; official datagram echo | Exact local echo; VLESS UDP command; selected counters 18/18 | `/private/tmp/vless4d2-upstream/xhttp-combinations-final/` |
+| Mux TCP | stream-one; two child streams | Exact echoes, child isolation, survivor, cleanup; selected counters 63/63 | Same combinations directory |
+| Generic Mux UDP | stream-one; two associations/seven datagrams | Exact payloads and isolation; selected counters 463/477 | Same combinations directory |
+| XUDP | stream-one; two GlobalIDs/seven datagrams | Exact payloads and isolation; selected counters 463/477 | Same combinations directory |
+| Invalid VLESS user | stream-one; HTTP/2 REALITY; pinned client UUID intentionally mismatched | XHTTP request reached the server; shared bridge failed with `vless_auth_failed` / `unknown vless client id`; no route or outbound connect; curl exit 52 expected; client/server exited 0 | `/private/tmp/vless4d2-upstream/xhttp-invalid-user-final/report.json` |
+| packet-down | Official client config requested | Pinned client rejected `unsupported mode: packet-down` before issuing XHTTP requests; Rust deterministic direct rejection returns 501 | Main report and H1 integration log |
+| HTTP/1.1 | Local chunked packet-up transport fixture | 7 integration tests PASS; official REALITY client H1 origin interop not verified because client selects H2 | `/private/tmp/vless4d2-upstream/validation-targeted-final/xhttp-h1.log` |
+
+The official Xray client did not return empty datagram echoes in the generic
+Mux UDP/XUDP probe; the deterministic transport suite already covers empty
+datagram semantics. Unsupported Vision flow is startup-rejected and covered by
+normalization/runtime tests; an official-client mismatched-flow attempt was
+not run. Separate abandoned-leg sequences were not forced with the official
+client; malformed HTTP/chunked bodies, upload/download disconnect, duplicate
+attachment, early EOF, timeout cleanup, logical bridge cancellation, and
+session isolation are covered by deterministic transport tests. The main
+packet-up smoke's second download bridge remained open until the configured
+idle timeout after curl closed; session timeout/cleanup tests and process/port
+cleanup passed. This is recorded as an idle request lifetime detail, not a
+payload failure.
+
+The route live case used the same peer on both physical request legs. It
+observed user and selected-outbound uplink 207 while the response was held and
+downlink 226 after completion; the default remained zero. Online was 1 with
+source `192.168.30.220` during the session and empty after client shutdown.
+Client and server exited 0; the controlled target was stopped during teardown
+(exit -2). The route, auto/packet-up, invalid-user, and combination reports
+record successful port rebinding. All official clients and server processes
+exited 0. No validation-owned listener remained bound.
+
+### Validation and closure
+
+The final targeted XHTTP unit suite passed 137/137, and the HTTP/1.1 chunked
+integration suite passed 7/7. Final scoped filters passed: VLESS inbound 45,
+VLESS Encryption 198, routing 65 (1 ignored), statistics 54, Freedom policy
+29, REALITY 662 (2 ignored), Mux 197 (1 ignored), Native UDP named filter 1,
+and Stats API named filter 6. Python smoke acceptance passed 6/6. Other
+historical routing and API integration results remain recorded in earlier
+closure sections; they were not relabeled as part of these filtered runs.
+
+Source/docs/harness changes are limited to README, compatibility and XHTTP
+notes, this closure report, the XHTTP live smoke harness, Python Mux/UDP smoke
+helpers, `src/config/normalized.rs`, `src/transport/xhttp/`, and matching
+XHTTP/config unit tests. Final gates passed: `cargo fmt --all -- --check`
+(0), `cargo check --workspace --all-targets` (0),
+`cargo clippy --workspace --all-targets -- -D warnings` (0),
+`cargo build --release` (0), `bash scripts/check-project-consistency.sh` (0),
+shell syntax and Python compilation checks (0), and `git diff --check` (0).
+The final consistency run reported 2,175 passed, 0 failed, and 16 ignored
+across 42 suite summaries. This is 17 additional passing tests over the
+historical 2,158/16 baseline, with the same ignored count. The first
+consistency attempt found only a missing
+upstream `text/event-stream` note in the XHTTP documentation guard; after
+adding the pinned-source-backed header behavior, the complete rerun passed all
+status and boundary checks. A subsequent complete consistency run also passed
+all status and boundary checks after the additional session-reuse regressions.
+
+Remaining in-scope blockers: none demonstrated. XHTTP modes are experimental,
+and source address selection can diverge from Go if the split request legs use
+different peers. VLESS Encryption, Vision, packet-down, XHTTP XMUX, plain or
+TLS-only listeners, and HTTP/3 remain unsupported as classified above. A
+dedicated XHTTP Freedom-expiry measurement, official H1 origin test, official
+bad-user/flow/abandoned-leg runs, exhaustive transport/Encryption matrix, and
+Go reference counter comparison were not performed. VLESS-4F.4D.3 (transport
+configuration/final integration closure), exhaustive interop, reverse/outbound
+work, and all later roadmap stages remain deferred. VLESS-4F.4D.2 is READY;
+4D overall, 4F.4 overall, and 4F overall remain NOT_READY. 4D.3 has not begun.

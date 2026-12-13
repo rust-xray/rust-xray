@@ -322,6 +322,12 @@ pub fn normalize_vless_reality_inbound(
                 settings.decryption.as_deref(),
                 &settings.fallbacks,
             )?;
+            if transport_network == TransportNetwork::XHttp && !decryption.is_none() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "VLESS Encryption over XHTTP is not supported by the current XHTTP runtime",
+                ));
+            }
             (users, decryption, settings.fallbacks)
         }
         None => (Vec::new(), VlessDecryption::None, Vec::new()),

@@ -53,7 +53,7 @@ class TcpTarget:
                 try:
                     conn, _ = self.listener.accept()
                     break
-                except TimeoutError:
+                except (socket.timeout, TimeoutError):
                     continue
             if conn is None:
                 return
@@ -101,7 +101,7 @@ class UdpTarget:
             while not self.stop.is_set():
                 try:
                     payload, peer = self.socket.recvfrom(65535)
-                except TimeoutError:
+                except (socket.timeout, TimeoutError):
                     continue
                 self.lengths.append(len(payload))
                 self.socket.sendto(self.marker + payload, peer)
@@ -160,7 +160,10 @@ class SocksUdpAssociation:
         self.relay = ("127.0.0.1" if host in ("0.0.0.0", "::") else host, port or proxy_port)
         self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.udp.bind(("127.0.0.1", 0))
-        self.udp.settimeout(3)
+        # XHTTP over REALITY completes its first H2 stream after the TLS
+        # application handshake; allow that setup latency before timing out
+        # an echoed datagram.
+        self.udp.settimeout(12)
 
     def exchange(self, target_port: int, payload: bytes) -> bytes:
         packet = (

@@ -1,6 +1,7 @@
 //! Stream-up upload/download session runtime (separate from packet-up).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -13,12 +14,15 @@ use super::mode::EffectiveXHttpMode;
 use super::packet_up_input::{
     PacketUpBoundedInput, PacketUpInputError, PacketUpSessionInputReader,
 };
-use super::session::{XHttpSessionEnsureOutcome, XHttpSessionError, XHttpSessionManager};
+use super::session::{
+    cross_mode_session_lock, XHttpSessionEnsureOutcome, XHttpSessionError, XHttpSessionManager,
+};
 use crate::config::XHttpSettings;
 use crate::stats::StatsState;
 use crate::vless::VlessUserManager;
 
 const STREAM_UP_DOWNLOAD_CHANNEL: usize = 32;
+const MAX_STREAM_UP_EARLY_DOWNLOAD_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamUpLimits {
@@ -45,12 +49,27 @@ pub(crate) struct StreamUpBridgeLaunch {
     pub(crate) runtime: Arc<StreamUpSessionRuntime>,
 }
 
-#[derive(Debug)]
 pub struct StreamUpUploadHandle {
     pub session_id: String,
     pub session_outcome: XHttpSessionEnsureOutcome,
+    pub(crate) runtime: Arc<StreamUpSessionRuntime>,
     limits: StreamUpLimits,
     upload_bytes: u64,
+}
+
+impl std::fmt::Debug for StreamUpUploadHandle {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("StreamUpUploadHandle")
+            .field("session_id", &self.session_id)
+            .field("session_outcome", &self.session_outcome)
+            .finish_non_exhaustive()
+    }
+}
+
+pub(crate) struct StreamUpDownloadAttachment {
+    pub(crate) receiver: mpsc::Receiver<Bytes>,
+    pub(crate) runtime: Arc<StreamUpSessionRuntime>,
 }
 
 pub(crate) struct StreamUpSessionRuntime {
@@ -60,7 +79,13 @@ pub(crate) struct StreamUpSessionRuntime {
     upload_attached: AtomicBool,
     bytes_streamed: AtomicU64,
     download_listeners: Mutex<Vec<mpsc::Sender<Bytes>>>,
-    pending_download: Mutex<Vec<Bytes>>,
+    pending_download: Mutex<PendingDownload>,
+}
+
+#[derive(Default)]
+struct PendingDownload {
+    chunks: VecDeque<Bytes>,
+    bytes: usize,
 }
 
 impl XHttpStreamUpManager {
@@ -99,6 +124,13 @@ impl XHttpStreamUpManager {
         self.meta.session_count()
     }
 
+    pub fn has_runtime_session(&self, session_id: &str) -> bool {
+        self.sessions
+            .lock()
+            .expect("stream-up sessions lock poisoned")
+            .contains_key(session_id)
+    }
+
     pub fn bridge_started_for(&self, session_id: &str) -> bool {
         self.get_or_create_runtime(session_id)
             .bridge_started
@@ -111,6 +143,10 @@ impl XHttpStreamUpManager {
 
     pub fn download_wait_timeout(&self, session_id: &str) -> Duration {
         let runtime = self.get_or_create_runtime(session_id);
+        Self::download_wait_timeout_for(&runtime)
+    }
+
+    pub(crate) fn download_wait_timeout_for(runtime: &Arc<StreamUpSessionRuntime>) -> Duration {
         if runtime.upload_attached.load(Ordering::SeqCst)
             || runtime.bytes_streamed.load(Ordering::SeqCst) > 0
             || runtime.bridge_started.load(Ordering::SeqCst)
@@ -125,6 +161,10 @@ impl XHttpStreamUpManager {
         self.get_or_create_runtime(session_id)
             .upload_attached
             .load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn upload_attached_for_runtime(runtime: &Arc<StreamUpSessionRuntime>) -> bool {
+        runtime.upload_attached.load(Ordering::SeqCst)
     }
 
     fn touch_active_sessions(&self) {
@@ -160,6 +200,10 @@ impl XHttpStreamUpManager {
         session_id: &str,
         limits: StreamUpLimits,
     ) -> Result<StreamUpUploadHandle, XHttpSessionError> {
+        let _mode_guard = cross_mode_session_lock();
+        if super::packet_up::shared_packet_up_manager().has_runtime_session(session_id) {
+            return Err(XHttpSessionError::ModeConflict);
+        }
         let session_outcome = self.ensure_stream_up_session(session_id)?;
         match session_outcome {
             XHttpSessionEnsureOutcome::Created => {
@@ -182,6 +226,7 @@ impl XHttpStreamUpManager {
         Ok(StreamUpUploadHandle {
             session_id: session_id.to_string(),
             session_outcome,
+            runtime,
             limits,
             upload_bytes: 0,
         })
@@ -203,17 +248,26 @@ impl XHttpStreamUpManager {
             });
         }
         handle.upload_bytes = new_total;
-        let runtime = self.get_or_create_runtime(&handle.session_id);
-        self.touch_session(&handle.session_id);
+        let runtime = Arc::clone(&handle.runtime);
+        self.touch_if_current(&handle.session_id, &runtime);
         self.write_input(runtime.as_ref(), chunk)
     }
 
+    #[cfg(test)]
     pub(crate) fn launch_upload_bridge(
         &self,
         session_id: &str,
     ) -> Result<Option<StreamUpBridgeLaunch>, StreamUpUploadError> {
         let runtime = self.get_or_create_runtime(session_id);
-        self.try_launch_bridge(runtime.as_ref())
+        self.try_launch_bridge(&runtime)
+    }
+
+    pub(crate) fn launch_upload_bridge_for_handle(
+        &self,
+        handle: &StreamUpUploadHandle,
+    ) -> Result<Option<StreamUpBridgeLaunch>, StreamUpUploadError> {
+        let runtime = Arc::clone(&handle.runtime);
+        self.try_launch_bridge(&runtime)
     }
 
     pub fn finish_upload(&self, session_id: &str) {
@@ -224,10 +278,30 @@ impl XHttpStreamUpManager {
         debug!(session_id = %session_id, "xhttp stream-up upload stream finished");
     }
 
+    pub fn finish_upload_handle(&self, handle: &StreamUpUploadHandle) {
+        let runtime = Arc::clone(&handle.runtime);
+        runtime.upload_attached.store(false, Ordering::SeqCst);
+        runtime.input.close();
+        self.touch_if_current(&handle.session_id, &runtime);
+        debug!(session_id = %handle.session_id, "xhttp stream-up upload stream finished");
+    }
+
     pub fn bind_download_session(
         &self,
         session_id: &str,
     ) -> Result<mpsc::Receiver<Bytes>, XHttpSessionError> {
+        self.bind_download_attachment(session_id)
+            .map(|attachment| attachment.receiver)
+    }
+
+    pub(crate) fn bind_download_attachment(
+        &self,
+        session_id: &str,
+    ) -> Result<StreamUpDownloadAttachment, XHttpSessionError> {
+        let _mode_guard = cross_mode_session_lock();
+        if super::packet_up::shared_packet_up_manager().has_runtime_session(session_id) {
+            return Err(XHttpSessionError::ModeConflict);
+        }
         let session_outcome = self.ensure_stream_up_session(session_id)?;
         match session_outcome {
             XHttpSessionEnsureOutcome::Created => {
@@ -238,34 +312,30 @@ impl XHttpStreamUpManager {
             }
         }
         let runtime = self.get_or_create_runtime(session_id);
-        {
-            let mut listeners = runtime
-                .download_listeners
-                .lock()
-                .expect("stream-up download listeners lock poisoned");
-            listeners.retain(|tx| !tx.is_closed());
-            if !listeners.is_empty() {
-                return Err(XHttpSessionError::DownloadAlreadyAttached);
-            }
+        let mut listeners = runtime
+            .download_listeners
+            .lock()
+            .expect("stream-up download listeners lock poisoned");
+        listeners.retain(|tx| !tx.is_closed());
+        if !listeners.is_empty() {
+            return Err(XHttpSessionError::DownloadAlreadyAttached);
         }
         let (tx, rx) = mpsc::channel(STREAM_UP_DOWNLOAD_CHANNEL);
-        {
-            let mut listeners = runtime
-                .download_listeners
-                .lock()
-                .expect("stream-up download listeners lock poisoned");
-            let pending = std::mem::take(
-                &mut *runtime
-                    .pending_download
-                    .lock()
-                    .expect("stream-up pending download lock poisoned"),
-            );
-            for chunk in pending {
-                let _ = tx.try_send(chunk);
+        let mut pending = runtime
+            .pending_download
+            .lock()
+            .expect("stream-up pending download lock poisoned");
+        while let Some(chunk) = pending.chunks.pop_front() {
+            if tx.try_send(chunk).is_err() {
+                return Err(XHttpSessionError::MaxSessionsReached);
             }
-            listeners.push(tx);
         }
-        Ok(rx)
+        pending.bytes = 0;
+        listeners.push(tx);
+        Ok(StreamUpDownloadAttachment {
+            receiver: rx,
+            runtime: Arc::clone(&runtime),
+        })
     }
 
     pub fn detach_download_session(&self, session_id: &str) {
@@ -278,7 +348,25 @@ impl XHttpStreamUpManager {
         }
     }
 
+    pub(crate) fn detach_download_attachment(
+        &self,
+        session_id: &str,
+        expected: &Arc<StreamUpSessionRuntime>,
+    ) {
+        if self
+            .runtime_for_existing(session_id)
+            .is_ok_and(|current| Arc::ptr_eq(&current, expected))
+        {
+            expected
+                .download_listeners
+                .lock()
+                .expect("stream-up download listeners lock poisoned")
+                .clear();
+        }
+    }
+
     pub fn cleanup_idle_sessions(&self) -> usize {
+        let _mode_guard = cross_mode_session_lock();
         let now = Instant::now();
         let idle_timeout = self.meta.idle_timeout();
         let stale_ids: Vec<String> = self
@@ -326,6 +414,7 @@ impl XHttpStreamUpManager {
     }
 
     pub fn close_session(&self, session_id: &str, reason: &str) {
+        let _mode_guard = cross_mode_session_lock();
         let _ = self.meta.close(session_id, reason);
         let mut sessions = self
             .sessions
@@ -336,8 +425,46 @@ impl XHttpStreamUpManager {
         }
     }
 
+    pub(crate) fn close_session_if_current(
+        &self,
+        session_id: &str,
+        expected: &Arc<StreamUpSessionRuntime>,
+        reason: &str,
+    ) -> bool {
+        let _mode_guard = cross_mode_session_lock();
+        let mut sessions = self
+            .sessions
+            .lock()
+            .expect("stream-up sessions lock poisoned");
+        if !sessions
+            .get(session_id)
+            .is_some_and(|runtime| Arc::ptr_eq(runtime, expected))
+        {
+            return false;
+        }
+        let _ = self.meta.close(session_id, reason);
+        if let Some(runtime) = sessions.remove(session_id) {
+            runtime.input.close();
+            return true;
+        }
+        false
+    }
+
     pub fn touch_session(&self, session_id: &str) {
         let _ = self.meta.touch(session_id);
+    }
+
+    pub(crate) fn touch_if_current(
+        &self,
+        session_id: &str,
+        expected: &Arc<StreamUpSessionRuntime>,
+    ) {
+        if self
+            .runtime_for_existing(session_id)
+            .is_ok_and(|current| Arc::ptr_eq(&current, expected))
+        {
+            self.touch_session(session_id);
+        }
     }
 
     fn runtime_for(&self, session_id: &str) -> Arc<StreamUpSessionRuntime> {
@@ -359,7 +486,7 @@ impl XHttpStreamUpManager {
             upload_attached: AtomicBool::new(false),
             bytes_streamed: AtomicU64::new(0),
             download_listeners: Mutex::new(Vec::new()),
-            pending_download: Mutex::new(Vec::new()),
+            pending_download: Mutex::new(PendingDownload::default()),
         })
     }
 
@@ -407,8 +534,14 @@ impl XHttpStreamUpManager {
 
     fn try_launch_bridge(
         &self,
-        runtime: &StreamUpSessionRuntime,
+        runtime: &Arc<StreamUpSessionRuntime>,
     ) -> Result<Option<StreamUpBridgeLaunch>, StreamUpUploadError> {
+        if !self
+            .runtime_for_existing(&runtime.session_id)
+            .is_ok_and(|current| Arc::ptr_eq(&current, runtime))
+        {
+            return Err(StreamUpUploadError::UploadClosed);
+        }
         if runtime
             .bridge_started
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -425,28 +558,48 @@ impl XHttpStreamUpManager {
         Ok(Some(StreamUpBridgeLaunch {
             session_id: runtime.session_id.clone(),
             reader,
-            runtime: self.get_or_create_runtime(&runtime.session_id),
+            runtime: Arc::clone(runtime),
         }))
     }
 }
 
-pub(crate) fn broadcast_download(runtime: &StreamUpSessionRuntime, chunk: Bytes) {
+pub(crate) fn broadcast_download(runtime: &StreamUpSessionRuntime, chunk: Bytes) -> io::Result<()> {
     if chunk.is_empty() {
-        return;
+        return Ok(());
     }
     let mut listeners = runtime
         .download_listeners
         .lock()
         .expect("stream-up download listeners lock poisoned");
-    if listeners.is_empty() {
-        runtime
-            .pending_download
-            .lock()
-            .expect("stream-up pending download lock poisoned")
-            .push(chunk);
-        return;
+    listeners.retain(|tx| !tx.is_closed());
+    if let Some(listener) = listeners.first() {
+        return listener.try_send(chunk).map_err(|err| match err {
+            mpsc::error::TrySendError::Full(_) => io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "stream-up download receiver is not draining",
+            ),
+            mpsc::error::TrySendError::Closed(_) => io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "stream-up download receiver closed",
+            ),
+        });
     }
-    listeners.retain(|tx| tx.try_send(chunk.clone()).is_ok());
+    let mut pending = runtime
+        .pending_download
+        .lock()
+        .expect("stream-up pending download lock poisoned");
+    let next_bytes = pending.bytes.saturating_add(chunk.len());
+    if pending.chunks.len() >= STREAM_UP_DOWNLOAD_CHANNEL
+        || next_bytes > MAX_STREAM_UP_EARLY_DOWNLOAD_BYTES
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "stream-up early download buffer is full",
+        ));
+    }
+    pending.bytes = next_bytes;
+    pending.chunks.push_back(chunk);
+    Ok(())
 }
 
 pub(crate) fn spawn_stream_up_bridge(
@@ -460,12 +613,13 @@ pub(crate) fn spawn_stream_up_bridge(
 ) {
     let session_id = launch.session_id.clone();
     let runtime_for_download = Arc::clone(&launch.runtime);
+    let runtime_for_broadcast = Arc::clone(&runtime_for_download);
     let manager = shared_stream_up_manager();
     tokio::spawn(async move {
         let started = Instant::now();
         let result = crate::transport::xhttp::bridge::run_packet_up_bridge_with_socket_meta(
             launch.reader,
-            move |chunk| broadcast_download(&runtime_for_download, chunk),
+            move |chunk| broadcast_download(&runtime_for_broadcast, chunk),
             &inbound_tag,
             conn_id,
             &session_id,
@@ -475,7 +629,7 @@ pub(crate) fn spawn_stream_up_bridge(
             router.as_ref(),
         )
         .await;
-        manager.close_session(&session_id, "bridge_completed");
+        manager.close_session_if_current(&session_id, &runtime_for_download, "bridge_completed");
         if let Err(err) = result {
             warn!(
                 inbound_tag = %inbound_tag,

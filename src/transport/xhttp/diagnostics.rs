@@ -5,7 +5,7 @@ use tracing::warn;
 
 use super::matching::{
     method_matches_packet_up_download, method_matches_packet_up_upload, method_matches_stream_one,
-    parse_packet_up_path, query_keys, request_path_component,
+    parse_packet_up_path, parse_stream_up_path, path_matches, query_keys, request_path_component,
 };
 use super::mode::{effective_xhttp_mode_label, EffectiveXHttpMode};
 
@@ -69,6 +69,23 @@ pub fn classify_request_leg(
     effective_mode: EffectiveXHttpMode,
     session_id_location: Option<&str>,
 ) -> XHttpRequestLeg {
+    if effective_mode == EffectiveXHttpMode::Auto {
+        if path_matches(configured_path, request_path_component(request_target))
+            && method_matches_stream_one(method)
+        {
+            return XHttpRequestLeg::Duplex;
+        }
+        if parse_stream_up_path(configured_path, request_target).is_some() {
+            return if method_matches_packet_up_download(method) {
+                XHttpRequestLeg::Download
+            } else if method_matches_packet_up_upload(method) {
+                XHttpRequestLeg::Upload
+            } else {
+                XHttpRequestLeg::Unknown
+            };
+        }
+    }
+
     if method_matches_stream_one(method) && matches!(effective_mode, EffectiveXHttpMode::StreamOne)
     {
         return XHttpRequestLeg::Duplex;
@@ -130,6 +147,9 @@ pub fn upload_download_relation_label(
     effective_mode: EffectiveXHttpMode,
 ) -> &'static str {
     match (effective_mode, leg) {
+        (EffectiveXHttpMode::Auto, XHttpRequestLeg::Download) => "auto:download_get",
+        (EffectiveXHttpMode::Auto, XHttpRequestLeg::Upload) => "auto:upload_post",
+        (EffectiveXHttpMode::Auto, XHttpRequestLeg::Duplex) => "auto:duplex_post",
         (EffectiveXHttpMode::PacketUp, XHttpRequestLeg::Download) => "packet-up:download_get",
         (EffectiveXHttpMode::PacketUp, XHttpRequestLeg::Upload) => "packet-up:upload_post",
         (EffectiveXHttpMode::StreamUp, XHttpRequestLeg::Download) => "stream-up:download_get",

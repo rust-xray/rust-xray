@@ -18,7 +18,7 @@ def _serve_echo(host: str, port: int, stop: threading.Event, trace: bool = False
     while not stop.is_set():
         try:
             data, addr = sock.recvfrom(65535)
-        except TimeoutError:
+        except (socket.timeout, TimeoutError):
             continue
         if trace:
             print(f"udp-echo received bytes={len(data)} peer={addr[0]}:{addr[1]}", flush=True)
@@ -34,7 +34,7 @@ def _serve_multi_response(host: str, port: int, stop: threading.Event) -> None:
     while not stop.is_set():
         try:
             data, addr = sock.recvfrom(65535)
-        except TimeoutError:
+        except (socket.timeout, TimeoutError):
             continue
         if not data:
             continue
@@ -75,7 +75,7 @@ def _serve_dns(host: str, port: int, stop: threading.Event) -> None:
     while not stop.is_set():
         try:
             data, addr = sock.recvfrom(65535)
-        except TimeoutError:
+        except (socket.timeout, TimeoutError):
             continue
         response = _dns_response(data)
         if response:
@@ -91,7 +91,7 @@ def _serve_stun(host: str, port: int, stop: threading.Event) -> None:
     while not stop.is_set():
         try:
             data, addr = sock.recvfrom(65535)
-        except TimeoutError:
+        except (socket.timeout, TimeoutError):
             continue
         if len(data) < 20:
             continue

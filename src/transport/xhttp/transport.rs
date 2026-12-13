@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -45,7 +45,10 @@ use super::mode::{
 };
 use super::packet_up::{shared_packet_up_manager, spawn_packet_up_bridge, PacketUpLimits};
 use super::session::XHttpSessionManager;
-use super::stream_up::{shared_stream_up_manager, spawn_stream_up_bridge, StreamUpLimits};
+use super::stream_up::{
+    shared_stream_up_manager, spawn_stream_up_bridge, StreamUpLimits,
+    XHttpStreamUpManager as StreamUpManager,
+};
 
 #[derive(Clone)]
 struct XHttpInboundMeta {
@@ -152,6 +155,72 @@ impl XHttpRequestHead {
         self.headers
             .get(&name.to_ascii_lowercase())
             .map(String::as_str)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutoRequestClassification {
+    StreamOne,
+    StreamUp,
+    PacketUp,
+    SessionDownload,
+    NotFound,
+}
+
+const AUTO_SESSION_LOOKUP_LIMIT: usize = 1024;
+static AUTO_SESSION_LOOKUP_SLOTS: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
+
+fn classify_auto_request(
+    settings: &XHttpSettings,
+    method: &str,
+    request_target: &str,
+) -> AutoRequestClassification {
+    let path = request_path_component(request_target);
+    if path_matches(settings.effective_path(), path) {
+        return AutoRequestClassification::StreamOne;
+    }
+    if stream_up_path_has_seq(settings.effective_path(), request_target) {
+        return if method.eq_ignore_ascii_case("POST") {
+            AutoRequestClassification::PacketUp
+        } else {
+            AutoRequestClassification::NotFound
+        };
+    }
+    if parse_stream_up_path(settings.effective_path(), request_target).is_some() {
+        if method.eq_ignore_ascii_case("POST") {
+            return AutoRequestClassification::StreamUp;
+        }
+        if method.eq_ignore_ascii_case("GET") {
+            return AutoRequestClassification::SessionDownload;
+        }
+    }
+    AutoRequestClassification::NotFound
+}
+
+async fn wait_for_auto_session_mode(
+    session_id: &str,
+    max_wait: Duration,
+) -> Result<EffectiveXHttpMode, StatusCode> {
+    let slots = AUTO_SESSION_LOOKUP_SLOTS
+        .get_or_init(|| tokio::sync::Semaphore::new(AUTO_SESSION_LOOKUP_LIMIT));
+    let _permit = slots
+        .try_acquire()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let deadline = tokio::time::Instant::now() + max_wait;
+    loop {
+        let stream_up = shared_stream_up_manager().has_runtime_session(session_id);
+        let packet_up = shared_packet_up_manager().has_runtime_session(session_id);
+        match (stream_up, packet_up) {
+            (true, false) => return Ok(EffectiveXHttpMode::StreamUp),
+            (false, true) => return Ok(EffectiveXHttpMode::PacketUp),
+            (true, true) => return Err(StatusCode::CONFLICT),
+            (false, false) => {}
+        }
+
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+            _ = tokio::time::sleep_until(deadline) => return Err(StatusCode::NOT_FOUND),
+        }
     }
 }
 
@@ -1108,8 +1177,8 @@ async fn handle_packet_up_h2_download(
     conn_id: u64,
 ) -> io::Result<()> {
     let manager = shared_packet_up_manager();
-    let mut download_rx = match manager.bind_download_session(&session_id) {
-        Ok(rx) => rx,
+    let download = match manager.bind_download_attachment(&session_id) {
+        Ok(download) => download,
         Err(err) => {
             warn!(
                 inbound_tag,
@@ -1126,6 +1195,7 @@ async fn handle_packet_up_h2_download(
             return send_h2_empty_response(respond, status).await;
         }
     };
+    let mut download_rx = download.receiver;
 
     let response =
         packet_up_download_h2_response().map_err(|err| io::Error::other(err.to_string()))?;
@@ -1164,8 +1234,8 @@ async fn handle_packet_up_h2_download(
         }
     }
 
-    manager.detach_download_session(&session_id);
-    manager.close_session(&session_id, "download_disconnected");
+    manager.detach_download_attachment(&session_id, &download.runtime);
+    manager.close_session_if_current(&session_id, &download.runtime, "download_disconnected");
     let _ = send.send_data(Bytes::new(), true);
     Ok(())
 }
@@ -1192,7 +1262,12 @@ async fn handle_packet_up_h2_upload(
                 error = %err,
                 "xhttp packet-up upload session rejected"
             );
-            return send_h2_empty_response(respond, StatusCode::BAD_REQUEST).await;
+            let status = if err == super::session::XHttpSessionError::ModeConflict {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            return send_h2_empty_response(respond, status).await;
         }
     };
 
@@ -1249,7 +1324,7 @@ async fn handle_packet_up_h2_upload(
     } else {
         None
     };
-    manager.finish_upload_packet(&session_id);
+    manager.finish_upload_packet_handle(&upload_handle);
 
     if total_bytes > 0 {
         debug!(
@@ -1412,8 +1487,8 @@ async fn handle_stream_up_h2_download(
     conn_id: u64,
 ) -> io::Result<()> {
     let manager = shared_stream_up_manager();
-    let mut download_rx = match manager.bind_download_session(&session_id) {
-        Ok(rx) => rx,
+    let download = match manager.bind_download_attachment(&session_id) {
+        Ok(download) => download,
         Err(err) => {
             warn!(
                 inbound_tag,
@@ -1430,6 +1505,7 @@ async fn handle_stream_up_h2_download(
             return send_h2_empty_response(respond, status).await;
         }
     };
+    let mut download_rx = download.receiver;
 
     let response =
         packet_up_download_h2_response().map_err(|err| io::Error::other(err.to_string()))?;
@@ -1445,8 +1521,8 @@ async fn handle_stream_up_h2_download(
     );
 
     loop {
-        manager.touch_session(&session_id);
-        let recv_timeout = manager.download_wait_timeout(&session_id);
+        manager.touch_if_current(&session_id, &download.runtime);
+        let recv_timeout = StreamUpManager::download_wait_timeout_for(&download.runtime);
         match tokio::time::timeout(recv_timeout, download_rx.recv()).await {
             Ok(Some(chunk)) => {
                 if chunk.is_empty() {
@@ -1458,7 +1534,7 @@ async fn handle_stream_up_h2_download(
             }
             Ok(None) => break,
             Err(_) => {
-                if manager.upload_attached_for(&session_id) {
+                if StreamUpManager::upload_attached_for_runtime(&download.runtime) {
                     continue;
                 }
                 warn!(
@@ -1473,7 +1549,8 @@ async fn handle_stream_up_h2_download(
         }
     }
 
-    manager.detach_download_session(&session_id);
+    manager.detach_download_attachment(&session_id, &download.runtime);
+    manager.close_session_if_current(&session_id, &download.runtime, "download_disconnected");
     let _ = send.send_data(Bytes::new(), true);
     Ok(())
 }
@@ -1499,7 +1576,11 @@ async fn handle_stream_up_h2_upload(
                 error = %err,
                 "xhttp stream-up upload session rejected"
             );
-            let status = if err == super::session::XHttpSessionError::UploadAlreadyAttached {
+            let status = if matches!(
+                err,
+                super::session::XHttpSessionError::UploadAlreadyAttached
+                    | super::session::XHttpSessionError::ModeConflict
+            ) {
                 StatusCode::CONFLICT
             } else {
                 StatusCode::BAD_REQUEST
@@ -1516,7 +1597,7 @@ async fn handle_stream_up_h2_upload(
         .send_response(post_response, false)
         .map_err(|err| io::Error::new(io::ErrorKind::BrokenPipe, err.to_string()))?;
 
-    let bridge_launch = match manager.launch_upload_bridge(&session_id) {
+    let bridge_launch = match manager.launch_upload_bridge_for_handle(&upload_handle) {
         Ok(launch) => launch,
         Err(err) => {
             warn!(
@@ -1526,7 +1607,11 @@ async fn handle_stream_up_h2_upload(
                 error = %err,
                 "xhttp stream-up bridge launch failed"
             );
-            manager.close_session(&session_id, "bridge_launch_failed");
+            manager.close_session_if_current(
+                &session_id,
+                &upload_handle.runtime,
+                "bridge_launch_failed",
+            );
             let _ = post_send.send_data(Bytes::new(), true);
             return Ok(());
         }
@@ -1546,7 +1631,6 @@ async fn handle_stream_up_h2_upload(
     let mut upload_error: Option<String> = None;
     let mut total_bytes = 0usize;
     while let Some(data) = body.data().await {
-        manager.touch_session(&session_id);
         match data {
             Ok(chunk) => {
                 let len = chunk.len();
@@ -1575,7 +1659,7 @@ async fn handle_stream_up_h2_upload(
         }
     }
 
-    manager.finish_upload(&session_id);
+    manager.finish_upload_handle(&upload_handle);
 
     if total_bytes > 0 {
         debug!(
@@ -1593,7 +1677,7 @@ async fn handle_stream_up_h2_upload(
             error = %err,
             "xhttp stream-up upload failed"
         );
-        manager.close_session(&session_id, "upload_failed");
+        manager.close_session_if_current(&session_id, &upload_handle.runtime, "upload_failed");
         let _ = post_send.send_data(Bytes::new(), true);
         return Ok(());
     }
@@ -1699,8 +1783,8 @@ async fn handle_packet_up_http1_download<S: AsyncWrite + Unpin>(
     conn_id: u64,
 ) -> io::Result<()> {
     let manager = shared_packet_up_manager();
-    let mut download_rx = match manager.bind_download_session(&session_id) {
-        Ok(rx) => rx,
+    let download = match manager.bind_download_attachment(&session_id) {
+        Ok(download) => download,
         Err(err) => {
             warn!(
                 inbound_tag,
@@ -1717,6 +1801,7 @@ async fn handle_packet_up_http1_download<S: AsyncWrite + Unpin>(
             return write_status(stream, status).await;
         }
     };
+    let mut download_rx = download.receiver;
 
     stream
         .write_all(PACKET_UP_DOWNLOAD_RESPONSE_HEADERS_HTTP1.as_bytes())
@@ -1752,8 +1837,8 @@ async fn handle_packet_up_http1_download<S: AsyncWrite + Unpin>(
         }
     }
 
-    manager.detach_download_session(&session_id);
-    manager.close_session(&session_id, "download_disconnected");
+    manager.detach_download_attachment(&session_id, &download.runtime);
+    manager.close_session_if_current(&session_id, &download.runtime, "download_disconnected");
     write_http1_chunked_chunk(stream, &[]).await?;
     stream.shutdown().await
 }
@@ -1931,7 +2016,12 @@ async fn handle_packet_up_http1_upload<S: AsyncRead + AsyncWrite + Unpin>(
                 error = %err,
                 "xhttp packet-up upload session rejected"
             );
-            return write_status(stream, "400 Bad Request").await;
+            let status = if err == super::session::XHttpSessionError::ModeConflict {
+                "409 Conflict"
+            } else {
+                "400 Bad Request"
+            };
+            return write_status(stream, status).await;
         }
     };
 
@@ -1975,7 +2065,7 @@ async fn handle_packet_up_http1_upload<S: AsyncRead + AsyncWrite + Unpin>(
                 error = %err,
                 "xhttp packet-up upload body read failed"
             );
-            manager.finish_upload_packet(&session_id);
+            manager.finish_upload_packet_handle(&upload_handle);
             return write_status(stream, "400 Bad Request").await;
         }
         Err(err) => upload_error = Some(err),
@@ -1991,7 +2081,7 @@ async fn handle_packet_up_http1_upload<S: AsyncRead + AsyncWrite + Unpin>(
             Err(err) => upload_error = Some(err.to_string()),
         }
     }
-    manager.finish_upload_packet(&session_id);
+    manager.finish_upload_packet_handle(&upload_handle);
 
     if total_bytes > 0 {
         debug!(
@@ -2046,8 +2136,8 @@ async fn handle_stream_up_http1_download<S: AsyncWrite + Unpin>(
     conn_id: u64,
 ) -> io::Result<()> {
     let manager = shared_stream_up_manager();
-    let mut download_rx = match manager.bind_download_session(&session_id) {
-        Ok(rx) => rx,
+    let download = match manager.bind_download_attachment(&session_id) {
+        Ok(download) => download,
         Err(err) => {
             warn!(
                 inbound_tag,
@@ -2064,6 +2154,7 @@ async fn handle_stream_up_http1_download<S: AsyncWrite + Unpin>(
             return write_status(stream, status).await;
         }
     };
+    let mut download_rx = download.receiver;
 
     stream
         .write_all(PACKET_UP_DOWNLOAD_RESPONSE_HEADERS_HTTP1.as_bytes())
@@ -2076,8 +2167,8 @@ async fn handle_stream_up_http1_download<S: AsyncWrite + Unpin>(
     );
 
     loop {
-        manager.touch_session(&session_id);
-        let recv_timeout = manager.download_wait_timeout(&session_id);
+        manager.touch_if_current(&session_id, &download.runtime);
+        let recv_timeout = StreamUpManager::download_wait_timeout_for(&download.runtime);
         match tokio::time::timeout(recv_timeout, download_rx.recv()).await {
             Ok(Some(chunk)) => {
                 if chunk.is_empty() {
@@ -2089,7 +2180,7 @@ async fn handle_stream_up_http1_download<S: AsyncWrite + Unpin>(
             }
             Ok(None) => break,
             Err(_) => {
-                if manager.upload_attached_for(&session_id) {
+                if StreamUpManager::upload_attached_for_runtime(&download.runtime) {
                     continue;
                 }
                 warn!(
@@ -2104,7 +2195,8 @@ async fn handle_stream_up_http1_download<S: AsyncWrite + Unpin>(
         }
     }
 
-    manager.detach_download_session(&session_id);
+    manager.detach_download_attachment(&session_id, &download.runtime);
+    manager.close_session_if_current(&session_id, &download.runtime, "download_disconnected");
     write_http1_chunked_chunk(stream, &[]).await?;
     stream.shutdown().await
 }
@@ -2131,7 +2223,11 @@ async fn handle_stream_up_http1_upload<S: AsyncRead + AsyncWrite + Unpin>(
                 error = %err,
                 "xhttp stream-up upload session rejected"
             );
-            let status = if err == super::session::XHttpSessionError::UploadAlreadyAttached {
+            let status = if matches!(
+                err,
+                super::session::XHttpSessionError::UploadAlreadyAttached
+                    | super::session::XHttpSessionError::ModeConflict
+            ) {
                 "409 Conflict"
             } else {
                 "400 Bad Request"
@@ -2142,7 +2238,7 @@ async fn handle_stream_up_http1_upload<S: AsyncRead + AsyncWrite + Unpin>(
 
     let content_length = request_content_length(head).ok().flatten();
     let transfer_encoding = head.header("transfer-encoding").map(str::to_string);
-    let bridge_launch = match manager.launch_upload_bridge(&session_id) {
+    let bridge_launch = match manager.launch_upload_bridge_for_handle(&upload_handle) {
         Ok(launch) => launch,
         Err(err) => {
             warn!(
@@ -2152,7 +2248,11 @@ async fn handle_stream_up_http1_upload<S: AsyncRead + AsyncWrite + Unpin>(
                 error = %err,
                 "xhttp stream-up bridge launch failed"
             );
-            manager.close_session(&session_id, "bridge_launch_failed");
+            manager.close_session_if_current(
+                &session_id,
+                &upload_handle.runtime,
+                "bridge_launch_failed",
+            );
             return write_status(stream, stream_up_upload_error_status(&err.to_string())).await;
         }
     };
@@ -2201,14 +2301,18 @@ async fn handle_stream_up_http1_upload<S: AsyncRead + AsyncWrite + Unpin>(
                 error = %err,
                 "xhttp stream-up upload body read failed"
             );
-            manager.finish_upload(&session_id);
-            manager.close_session(&session_id, "upload_body_invalid");
+            manager.finish_upload_handle(&upload_handle);
+            manager.close_session_if_current(
+                &session_id,
+                &upload_handle.runtime,
+                "upload_body_invalid",
+            );
             return write_status(stream, "400 Bad Request").await;
         }
         Err(err) => upload_error = Some(err),
     }
 
-    manager.finish_upload(&session_id);
+    manager.finish_upload_handle(&upload_handle);
 
     if total_bytes > 0 {
         debug!(
@@ -2226,7 +2330,7 @@ async fn handle_stream_up_http1_upload<S: AsyncRead + AsyncWrite + Unpin>(
             error = %err,
             "xhttp stream-up upload failed"
         );
-        manager.close_session(&session_id, "upload_failed");
+        manager.close_session_if_current(&session_id, &upload_handle.runtime, "upload_failed");
         return write_status(stream, stream_up_upload_error_status(&err)).await;
     }
 
@@ -2488,6 +2592,76 @@ where
         &head.version,
     );
 
+    let effective_mode = if effective_mode == EffectiveXHttpMode::Auto {
+        match classify_auto_request(settings, &head.method, &head.request_target) {
+            AutoRequestClassification::StreamOne => EffectiveXHttpMode::StreamOne,
+            AutoRequestClassification::StreamUp => {
+                return handle_xhttp_http1_stream_up(
+                    stream,
+                    settings,
+                    &head,
+                    prebuffer,
+                    inbound_tag,
+                    conn_id,
+                    users,
+                    meta,
+                )
+                .await;
+            }
+            AutoRequestClassification::PacketUp => EffectiveXHttpMode::PacketUp,
+            AutoRequestClassification::SessionDownload => {
+                let session_id =
+                    match extract_session_id_from_request_target(settings, &head.request_target) {
+                        Ok(session_id) => session_id,
+                        Err(_) => return write_status(&mut stream, "400 Bad Request").await,
+                    };
+                let mode =
+                    match wait_for_auto_session_mode(&session_id, Duration::from_secs(30)).await {
+                        Ok(mode) => mode,
+                        Err(StatusCode::CONFLICT) => {
+                            return write_status(&mut stream, "409 Conflict").await;
+                        }
+                        Err(_) => return write_status(&mut stream, "404 Not Found").await,
+                    };
+                return match mode {
+                    EffectiveXHttpMode::StreamUp => {
+                        handle_xhttp_http1_stream_up(
+                            stream,
+                            settings,
+                            &head,
+                            prebuffer,
+                            inbound_tag,
+                            conn_id,
+                            users,
+                            meta,
+                        )
+                        .await
+                    }
+                    EffectiveXHttpMode::PacketUp => {
+                        handle_xhttp_http1_packet_up(
+                            stream,
+                            settings,
+                            &head,
+                            prebuffer,
+                            inbound_tag,
+                            conn_id,
+                            users,
+                            meta,
+                        )
+                        .await
+                    }
+                    _ => unreachable!("auto session mode resolver only returns upload modes"),
+                };
+            }
+            AutoRequestClassification::NotFound => {
+                write_status(&mut stream, "404 Not Found").await?;
+                return Ok(());
+            }
+        }
+    } else {
+        effective_mode
+    };
+
     if is_download_side_request(&head.method, &head.request_target, settings, effective_mode) {
         return reject_download_side_http1(
             &mut stream,
@@ -2625,6 +2799,22 @@ where
         let users = Arc::clone(&users);
         let session_meta = meta.clone();
         match effective_mode {
+            EffectiveXHttpMode::Auto => {
+                tokio::spawn(async move {
+                    let _ = handle_xhttp_h2_request(
+                        request,
+                        respond,
+                        &settings,
+                        &inbound_tag,
+                        users,
+                        session_meta,
+                        conn_id,
+                        Instant::now(),
+                        EffectiveXHttpMode::Auto,
+                    )
+                    .await;
+                });
+            }
             EffectiveXHttpMode::PacketUp => {
                 tokio::spawn(async move {
                     let _ = handle_xhttp_h2_packet_up(
@@ -2690,7 +2880,8 @@ where
         && xhttp_runtime_unsupported_reason(settings, effective_mode).is_none();
     let stream_up = effective_mode == EffectiveXHttpMode::StreamUp
         && xhttp_runtime_unsupported_reason(settings, effective_mode).is_none();
-    if packet_up || stream_up {
+    let auto = effective_mode == EffectiveXHttpMode::Auto;
+    if packet_up || stream_up || auto {
         return serve_xhttp_h2_session_modes(
             connection,
             settings,
@@ -2742,6 +2933,34 @@ async fn handle_xhttp_h2_request(
     started: Instant,
     effective_mode: EffectiveXHttpMode,
 ) -> io::Result<()> {
+    let effective_mode = if effective_mode == EffectiveXHttpMode::Auto {
+        let method = request.method().as_str().to_string();
+        let request_target = h2_request_target(&request);
+        match classify_auto_request(settings, &method, &request_target) {
+            AutoRequestClassification::StreamOne => EffectiveXHttpMode::StreamOne,
+            AutoRequestClassification::StreamUp => EffectiveXHttpMode::StreamUp,
+            AutoRequestClassification::PacketUp => EffectiveXHttpMode::PacketUp,
+            AutoRequestClassification::SessionDownload => {
+                let session_id =
+                    match extract_session_id_from_request_target(settings, &request_target) {
+                        Ok(session_id) => session_id,
+                        Err(_) => {
+                            return send_h2_empty_response(respond, StatusCode::BAD_REQUEST).await;
+                        }
+                    };
+                match wait_for_auto_session_mode(&session_id, Duration::from_secs(30)).await {
+                    Ok(mode) => mode,
+                    Err(status) => return send_h2_empty_response(respond, status).await,
+                }
+            }
+            AutoRequestClassification::NotFound => {
+                return send_h2_empty_response(respond, StatusCode::NOT_FOUND).await;
+            }
+        }
+    } else {
+        effective_mode
+    };
+
     if is_download_side_request(
         request.method().as_str(),
         &h2_request_target(&request),

@@ -12,6 +12,8 @@ XHTTP_SERVER_PORT="${XHTTP_SERVER_PORT:-${SMOKE_SERVER_PORT:-}}"
 XHTTP_SOCKS_PORT="${XHTTP_SOCKS_PORT:-${SMOKE_SOCKS_PORT:-}}"
 XHTTP_HTTP_PORT="${XHTTP_HTTP_PORT:-}"
 XHTTP_TARGET_URL="${XHTTP_TARGET_URL:-https://example.com/}"
+XHTTP_REQUEST_PAYLOAD_FILE="${XHTTP_REQUEST_PAYLOAD_FILE:-}"
+XHTTP_EXPECT_RESPONSE_FILE="${XHTTP_EXPECT_RESPONSE_FILE:-}"
 XHTTP_WORK_DIR="${XHTTP_WORK_DIR:-${SMOKE_WORK_DIR:-/tmp/rust-xray-live-xhttp-smoke-$$}}"
 XHTTP_REPORT_PATH="${XHTTP_REPORT_PATH:-${XHTTP_WORK_DIR}/report.txt}"
 XHTTP_SKIP_BUILD="${XHTTP_SKIP_BUILD:-${SMOKE_SKIP_BUILD:-0}}"
@@ -214,18 +216,6 @@ mode_log_label() {
   esac
 }
 
-mode_download_settings_json() {
-  local mode_key="$1"
-  case "${mode_key}" in
-    auto_download|packet_up|stream_up)
-      printf '{"path":"/xhttp"}'
-      ;;
-    *)
-      printf ''
-      ;;
-  esac
-}
-
 is_download_recon_mode() {
   case "$1" in
     packet_up|stream_up|auto_download|packet_down) return 0 ;;
@@ -235,7 +225,7 @@ is_download_recon_mode() {
 
 is_expected_unsupported_mode() {
   case "$1" in
-    packet_down|auto_download) return 0 ;;
+    packet_down) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -246,14 +236,11 @@ write_configs() {
   mode_value="$(mode_config_value "${mode_key}")"
   local label
   label="$(mode_log_label "${mode_key}")"
-  local download_settings_json
-  download_settings_json="$(mode_download_settings_json "${mode_key}")"
   local server_config="${XHTTP_WORK_DIR}/server-${label}.json"
   local client_config="${XHTTP_WORK_DIR}/client-${label}.json"
 
   MODE="${mode_value}" \
   MODE_KEY="${mode_key}" \
-  DOWNLOAD_SETTINGS_JSON="${download_settings_json}" \
   SERVER_PORT="${XHTTP_SERVER_PORT}" \
   SOCKS_PORT="${XHTTP_SOCKS_PORT}" \
   HTTP_PORT="${XHTTP_HTTP_PORT}" \
@@ -295,14 +282,28 @@ if mode_key in ("packet_up", "stream_up", "auto_download"):
     server_xhttp["extra"] = packet_up_extra
     client_xhttp["extra"] = packet_up_extra
 
-download_settings_json = os.environ.get("DOWNLOAD_SETTINGS_JSON", "").strip()
-if download_settings_json:
-    download_settings = json.loads(download_settings_json)
-    server_xhttp["downloadSettings"] = download_settings
+if mode_key in ("packet_up", "stream_up", "auto_download"):
+    vnext = client["outbounds"][0]["settings"]["vnext"][0]
+    client_stream = client["outbounds"][0]["streamSettings"]
+    download_settings = {
+        "address": vnext["address"],
+        "port": vnext["port"],
+        "network": client_stream["network"],
+        "security": client_stream["security"],
+        "realitySettings": client_stream["realitySettings"],
+        "xhttpSettings": {
+            "path": client_xhttp["path"],
+            "mode": client_xhttp["mode"],
+        },
+    }
     client_xhttp["downloadSettings"] = download_settings
+    # Xray's SplitHTTPConfig.Build replaces the outer settings with `extra`.
+    # Keep downloadSettings inside extra so mode auto sees the actual config.
+    client_xhttp.setdefault("extra", {})["downloadSettings"] = download_settings
 else:
     server_xhttp.pop("downloadSettings", None)
     client_xhttp.pop("downloadSettings", None)
+    client_xhttp.get("extra", {}).pop("downloadSettings", None)
 
 Path(os.environ["SERVER_OUT"]).write_text(json.dumps(server, indent=2) + "\n")
 Path(os.environ["CLIENT_OUT"]).write_text(json.dumps(client, indent=2) + "\n")
@@ -416,6 +417,8 @@ run_mode_impl() {
   local client_log="${XHTTP_WORK_DIR}/client-${label}.log"
   local curl_socks_log="${XHTTP_WORK_DIR}/curl-socks-${label}.log"
   local curl_http_log="${XHTTP_WORK_DIR}/curl-http-${label}.log"
+  local curl_socks_body="${XHTTP_WORK_DIR}/response-socks-${label}.bin"
+  local curl_http_body="${XHTTP_WORK_DIR}/response-http-${label}.bin"
 
   stop_stack
   : >"${server_log}"
@@ -445,6 +448,29 @@ run_mode_impl() {
   local http_code="000"
   local curl_http_exit=1
   local http_http_code="000"
+  local curl_socks_payload_match="not_requested"
+  local curl_http_payload_match="not_requested"
+  local request_payload_sha256="not_requested"
+  local expected_response_sha256="not_requested"
+  local response_socks_sha256="not_requested"
+  local response_http_sha256="not_requested"
+  local -a request_args
+  request_args=(--connect-timeout 10)
+  if [[ -n "${XHTTP_REQUEST_PAYLOAD_FILE}" ]]; then
+    if [[ ! -f "${XHTTP_REQUEST_PAYLOAD_FILE}" ]]; then
+      echo "error: request payload file does not exist: ${XHTTP_REQUEST_PAYLOAD_FILE}" >&2
+      return 1
+    fi
+    request_args+=(--data-binary "@${XHTTP_REQUEST_PAYLOAD_FILE}")
+    request_payload_sha256="$(sha256_file "${XHTTP_REQUEST_PAYLOAD_FILE}")"
+  fi
+  if [[ -n "${XHTTP_EXPECT_RESPONSE_FILE}" ]]; then
+    if [[ ! -f "${XHTTP_EXPECT_RESPONSE_FILE}" ]]; then
+      echo "error: expected response file does not exist: ${XHTTP_EXPECT_RESPONSE_FILE}" >&2
+      return 1
+    fi
+    expected_response_sha256="$(sha256_file "${XHTTP_EXPECT_RESPONSE_FILE}")"
+  fi
   local client_start=SKIP
 
   if [[ "${server_start}" == "PASS" ]]; then
@@ -454,15 +480,31 @@ run_mode_impl() {
       && wait_port 127.0.0.1 "${XHTTP_HTTP_PORT}" "official xray client HTTP" 40; then
       client_start=PASS
       set +e
-      http_code="$(curl -sS -o /dev/null -w '%{http_code}' -m 30 \
+      http_code="$(curl -sS -o "${curl_socks_body}" -w '%{http_code}' -m 30 \
         -x "socks5h://127.0.0.1:${XHTTP_SOCKS_PORT}" \
+        "${request_args[@]}" \
         "${XHTTP_TARGET_URL}" 2>"${curl_socks_log}")"
       curl_exit=$?
-      http_http_code="$(curl -sS -o /dev/null -w '%{http_code}' -m 30 \
+      http_http_code="$(curl -sS -o "${curl_http_body}" -w '%{http_code}' -m 30 \
         -x "http://127.0.0.1:${XHTTP_HTTP_PORT}" \
+        "${request_args[@]}" \
         "${XHTTP_TARGET_URL}" 2>"${curl_http_log}")"
       curl_http_exit=$?
       set -e
+      if [[ -n "${XHTTP_EXPECT_RESPONSE_FILE}" ]]; then
+        [[ -f "${curl_socks_body}" ]] && response_socks_sha256="$(sha256_file "${curl_socks_body}")"
+        [[ -f "${curl_http_body}" ]] && response_http_sha256="$(sha256_file "${curl_http_body}")"
+        if cmp -s "${XHTTP_EXPECT_RESPONSE_FILE}" "${curl_socks_body}"; then
+          curl_socks_payload_match=PASS
+        else
+          curl_socks_payload_match=FAIL
+        fi
+        if cmp -s "${XHTTP_EXPECT_RESPONSE_FILE}" "${curl_http_body}"; then
+          curl_http_payload_match=PASS
+        else
+          curl_http_payload_match=FAIL
+        fi
+      fi
     else
       client_start=FAIL
       if kill -0 "${CLIENT_PID}" >/dev/null 2>&1; then
@@ -476,8 +518,8 @@ run_mode_impl() {
 
   local received bridge_started bridge_completed unsupported_mode
   received="$(count_log 'xhttp request received' "${server_log}")"
-  bridge_started="$(count_log 'xhttp bridge started' "${server_log}")"
-  bridge_completed="$(count_log 'xhttp bridge completed' "${server_log}")"
+  bridge_started="$(count_log 'xhttp (bridge|packet-up bridge) started' "${server_log}")"
+  bridge_completed="$(count_log 'rust_xray::transport::xhttp::bridge: .*xhttp (bridge|packet-up bridge) completed' "${server_log}")"
   unsupported_mode="$(count_log 'xhttp mode unsupported' "${server_log}")"
 
   XHTTP_REQUEST_RECEIVED=$((XHTTP_REQUEST_RECEIVED + received))
@@ -505,10 +547,14 @@ run_mode_impl() {
     classification="unsupported_mode"
   elif [[ "${curl_exit}" == "0" && "${http_code}" == "200" \
     && "${curl_http_exit}" == "0" && "${http_http_code}" == "200" \
+    && "${curl_socks_payload_match}" != "FAIL" \
+    && "${curl_http_payload_match}" != "FAIL" \
     && "${server_start}" == "PASS" && "${client_start}" == "PASS" ]]; then
     outcome=PASS
     CURL_CHECKS_PASSED=$((CURL_CHECKS_PASSED + 2))
   elif [[ "${curl_exit}" == "0" && "${http_code}" == "200" \
+    && "${curl_socks_payload_match}" != "FAIL" \
+    && "${curl_http_payload_match}" != "FAIL" \
     && "${server_start}" == "PASS" && "${client_start}" == "PASS" ]]; then
     outcome=PASS
     CURL_CHECKS_PASSED=$((CURL_CHECKS_PASSED + 1))
@@ -545,6 +591,12 @@ run_mode_impl() {
     echo "curl_socks_http: ${http_code}"
     echo "curl_http_exit: ${curl_http_exit}"
     echo "curl_http_http: ${http_http_code}"
+    echo "curl_socks_payload_match: ${curl_socks_payload_match}"
+    echo "curl_http_payload_match: ${curl_http_payload_match}"
+    echo "request_payload_sha256: ${request_payload_sha256}"
+    echo "expected_response_sha256: ${expected_response_sha256}"
+    echo "response_socks_sha256: ${response_socks_sha256}"
+    echo "response_http_sha256: ${response_http_sha256}"
     echo "http_version: ${observed_version}"
     echo "xhttp_request_received: ${received}"
     echo "xhttp_bridge_started: ${bridge_started}"
@@ -656,11 +708,11 @@ H1_CHUNKED_UNIT_SMOKE=unknown
 run_h1_chunked_unit_smoke() {
   local log="${XHTTP_WORK_DIR}/h1-chunked-unit-smoke.log"
   local -a tests=(
-    packet_up_http1_chunked_upload_accepted
-    packet_up_http1_malformed_chunked_upload_rejected
-    packet_up_http1_chunked_early_eof_rejected_and_session_reusable
-    packet_up_http1_oversized_chunked_upload_rejected
-    packet_up_http1_chunked_buffered_posts_limit_enforced
+    transport::xhttp::transport::tests::packet_up_http1_chunked_upload_accepted
+    transport::xhttp::transport::tests::packet_up_http1_malformed_chunked_upload_rejected
+    transport::xhttp::transport::tests::packet_up_http1_chunked_early_eof_rejected_and_session_reusable
+    transport::xhttp::transport::tests::packet_up_http1_oversized_chunked_upload_rejected
+    transport::xhttp::transport::tests::packet_up_http1_chunked_buffered_posts_limit_enforced
   )
   echo "[h1 chunked upload unit smoke]" >>"${XHTTP_REPORT_PATH}"
   : >"${log}"
@@ -819,6 +871,8 @@ main() {
     echo "rust-xray live XHTTP smoke report"
     echo "generated_at: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
     echo "target_url: ${XHTTP_TARGET_URL}"
+    echo "request_payload_file: ${XHTTP_REQUEST_PAYLOAD_FILE:-unset}"
+    echo "expected_response_file: ${XHTTP_EXPECT_RESPONSE_FILE:-unset}"
     echo "server_port: ${XHTTP_SERVER_PORT}"
     echo "socks_port: ${XHTTP_SOCKS_PORT}"
     echo "http_port: ${XHTTP_HTTP_PORT}"

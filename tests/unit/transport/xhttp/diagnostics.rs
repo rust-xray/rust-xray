@@ -129,3 +129,47 @@ fn upload_post_is_not_download_recon_candidate() {
     assert_eq!(leg, XHttpRequestLeg::Upload);
     assert!(build_download_recon(&shape, leg, EffectiveXHttpMode::PacketUp).is_none());
 }
+
+#[test]
+fn auto_mode_diagnostics_classify_stream_one_and_stream_up_requests() {
+    let stream_one = build_request_shape(
+        "/xhttp",
+        "POST",
+        "/xhttp/",
+        vec!["host".to_string()],
+        "HTTP/2",
+        Some(100),
+        None,
+        vec![100],
+    );
+    assert_eq!(stream_one.path, "/xhttp/");
+    let leg = classify_request_leg("POST", "/xhttp/", "/xhttp", EffectiveXHttpMode::Auto, None);
+    assert_eq!(leg, XHttpRequestLeg::Duplex);
+    assert_eq!(
+        upload_download_relation_label(leg, EffectiveXHttpMode::Auto),
+        "auto:duplex_post"
+    );
+
+    let stream_up = build_request_shape(
+        "/xhttp",
+        "GET",
+        "/xhttp/session-a",
+        vec!["host".to_string()],
+        "HTTP/2",
+        None,
+        None,
+        vec![],
+    );
+    let leg = classify_request_leg(
+        "GET",
+        "/xhttp/session-a",
+        "/xhttp",
+        EffectiveXHttpMode::Auto,
+        stream_up.session_id_location.as_deref(),
+    );
+    assert_eq!(leg, XHttpRequestLeg::Download);
+    assert_eq!(
+        upload_download_relation_label(leg, EffectiveXHttpMode::Auto),
+        "auto:download_get"
+    );
+}

@@ -1,6 +1,7 @@
 //! Packet-up upload/session runtime with download-side streaming.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
@@ -13,11 +14,14 @@ use super::mode::EffectiveXHttpMode;
 use super::packet_up_input::{
     PacketUpBoundedInput, PacketUpInputError, PacketUpSessionInputReader,
 };
-use super::session::{XHttpSessionEnsureOutcome, XHttpSessionError, XHttpSessionManager};
+use super::session::{
+    cross_mode_session_lock, XHttpSessionEnsureOutcome, XHttpSessionError, XHttpSessionManager,
+};
 use crate::stats::StatsState;
 use crate::vless::VlessUserManager;
 
 const PACKET_UP_DOWNLOAD_CHANNEL: usize = 32;
+const MAX_PACKET_UP_EARLY_DOWNLOAD_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PacketUpLimits {
@@ -46,13 +50,32 @@ pub struct PacketUpBridgeLaunch {
     pub runtime: Arc<PacketUpSessionRuntime>,
 }
 
-#[derive(Debug)]
 pub struct PacketUpUploadHandle {
     pub session_id: String,
     pub seq: u64,
     pub session_outcome: XHttpSessionEnsureOutcome,
+    pub(crate) runtime: Arc<PacketUpSessionRuntime>,
+    duplicate: bool,
+    defer_until_complete: bool,
     limits: PacketUpLimits,
     post_bytes: u64,
+}
+
+impl std::fmt::Debug for PacketUpUploadHandle {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PacketUpUploadHandle")
+            .field("session_id", &self.session_id)
+            .field("seq", &self.seq)
+            .field("session_outcome", &self.session_outcome)
+            .field("duplicate", &self.duplicate)
+            .finish_non_exhaustive()
+    }
+}
+
+pub(crate) struct PacketUpDownloadAttachment {
+    pub(crate) receiver: mpsc::Receiver<Bytes>,
+    pub(crate) runtime: Arc<PacketUpSessionRuntime>,
 }
 
 pub struct PacketUpCommitOutcome {
@@ -70,13 +93,21 @@ pub struct PacketUpSessionRuntime {
     session_id: String,
     input: PacketUpBoundedInput,
     seq_buffers: Mutex<BTreeMap<u64, SeqPacketBuffer>>,
+    claimed_sequences: Mutex<HashSet<u64>>,
+    sequence_lock: Mutex<()>,
     next_expected_seq: AtomicU64,
     next_arrival_seq: AtomicU64,
     bridge_started: AtomicBool,
     active_uploads: AtomicU32,
-    out_of_order_posts: AtomicU32,
     bytes_streamed: AtomicU64,
     download_listeners: Mutex<Vec<mpsc::Sender<Bytes>>>,
+    pending_download: Mutex<PendingDownload>,
+}
+
+#[derive(Default)]
+struct PendingDownload {
+    chunks: VecDeque<Bytes>,
+    bytes: usize,
 }
 
 impl XHttpPacketUpManager {
@@ -115,6 +146,13 @@ impl XHttpPacketUpManager {
         self.meta.session_count()
     }
 
+    pub fn has_runtime_session(&self, session_id: &str) -> bool {
+        self.sessions
+            .lock()
+            .expect("packet-up sessions lock poisoned")
+            .contains_key(session_id)
+    }
+
     pub fn bridge_started_for(&self, session_id: &str) -> bool {
         self.get_or_create_runtime(session_id)
             .bridge_started
@@ -131,6 +169,10 @@ impl XHttpPacketUpManager {
         seq: Option<u64>,
         limits: PacketUpLimits,
     ) -> Result<PacketUpUploadHandle, XHttpSessionError> {
+        let _mode_guard = cross_mode_session_lock();
+        if super::stream_up::shared_stream_up_manager().has_runtime_session(session_id) {
+            return Err(XHttpSessionError::ModeConflict);
+        }
         let session_outcome = self
             .meta
             .ensure_session(session_id, EffectiveXHttpMode::PacketUp)?;
@@ -145,27 +187,47 @@ impl XHttpPacketUpManager {
 
         let runtime = self.get_or_create_runtime(session_id);
         runtime.active_uploads.fetch_add(1, Ordering::SeqCst);
+        let _sequence_guard = runtime
+            .sequence_lock
+            .lock()
+            .expect("packet-up sequence lock poisoned");
         let expected = runtime.next_expected_seq.load(Ordering::SeqCst);
         let resolved_seq =
             seq.unwrap_or_else(|| runtime.next_arrival_seq.fetch_add(1, Ordering::SeqCst));
-        if resolved_seq > expected {
-            let buffered = runtime
-                .seq_buffers
-                .lock()
-                .expect("packet-up seq buffers lock poisoned")
-                .len()
-                + runtime.out_of_order_posts.load(Ordering::SeqCst) as usize;
-            if buffered >= limits.max_buffered_posts {
-                runtime.active_uploads.fetch_sub(1, Ordering::SeqCst);
-                return Err(XHttpSessionError::MaxSessionsReached);
+        let mut claimed = runtime
+            .claimed_sequences
+            .lock()
+            .expect("packet-up sequence claims lock poisoned");
+        let duplicate = resolved_seq < expected || claimed.contains(&resolved_seq);
+        let defer_until_complete = !duplicate && resolved_seq > expected;
+        if !duplicate {
+            if defer_until_complete {
+                let mut buffers = runtime
+                    .seq_buffers
+                    .lock()
+                    .expect("packet-up seq buffers lock poisoned");
+                if buffers.len() >= limits.max_buffered_posts {
+                    runtime.active_uploads.fetch_sub(1, Ordering::SeqCst);
+                    return Err(XHttpSessionError::MaxSessionsReached);
+                }
+                buffers.insert(
+                    resolved_seq,
+                    SeqPacketBuffer {
+                        chunks: Vec::new(),
+                        request_complete: false,
+                    },
+                );
             }
-            runtime.out_of_order_posts.fetch_add(1, Ordering::SeqCst);
+            claimed.insert(resolved_seq);
         }
 
         Ok(PacketUpUploadHandle {
             session_id: session_id.to_string(),
             seq: resolved_seq,
             session_outcome,
+            runtime: Arc::clone(&runtime),
+            duplicate,
+            defer_until_complete,
             limits,
             post_bytes: 0,
         })
@@ -187,13 +249,13 @@ impl XHttpPacketUpManager {
             });
         }
         handle.post_bytes = new_total;
-        let runtime = self.get_or_create_runtime(&handle.session_id);
-        self.touch_session(&handle.session_id);
+        if handle.duplicate {
+            return Ok(None);
+        }
+        let runtime = Arc::clone(&handle.runtime);
+        self.touch_if_current(&handle.session_id, &runtime);
         let expected = runtime.next_expected_seq.load(Ordering::SeqCst);
-        if handle.seq == expected {
-            self.write_input(runtime.as_ref(), chunk)?;
-            Ok(self.try_launch_bridge(runtime.as_ref())?)
-        } else if handle.seq > expected {
+        if handle.defer_until_complete {
             runtime
                 .seq_buffers
                 .lock()
@@ -206,6 +268,9 @@ impl XHttpPacketUpManager {
                 .chunks
                 .push(chunk);
             Ok(None)
+        } else if handle.seq == expected {
+            self.write_input(runtime.as_ref(), chunk)?;
+            Ok(self.try_launch_bridge(&runtime)?)
         } else {
             Err(PacketUpUploadError::StaleSeq {
                 expected,
@@ -218,15 +283,22 @@ impl XHttpPacketUpManager {
         &self,
         handle: &PacketUpUploadHandle,
     ) -> Result<PacketUpCommitOutcome, PacketUpUploadError> {
-        let runtime = self.get_or_create_runtime(&handle.session_id);
-        self.touch_session(&handle.session_id);
+        let runtime = Arc::clone(&handle.runtime);
+        self.touch_if_current(&handle.session_id, &runtime);
+        if handle.duplicate {
+            return Ok(PacketUpCommitOutcome {
+                session_outcome: handle.session_outcome,
+                bridge_launch: None,
+                bytes_appended: 0,
+            });
+        }
+        let _sequence_guard = runtime
+            .sequence_lock
+            .lock()
+            .expect("packet-up sequence lock poisoned");
         let expected = runtime.next_expected_seq.load(Ordering::SeqCst);
 
-        if handle.seq == expected {
-            runtime
-                .next_expected_seq
-                .store(expected + 1, Ordering::SeqCst);
-        } else if handle.seq > expected {
+        if handle.defer_until_complete {
             runtime
                 .seq_buffers
                 .lock()
@@ -237,7 +309,15 @@ impl XHttpPacketUpManager {
                     request_complete: false,
                 })
                 .request_complete = true;
-            runtime.out_of_order_posts.fetch_sub(1, Ordering::SeqCst);
+        } else if handle.seq == expected {
+            runtime
+                .next_expected_seq
+                .store(expected + 1, Ordering::SeqCst);
+            runtime
+                .claimed_sequences
+                .lock()
+                .expect("packet-up sequence claims lock poisoned")
+                .remove(&handle.seq);
         } else {
             return Err(PacketUpUploadError::StaleSeq {
                 expected,
@@ -245,9 +325,9 @@ impl XHttpPacketUpManager {
             });
         }
 
-        let mut bridge_launch = self.flush_ready_seq_buffers(runtime.as_ref())?;
+        let mut bridge_launch = self.flush_ready_seq_buffers(&runtime)?;
         if bridge_launch.is_none() {
-            bridge_launch = self.try_launch_bridge(runtime.as_ref())?;
+            bridge_launch = self.try_launch_bridge(&runtime)?;
         }
 
         if runtime.bytes_streamed.load(Ordering::SeqCst) > 0 {
@@ -276,10 +356,32 @@ impl XHttpPacketUpManager {
         debug!(session_id = %session_id, "xhttp packet-up request completed");
     }
 
+    pub fn finish_upload_packet_handle(&self, handle: &PacketUpUploadHandle) {
+        let runtime = Arc::clone(&handle.runtime);
+        let prev = runtime.active_uploads.fetch_sub(1, Ordering::SeqCst);
+        if prev == 0 {
+            runtime.active_uploads.store(0, Ordering::SeqCst);
+        }
+        self.touch_if_current(&handle.session_id, &runtime);
+        debug!(session_id = %handle.session_id, "xhttp packet-up request completed");
+    }
+
     pub fn bind_download_session(
         &self,
         session_id: &str,
     ) -> Result<mpsc::Receiver<Bytes>, XHttpSessionError> {
+        self.bind_download_attachment(session_id)
+            .map(|attachment| attachment.receiver)
+    }
+
+    pub(crate) fn bind_download_attachment(
+        &self,
+        session_id: &str,
+    ) -> Result<PacketUpDownloadAttachment, XHttpSessionError> {
+        let _mode_guard = cross_mode_session_lock();
+        if super::stream_up::shared_stream_up_manager().has_runtime_session(session_id) {
+            return Err(XHttpSessionError::ModeConflict);
+        }
         let session_outcome = self
             .meta
             .ensure_session(session_id, EffectiveXHttpMode::PacketUp)?;
@@ -292,23 +394,30 @@ impl XHttpPacketUpManager {
             }
         }
         let runtime = self.get_or_create_runtime(session_id);
-        {
-            let mut listeners = runtime
-                .download_listeners
-                .lock()
-                .expect("packet-up download listeners lock poisoned");
-            listeners.retain(|tx| !tx.is_closed());
-            if !listeners.is_empty() {
-                return Err(XHttpSessionError::DownloadAlreadyAttached);
-            }
-        }
-        let (tx, rx) = mpsc::channel(PACKET_UP_DOWNLOAD_CHANNEL);
-        runtime
+        let mut listeners = runtime
             .download_listeners
             .lock()
-            .expect("packet-up download listeners lock poisoned")
-            .push(tx);
-        Ok(rx)
+            .expect("packet-up download listeners lock poisoned");
+        listeners.retain(|tx| !tx.is_closed());
+        if !listeners.is_empty() {
+            return Err(XHttpSessionError::DownloadAlreadyAttached);
+        }
+        let (tx, rx) = mpsc::channel(PACKET_UP_DOWNLOAD_CHANNEL);
+        let mut pending = runtime
+            .pending_download
+            .lock()
+            .expect("packet-up pending download lock poisoned");
+        while let Some(chunk) = pending.chunks.pop_front() {
+            if tx.try_send(chunk).is_err() {
+                return Err(XHttpSessionError::MaxSessionsReached);
+            }
+        }
+        pending.bytes = 0;
+        listeners.push(tx);
+        Ok(PacketUpDownloadAttachment {
+            receiver: rx,
+            runtime: Arc::clone(&runtime),
+        })
     }
 
     pub fn detach_download_session(&self, session_id: &str) {
@@ -321,7 +430,25 @@ impl XHttpPacketUpManager {
         }
     }
 
+    pub(crate) fn detach_download_attachment(
+        &self,
+        session_id: &str,
+        expected: &Arc<PacketUpSessionRuntime>,
+    ) {
+        if self
+            .runtime_for_existing(session_id)
+            .is_ok_and(|current| Arc::ptr_eq(&current, expected))
+        {
+            expected
+                .download_listeners
+                .lock()
+                .expect("packet-up download listeners lock poisoned")
+                .clear();
+        }
+    }
+
     pub fn cleanup_idle_sessions(&self) -> usize {
+        let _mode_guard = cross_mode_session_lock();
         let removed = self.meta.cleanup_idle();
         let mut sessions = self
             .sessions
@@ -339,6 +466,7 @@ impl XHttpPacketUpManager {
     }
 
     pub fn close_session(&self, session_id: &str, reason: &str) {
+        let _mode_guard = cross_mode_session_lock();
         let _ = self.meta.close(session_id, reason);
         let mut sessions = self
             .sessions
@@ -349,10 +477,44 @@ impl XHttpPacketUpManager {
         }
     }
 
+    pub fn close_session_if_current(
+        &self,
+        session_id: &str,
+        expected: &Arc<PacketUpSessionRuntime>,
+        reason: &str,
+    ) -> bool {
+        let _mode_guard = cross_mode_session_lock();
+        let mut sessions = self
+            .sessions
+            .lock()
+            .expect("packet-up sessions lock poisoned");
+        if !sessions
+            .get(session_id)
+            .is_some_and(|runtime| Arc::ptr_eq(runtime, expected))
+        {
+            return false;
+        }
+        let _ = self.meta.close(session_id, reason);
+        if let Some(runtime) = sessions.remove(session_id) {
+            runtime.input.close();
+            return true;
+        }
+        false
+    }
+
     fn touch_session(&self, session_id: &str) {
         let _ = self
             .meta
             .ensure_session(session_id, EffectiveXHttpMode::PacketUp);
+    }
+
+    fn touch_if_current(&self, session_id: &str, expected: &Arc<PacketUpSessionRuntime>) {
+        if self
+            .runtime_for_existing(session_id)
+            .is_ok_and(|current| Arc::ptr_eq(&current, expected))
+        {
+            self.touch_session(session_id);
+        }
     }
 
     fn runtime_for(&self, session_id: &str) -> Arc<PacketUpSessionRuntime> {
@@ -373,11 +535,13 @@ impl XHttpPacketUpManager {
             seq_buffers: Mutex::new(BTreeMap::new()),
             next_expected_seq: AtomicU64::new(0),
             next_arrival_seq: AtomicU64::new(0),
+            claimed_sequences: Mutex::new(HashSet::new()),
+            sequence_lock: Mutex::new(()),
             bridge_started: AtomicBool::new(false),
             active_uploads: AtomicU32::new(0),
-            out_of_order_posts: AtomicU32::new(0),
             bytes_streamed: AtomicU64::new(0),
             download_listeners: Mutex::new(Vec::new()),
+            pending_download: Mutex::new(PendingDownload::default()),
         })
     }
 
@@ -425,7 +589,7 @@ impl XHttpPacketUpManager {
 
     fn flush_ready_seq_buffers(
         &self,
-        runtime: &PacketUpSessionRuntime,
+        runtime: &Arc<PacketUpSessionRuntime>,
     ) -> Result<Option<PacketUpBridgeLaunch>, PacketUpUploadError> {
         let mut launch = None;
         loop {
@@ -446,11 +610,16 @@ impl XHttpPacketUpManager {
                 chunks
             };
             for chunk in chunks {
-                self.write_input(runtime, chunk)?;
+                self.write_input(runtime.as_ref(), chunk)?;
             }
             runtime
                 .next_expected_seq
                 .store(expected + 1, Ordering::SeqCst);
+            runtime
+                .claimed_sequences
+                .lock()
+                .expect("packet-up sequence claims lock poisoned")
+                .remove(&expected);
             if launch.is_none() {
                 launch = self.try_launch_bridge(runtime)?;
             }
@@ -460,8 +629,14 @@ impl XHttpPacketUpManager {
 
     fn try_launch_bridge(
         &self,
-        runtime: &PacketUpSessionRuntime,
+        runtime: &Arc<PacketUpSessionRuntime>,
     ) -> Result<Option<PacketUpBridgeLaunch>, PacketUpUploadError> {
+        if !self
+            .runtime_for_existing(&runtime.session_id)
+            .is_ok_and(|current| Arc::ptr_eq(&current, runtime))
+        {
+            return Err(PacketUpUploadError::UploadClosed);
+        }
         if runtime.bytes_streamed.load(Ordering::SeqCst) == 0 {
             return Ok(None);
         }
@@ -481,17 +656,49 @@ impl XHttpPacketUpManager {
         Ok(Some(PacketUpBridgeLaunch {
             session_id: runtime.session_id.clone(),
             reader,
-            runtime: self.get_or_create_runtime(&runtime.session_id),
+            runtime: Arc::clone(runtime),
         }))
     }
 }
 
-pub fn broadcast_download(runtime: &PacketUpSessionRuntime, chunk: Bytes) {
+pub fn broadcast_download(runtime: &PacketUpSessionRuntime, chunk: Bytes) -> io::Result<()> {
+    if chunk.is_empty() {
+        return Ok(());
+    }
     let mut listeners = runtime
         .download_listeners
         .lock()
         .expect("packet-up download listeners lock poisoned");
-    listeners.retain(|tx| tx.try_send(chunk.clone()).is_ok());
+    listeners.retain(|tx| !tx.is_closed());
+    if let Some(listener) = listeners.first() {
+        return listener.try_send(chunk).map_err(|err| match err {
+            mpsc::error::TrySendError::Full(_) => io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "packet-up download receiver is not draining",
+            ),
+            mpsc::error::TrySendError::Closed(_) => io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "packet-up download receiver closed",
+            ),
+        });
+    }
+
+    let mut pending = runtime
+        .pending_download
+        .lock()
+        .expect("packet-up pending download lock poisoned");
+    let next_bytes = pending.bytes.saturating_add(chunk.len());
+    if pending.chunks.len() >= PACKET_UP_DOWNLOAD_CHANNEL
+        || next_bytes > MAX_PACKET_UP_EARLY_DOWNLOAD_BYTES
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "packet-up early download buffer is full",
+        ));
+    }
+    pending.bytes = next_bytes;
+    pending.chunks.push_back(chunk);
+    Ok(())
 }
 
 pub fn spawn_packet_up_bridge(
@@ -505,12 +712,13 @@ pub fn spawn_packet_up_bridge(
 ) {
     let session_id = launch.session_id.clone();
     let runtime_for_download = Arc::clone(&launch.runtime);
+    let runtime_for_broadcast = Arc::clone(&runtime_for_download);
     let manager = shared_packet_up_manager();
     tokio::spawn(async move {
         let started = Instant::now();
         let result = crate::transport::xhttp::bridge::run_packet_up_bridge_with_socket_meta(
             launch.reader,
-            move |chunk| broadcast_download(&runtime_for_download, chunk),
+            move |chunk| broadcast_download(&runtime_for_broadcast, chunk),
             &inbound_tag,
             conn_id,
             &session_id,
@@ -520,7 +728,7 @@ pub fn spawn_packet_up_bridge(
             router.as_ref(),
         )
         .await;
-        manager.close_session(&session_id, "bridge_completed");
+        manager.close_session_if_current(&session_id, &runtime_for_download, "bridge_completed");
         if let Err(err) = result {
             warn!(
                 inbound_tag = %inbound_tag,

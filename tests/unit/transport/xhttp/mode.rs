@@ -1,26 +1,35 @@
 use super::*;
 
 #[test]
-fn absent_mode_resolves_to_stream_one() {
+fn absent_mode_resolves_to_auto_dispatch() {
     assert_eq!(
         resolve_xhttp_mode(None, false, TransportSecurity::Reality).unwrap(),
-        EffectiveXHttpMode::StreamOne
+        EffectiveXHttpMode::Auto
     );
 }
 
 #[test]
-fn auto_with_reality_and_no_download_settings_resolves_to_stream_one() {
+fn auto_with_reality_and_no_download_settings_preserves_auto_dispatch() {
     assert_eq!(
         resolve_xhttp_mode(Some(XHttpMode::Auto), false, TransportSecurity::Reality).unwrap(),
-        EffectiveXHttpMode::StreamOne
+        EffectiveXHttpMode::Auto
     );
 }
 
 #[test]
-fn auto_with_no_download_settings_resolves_to_stream_one() {
+fn auto_with_download_settings_resolves_to_auto_dispatch() {
     assert_eq!(
-        resolve_xhttp_mode(Some(XHttpMode::Auto), false, TransportSecurity::None).unwrap(),
-        EffectiveXHttpMode::StreamOne
+        resolve_xhttp_mode(Some(XHttpMode::Auto), true, TransportSecurity::Reality).unwrap(),
+        EffectiveXHttpMode::Auto
+    );
+}
+
+#[test]
+fn auto_dispatch_is_supported_and_has_no_unsupported_reason() {
+    assert!(effective_xhttp_mode_is_supported(EffectiveXHttpMode::Auto));
+    assert_eq!(
+        effective_xhttp_mode_unsupported_reason(EffectiveXHttpMode::Auto),
+        None
     );
 }
 

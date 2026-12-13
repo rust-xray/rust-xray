@@ -295,7 +295,7 @@ pub async fn run_h2_stream_one_bridge_with_socket_meta(
 }
 
 struct PacketUpDownloadWriter {
-    on_chunk: Box<dyn FnMut(Bytes) + Send>,
+    on_chunk: Box<dyn FnMut(Bytes) -> io::Result<()> + Send>,
     pending: Option<Bytes>,
 }
 
@@ -313,7 +313,7 @@ impl AsyncWrite for PacketUpDownloadWriter {
         }
 
         let pending = self.pending.take().expect("pending chunk must exist");
-        (self.on_chunk)(pending.clone());
+        (self.on_chunk)(pending.clone())?;
         let len = pending.len();
         self.pending = None;
         cx.waker().wake_by_ref();
@@ -381,7 +381,7 @@ pub async fn run_packet_up_bridge<R, F>(
 ) -> io::Result<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
-    F: FnMut(Bytes) + Send + 'static,
+    F: FnMut(Bytes) -> io::Result<()> + Send + 'static,
 {
     let socket_meta = RouteSocketMeta {
         source_ip,
@@ -414,7 +414,7 @@ pub async fn run_packet_up_bridge_with_socket_meta<R, F>(
 ) -> io::Result<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
-    F: FnMut(Bytes) + Send + 'static,
+    F: FnMut(Bytes) -> io::Result<()> + Send + 'static,
 {
     debug!(
         inbound_tag,

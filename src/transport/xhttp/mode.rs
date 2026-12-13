@@ -11,6 +11,7 @@ pub enum XHttpMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EffectiveXHttpMode {
+    Auto,
     StreamOne,
     StreamUp,
     PacketUp,
@@ -115,6 +116,7 @@ pub fn xhttp_download_side_ready() -> bool {
 
 pub fn effective_xhttp_mode_is_supported(mode: EffectiveXHttpMode) -> bool {
     match mode {
+        EffectiveXHttpMode::Auto => true,
         EffectiveXHttpMode::StreamOne => true,
         EffectiveXHttpMode::PacketUp => packet_up_download_side_ready(),
         EffectiveXHttpMode::StreamUp => stream_up_download_side_ready(),
@@ -124,6 +126,7 @@ pub fn effective_xhttp_mode_is_supported(mode: EffectiveXHttpMode) -> bool {
 
 pub fn effective_xhttp_mode_unsupported_reason(mode: EffectiveXHttpMode) -> Option<&'static str> {
     match mode {
+        EffectiveXHttpMode::Auto => None,
         EffectiveXHttpMode::StreamOne => None,
         EffectiveXHttpMode::PacketUp if packet_up_download_side_ready() => None,
         EffectiveXHttpMode::PacketUp => Some("packet_up_download_side_not_implemented"),
@@ -134,12 +137,10 @@ pub fn effective_xhttp_mode_unsupported_reason(mode: EffectiveXHttpMode) -> Opti
 }
 
 fn resolve_auto_mode(
-    has_download_settings: bool,
-    security: TransportSecurity,
+    _has_download_settings: bool,
+    _security: TransportSecurity,
 ) -> Result<EffectiveXHttpMode, XHttpError> {
-    let _ = has_download_settings;
-    let _ = security;
-    Ok(EffectiveXHttpMode::StreamOne)
+    Ok(EffectiveXHttpMode::Auto)
 }
 
 pub fn configured_xhttp_mode_label(configured_mode: Option<XHttpMode>) -> &'static str {
@@ -161,6 +162,7 @@ pub fn xhttp_mode_label(mode: XHttpMode) -> &'static str {
 
 pub fn effective_xhttp_mode_label(mode: EffectiveXHttpMode) -> &'static str {
     match mode {
+        EffectiveXHttpMode::Auto => "auto",
         EffectiveXHttpMode::StreamOne => "stream-one",
         EffectiveXHttpMode::StreamUp => "stream-up",
         EffectiveXHttpMode::PacketUp => "packet-up",

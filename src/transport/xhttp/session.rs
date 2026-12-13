@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use tracing::{debug, info, warn};
@@ -43,6 +43,7 @@ pub enum XHttpSessionError {
     InvalidSessionIdCharset,
     MaxSessionsReached,
     SessionNotFound,
+    ModeConflict,
     DownloadAlreadyAttached,
     UploadAlreadyAttached,
 }
@@ -62,6 +63,9 @@ impl std::fmt::Display for XHttpSessionError {
             }
             Self::MaxSessionsReached => write!(f, "xhttp session limit reached"),
             Self::SessionNotFound => write!(f, "xhttp session not found"),
+            Self::ModeConflict => {
+                write!(f, "xhttp session id is already attached to another mode")
+            }
             Self::DownloadAlreadyAttached => {
                 write!(f, "xhttp packet-up download stream already attached")
             }
@@ -70,6 +74,15 @@ impl std::fmt::Display for XHttpSessionError {
             }
         }
     }
+}
+
+static CROSS_MODE_SESSION_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+pub fn cross_mode_session_lock() -> MutexGuard<'static, ()> {
+    CROSS_MODE_SESSION_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .expect("xhttp cross-mode session lock poisoned")
 }
 
 impl std::error::Error for XHttpSessionError {}
@@ -147,6 +160,9 @@ impl XHttpSessionManager {
             XHttpSessionError::SessionNotFound => {
                 XHttpError::InvalidSessionId("session not found".to_string())
             }
+            XHttpSessionError::ModeConflict => XHttpError::InvalidSessionId(
+                "session is already attached to another mode".to_string(),
+            ),
             XHttpSessionError::DownloadAlreadyAttached => {
                 XHttpError::InvalidSessionId("download stream already attached".to_string())
             }

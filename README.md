@@ -82,9 +82,12 @@ The Vision direct relay is functional but does not provide full splice/zero-copy
 parity. REALITY accepted-path session resumption and TLS 1.3 CCM suites remain
 unimplemented.
 
-Transport gaps are separate: REALITY over gRPC/WebSocket is rejected; XHTTP is
-experimental (`stream-one`, `stream-up`, and `packet-up`), while `packet-down`,
-XMUX, Vision-over-XHTTP, and XUDP-over-XHTTP remain unavailable.
+Transport gaps are separate: REALITY over gRPC/WebSocket is rejected. XHTTP
+`stream-one`, `stream-up`, `packet-up`, and server `auto` are experimental and
+verified with HTTP/2 over REALITY. Packet-down and XHTTP transport XMUX remain
+unavailable; Vision and VLESS Encryption over XHTTP are rejected at startup.
+Native UDP and VLESS Mux TCP, generic UDP, and XUDP have scoped client evidence
+over the tested XHTTP stream-one path.
 
 ## Build and test
 

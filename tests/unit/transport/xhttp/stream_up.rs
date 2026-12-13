@@ -34,7 +34,7 @@ async fn valid_get_download_attaches_to_session() {
     let manager = XHttpStreamUpManager::for_test(std::time::Duration::from_secs(30), 8);
     let mut rx = manager.bind_download_session("session-a").expect("bind");
     let runtime = manager.get_or_create_runtime("session-a");
-    broadcast_download(&runtime, Bytes::from_static(b"down"));
+    broadcast_download(&runtime, Bytes::from_static(b"down")).expect("broadcast");
     let chunk = rx.recv().await.expect("chunk");
     assert_eq!(&chunk[..], b"down");
 }
@@ -65,6 +65,47 @@ async fn valid_post_upload_attaches_to_same_session() {
     assert_eq!(out, b"up");
 }
 
+#[test]
+fn stale_upload_worker_cannot_mutate_reused_session_id() {
+    let manager = XHttpStreamUpManager::for_test(std::time::Duration::from_secs(30), 8);
+    let session_id = "session-reuse-stale-stream";
+    let mut old_upload = manager
+        .attach_upload(session_id, test_limits())
+        .expect("old upload");
+    let old_runtime = manager.get_or_create_runtime(session_id);
+    manager.close_session(session_id, "old_session_closed");
+    let replacement = manager
+        .attach_upload(session_id, test_limits())
+        .expect("replacement upload");
+    let replacement_runtime = std::sync::Arc::clone(&replacement.runtime);
+
+    let stale_launch = manager.launch_upload_bridge_for_handle(&old_upload);
+
+    let stale_write =
+        manager.append_upload_chunk(&mut old_upload, Bytes::from_static(b"stale upload bytes"));
+    manager.finish_upload_handle(&old_upload);
+    let replacement_input_closed = replacement_runtime.input.is_closed();
+    let stale_close_removed_replacement =
+        manager.close_session_if_current(session_id, &old_runtime, "stale_worker_cleanup");
+    let replacement_still_current = manager.has_runtime_session(session_id);
+    manager.close_session_if_current(session_id, &replacement_runtime, "test_cleanup");
+
+    assert!(
+        stale_write.is_err(),
+        "old upload must not write into replacement"
+    );
+    assert!(
+        matches!(stale_launch, Err(StreamUpUploadError::UploadClosed)),
+        "old upload must not launch a VLESS bridge after its session was replaced"
+    );
+    assert!(
+        !replacement_input_closed,
+        "old upload completion must not close replacement input"
+    );
+    assert!(!stale_close_removed_replacement);
+    assert!(replacement_still_current);
+}
+
 #[tokio::test]
 async fn get_before_post_does_not_hang_forever() {
     let manager = XHttpStreamUpManager::for_test(std::time::Duration::from_secs(30), 8);
@@ -80,10 +121,33 @@ async fn get_before_post_does_not_hang_forever() {
 async fn post_before_get_does_not_lose_downstream() {
     let manager = XHttpStreamUpManager::for_test(std::time::Duration::from_secs(30), 8);
     let runtime = manager.get_or_create_runtime("session-a");
-    broadcast_download(&runtime, Bytes::from_static(b"early"));
+    broadcast_download(&runtime, Bytes::from_static(b"early"))
+        .expect("buffer before download bind");
     let mut rx = manager.bind_download_session("session-a").expect("bind");
     let chunk = rx.recv().await.expect("chunk");
     assert_eq!(&chunk[..], b"early");
+}
+
+#[test]
+fn early_downlink_buffer_does_not_grow_past_channel_limit() {
+    let manager = XHttpStreamUpManager::for_test(std::time::Duration::from_secs(30), 8);
+    let runtime = manager.get_or_create_runtime("session-early-limit");
+    for index in 0..=STREAM_UP_DOWNLOAD_CHANNEL {
+        let result = broadcast_download(&runtime, Bytes::from_static(b"early"));
+        if index < STREAM_UP_DOWNLOAD_CHANNEL {
+            result.expect("enqueue within bound");
+        } else {
+            assert_eq!(
+                result.expect_err("overflow is explicit").kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
+    }
+    let pending = runtime
+        .pending_download
+        .lock()
+        .expect("pending download lock poisoned");
+    assert_eq!(pending.chunks.len(), STREAM_UP_DOWNLOAD_CHANNEL);
 }
 
 #[tokio::test]

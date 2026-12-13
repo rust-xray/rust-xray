@@ -121,6 +121,18 @@ fn xhttp_reality_normalizes() {
 }
 
 #[test]
+fn xhttp_reality_rejects_vless_encryption_at_startup() {
+    let json = vless_reality_json("xhttp", true).replace(
+        r#""decryption": "none""#,
+        r#""decryption": "mlkem768x25519plus.native.600s.AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA""#,
+    );
+    let config: XrayConfig = serde_json::from_str(&json).expect("parse encrypted XHTTP config");
+    let err = normalize_config(&config).expect_err("XHTTP Encryption is not implemented");
+    assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+    assert!(err.to_string().contains("VLESS Encryption over XHTTP"));
+}
+
+#[test]
 fn splithttp_alias_normalizes_to_xhttp() {
     let config: XrayConfig = serde_json::from_str(&vless_reality_json("splithttp", true)).unwrap();
     validate_xray_panel_config(&config).unwrap();

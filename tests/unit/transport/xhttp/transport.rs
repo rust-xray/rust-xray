@@ -1,5 +1,6 @@
 use super::*;
 use crate::transport::xhttp::packet_up::{shared_packet_up_manager, PacketUpLimits};
+use crate::transport::xhttp::session::XHttpSessionError;
 use crate::transport::xhttp::stream_up::shared_stream_up_manager;
 use crate::vless::VlessUserManager;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -9,7 +10,7 @@ fn resolve_xhttp_mode_for_settings_accepts_all_known_modes() {
     let auto = XHttpSettings::default();
     assert_eq!(
         resolve_xhttp_mode_for_settings(&auto, TransportSecurity::Reality).unwrap(),
-        EffectiveXHttpMode::StreamOne
+        EffectiveXHttpMode::Auto
     );
     let stream_one = XHttpSettings {
         mode: Some("stream-one".to_string()),
@@ -53,6 +54,232 @@ fn resolve_xhttp_mode_for_settings_rejects_unknown_mode() {
     };
     let err = resolve_xhttp_mode_for_settings(&unknown, TransportSecurity::Reality).unwrap_err();
     assert_eq!(err.to_string(), "unsupported XHTTP mode: not-a-mode");
+}
+
+#[test]
+fn auto_request_classification_preserves_real_xray_session_shapes() {
+    let settings = XHttpSettings {
+        path: "/xhttp".to_string(),
+        mode: Some("auto".to_string()),
+        ..XHttpSettings::default()
+    };
+
+    assert_eq!(
+        classify_auto_request(&settings, "POST", "/xhttp/"),
+        AutoRequestClassification::StreamOne
+    );
+    assert_eq!(
+        classify_auto_request(&settings, "POST", "/xhttp/session-a"),
+        AutoRequestClassification::StreamUp
+    );
+    assert_eq!(
+        classify_auto_request(&settings, "GET", "/xhttp/session-a"),
+        AutoRequestClassification::SessionDownload
+    );
+    assert_eq!(
+        classify_auto_request(&settings, "POST", "/xhttp/session-a/0"),
+        AutoRequestClassification::PacketUp
+    );
+    assert_eq!(
+        classify_auto_request(&settings, "GET", "/wrong/session-a"),
+        AutoRequestClassification::NotFound
+    );
+}
+
+#[test]
+fn auto_mode_classifies_upstream_packet_upload_for_shared_session_dispatch() {
+    let settings = XHttpSettings {
+        path: "/xhttp".to_string(),
+        mode: Some("auto".to_string()),
+        ..XHttpSettings::default()
+    };
+
+    assert_eq!(
+        classify_auto_request(&settings, "POST", "/xhttp/session-a/0"),
+        AutoRequestClassification::PacketUp
+    );
+    assert_eq!(
+        classify_auto_request(&settings, "GET", "/xhttp/session-a"),
+        AutoRequestClassification::SessionDownload
+    );
+}
+
+#[tokio::test]
+async fn auto_download_waits_for_stream_up_upload_selection() {
+    let session_id = "auto-stream-discovery-test";
+    let manager = shared_stream_up_manager();
+    let waiter = tokio::spawn({
+        async move { wait_for_auto_session_mode(session_id, std::time::Duration::from_secs(2)).await }
+    });
+    tokio::task::yield_now().await;
+
+    manager
+        .attach_upload(
+            session_id,
+            StreamUpLimits {
+                max_upload_bytes: 4096,
+            },
+        )
+        .expect("attach stream-up upload");
+    assert_eq!(
+        waiter.await.expect("auto mode waiter"),
+        Ok(EffectiveXHttpMode::StreamUp)
+    );
+    manager.close_session(session_id, "test_complete");
+}
+
+#[tokio::test]
+async fn auto_download_waits_for_packet_up_upload_selection() {
+    let session_id = "auto-packet-discovery-test";
+    let manager = shared_packet_up_manager();
+    let waiter = tokio::spawn({
+        async move { wait_for_auto_session_mode(session_id, std::time::Duration::from_secs(2)).await }
+    });
+    tokio::task::yield_now().await;
+
+    manager
+        .begin_upload_packet(
+            session_id,
+            Some(0),
+            PacketUpLimits {
+                max_each_post_bytes: 4096,
+                max_buffered_posts: 4,
+            },
+        )
+        .expect("begin packet-up upload");
+    assert_eq!(
+        waiter.await.expect("auto mode waiter"),
+        Ok(EffectiveXHttpMode::PacketUp)
+    );
+    manager.close_session(session_id, "test_complete");
+}
+
+#[test]
+fn auto_mode_rejects_cross_mode_session_id_collision() {
+    let stream_manager = shared_stream_up_manager();
+    let packet_manager = shared_packet_up_manager();
+    let stream_first = "auto-cross-mode-stream-first";
+    let packet_first = "auto-cross-mode-packet-first";
+    let stream_get_first = "auto-cross-mode-stream-get-first";
+    let packet_get_first = "auto-cross-mode-packet-get-first";
+
+    stream_manager.close_session(stream_first, "test_reset");
+    packet_manager.close_session(stream_first, "test_reset");
+    packet_manager.close_session(packet_first, "test_reset");
+    stream_manager.close_session(packet_first, "test_reset");
+    stream_manager.close_session(stream_get_first, "test_reset");
+    packet_manager.close_session(stream_get_first, "test_reset");
+    packet_manager.close_session(packet_get_first, "test_reset");
+    stream_manager.close_session(packet_get_first, "test_reset");
+
+    stream_manager
+        .attach_upload(
+            stream_first,
+            StreamUpLimits {
+                max_upload_bytes: 4096,
+            },
+        )
+        .expect("start stream-up mode");
+    let packet_after_stream = packet_manager.begin_upload_packet(
+        stream_first,
+        Some(0),
+        PacketUpLimits {
+            max_each_post_bytes: 4096,
+            max_buffered_posts: 4,
+        },
+    );
+
+    packet_manager
+        .begin_upload_packet(
+            packet_first,
+            Some(0),
+            PacketUpLimits {
+                max_each_post_bytes: 4096,
+                max_buffered_posts: 4,
+            },
+        )
+        .expect("start packet-up mode");
+    let stream_after_packet = stream_manager.attach_upload(
+        packet_first,
+        StreamUpLimits {
+            max_upload_bytes: 4096,
+        },
+    );
+
+    let stream_get = stream_manager.bind_download_attachment(stream_get_first);
+    let packet_get_after_stream = packet_manager.bind_download_attachment(stream_get_first);
+    let packet_get = packet_manager.bind_download_attachment(packet_get_first);
+    let stream_get_after_packet = stream_manager.bind_download_attachment(packet_get_first);
+
+    let packet_session_created = packet_manager.has_runtime_session(stream_first);
+    let stream_session_created = stream_manager.has_runtime_session(packet_first);
+    stream_manager.close_session(stream_first, "test_complete");
+    packet_manager.close_session(stream_first, "test_complete");
+    packet_manager.close_session(packet_first, "test_complete");
+    stream_manager.close_session(packet_first, "test_complete");
+    stream_manager.close_session(stream_get_first, "test_complete");
+    packet_manager.close_session(stream_get_first, "test_complete");
+    packet_manager.close_session(packet_get_first, "test_complete");
+    stream_manager.close_session(packet_get_first, "test_complete");
+
+    assert!(
+        packet_after_stream.is_err() && !packet_session_created,
+        "packet-up must not create a second runtime for an active stream-up session"
+    );
+    assert!(
+        stream_after_packet.is_err() && !stream_session_created,
+        "stream-up must not create a second runtime for an active packet-up session"
+    );
+    assert!(stream_get.is_ok());
+    assert!(
+        matches!(
+            packet_get_after_stream,
+            Err(XHttpSessionError::ModeConflict)
+        ),
+        "packet-up download must not attach to an ID owned by stream-up"
+    );
+    assert!(packet_get.is_ok());
+    assert!(
+        matches!(
+            stream_get_after_packet,
+            Err(XHttpSessionError::ModeConflict)
+        ),
+        "stream-up download must not attach to an ID owned by packet-up"
+    );
+}
+
+#[test]
+fn split_mode_download_attachments_reject_cross_mode_session_id_collision() {
+    let stream_manager = shared_stream_up_manager();
+    let packet_manager = shared_packet_up_manager();
+    let stream_first = "download-cross-mode-stream-first";
+    let packet_first = "download-cross-mode-packet-first";
+
+    stream_manager.close_session(stream_first, "test_reset");
+    packet_manager.close_session(stream_first, "test_reset");
+    packet_manager.close_session(packet_first, "test_reset");
+    stream_manager.close_session(packet_first, "test_reset");
+
+    let stream_download = stream_manager.bind_download_attachment(stream_first);
+    let packet_after_stream = packet_manager.bind_download_attachment(stream_first);
+    let packet_download = packet_manager.bind_download_attachment(packet_first);
+    let stream_after_packet = stream_manager.bind_download_attachment(packet_first);
+
+    stream_manager.close_session(stream_first, "test_complete");
+    packet_manager.close_session(stream_first, "test_complete");
+    packet_manager.close_session(packet_first, "test_complete");
+    stream_manager.close_session(packet_first, "test_complete");
+
+    assert!(stream_download.is_ok());
+    assert!(matches!(
+        packet_after_stream,
+        Err(XHttpSessionError::ModeConflict)
+    ));
+    assert!(packet_download.is_ok());
+    assert!(matches!(
+        stream_after_packet,
+        Err(XHttpSessionError::ModeConflict)
+    ));
 }
 
 async fn run_post(settings: XHttpSettings, request_target: &str, host: &str) -> Vec<u8> {
@@ -148,7 +375,7 @@ async fn packet_up_http1_post_creates_session_and_returns_ok() {
         mode: Some("packet-up".to_string()),
         ..XHttpSettings::default()
     };
-    let response = run_post(settings, "/xhttp/session-a/0", "example.com").await;
+    let response = run_post(settings, "/xhttp/transport-packet-up-post/0", "example.com").await;
     let body = String::from_utf8_lossy(&response);
     assert!(body.starts_with("HTTP/1.1 200 OK"), "{body}");
 }
@@ -178,14 +405,14 @@ async fn packet_up_http1_get_attaches_to_session() {
     let manager = shared_packet_up_manager();
     manager
         .begin_upload_packet(
-            "session-a",
+            "transport-packet-up-get",
             Some(0),
             PacketUpLimits::from_settings(&settings),
         )
         .expect("create session");
     let response = run_request(
         settings,
-        b"GET /xhttp/session-a HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\n\r\n",
+        b"GET /xhttp/transport-packet-up-get HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\n\r\n",
     )
     .await;
     let body = String::from_utf8_lossy(&response);
@@ -202,11 +429,11 @@ async fn packet_up_duplicate_download_get_is_rejected() {
     };
     let manager = shared_packet_up_manager();
     let _download_rx = manager
-        .bind_download_session("session-dup")
+        .bind_download_session("transport-packet-up-duplicate-get")
         .expect("first download bind");
     let response = run_request(
         settings,
-        b"GET /xhttp/session-dup HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\n\r\n",
+        b"GET /xhttp/transport-packet-up-duplicate-get HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\n\r\n",
     )
     .await;
     assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 409 Conflict"));
@@ -348,7 +575,7 @@ async fn stream_up_http1_post_without_seq_attaches_upload() {
         mode: Some("stream-up".to_string()),
         ..XHttpSettings::default()
     };
-    let response = run_post(settings, "/xhttp/session-a", "example.com").await;
+    let response = run_post(settings, "/xhttp/transport-stream-up-post", "example.com").await;
     let body = String::from_utf8_lossy(&response);
     assert!(body.starts_with("HTTP/1.1 200 OK"), "{body}");
 }
@@ -360,7 +587,12 @@ async fn stream_up_http1_post_with_seq_is_rejected() {
         mode: Some("stream-up".to_string()),
         ..XHttpSettings::default()
     };
-    let response = run_post(settings, "/xhttp/session-a/0", "example.com").await;
+    let response = run_post(
+        settings,
+        "/xhttp/transport-stream-up-seq-rejected/0",
+        "example.com",
+    )
+    .await;
     assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 400 Bad Request"));
 }
 
@@ -373,7 +605,7 @@ async fn stream_up_http1_get_attaches_to_session() {
     };
     let response = run_request(
         settings,
-        b"GET /xhttp/session-a HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\n\r\n",
+        b"GET /xhttp/transport-stream-up-get HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\n\r\n",
     )
     .await;
     let body = String::from_utf8_lossy(&response);
@@ -390,11 +622,11 @@ async fn stream_up_duplicate_download_get_is_rejected() {
     };
     let manager = shared_stream_up_manager();
     let _download_rx = manager
-        .bind_download_session("session-dup")
+        .bind_download_session("transport-stream-up-duplicate-get")
         .expect("first download bind");
     let response = run_request(
         settings,
-        b"GET /xhttp/session-dup HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\n\r\n",
+        b"GET /xhttp/transport-stream-up-duplicate-get HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\n\r\n",
     )
     .await;
     assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 409 Conflict"));
