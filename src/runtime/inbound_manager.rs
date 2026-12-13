@@ -295,7 +295,11 @@ impl RuntimeInboundManager {
         } else {
             None
         };
-        let auth = VlessInboundAuthContext::from_single_manager(Arc::clone(&user_manager), stats);
+        let auth = VlessInboundAuthContext::from_single_manager_with_policy(
+            Arc::clone(&user_manager),
+            stats,
+            crate::vless::VlessInboundPolicy::from_xray_config(&self.xray),
+        );
 
         let encryption_server = crate::vless::encryption::build_encryption_server_from_decryption(
             &inbound.reality.decryption,

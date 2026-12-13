@@ -58,6 +58,7 @@ async fn run_http1_bridge_request(
     clients: Vec<VlessClient>,
     body: Vec<u8>,
     duplex_capacity: usize,
+    stats_state: Option<&crate::stats::StatsState>,
 ) -> (Vec<u8>, io::Result<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let outbound_port = listener.local_addr().unwrap().port();
@@ -95,7 +96,7 @@ async fn run_http1_bridge_request(
             1,
             Instant::now(),
             &users,
-            None,
+            stats_state,
             None,
             None,
         )
@@ -129,7 +130,7 @@ use tokio::net::TcpListener;
 #[tokio::test]
 async fn small_request_response_roundtrip() {
     let (response, result) =
-        run_http1_bridge_request(USER_ID, test_clients(), b"ping".to_vec(), 8192).await;
+        run_http1_bridge_request(USER_ID, test_clients(), b"ping".to_vec(), 8192, None).await;
     result.unwrap();
     let text = String::from_utf8_lossy(&response);
     assert!(text.starts_with("HTTP/1.1 200 OK"));
@@ -169,10 +170,77 @@ async fn ten_mb_request_pump_streams_without_full_buffer() {
 }
 
 #[tokio::test]
+async fn xhttp_inbound_counters_measure_logical_vless_stream_without_http_framing() {
+    let config: crate::config::XrayConfig = serde_json::from_str(
+        r#"{
+            "stats": {},
+            "policy": {
+                "levels": {
+                    "0": {
+                        "statsUserUplink": true,
+                        "statsUserDownlink": true
+                    }
+                },
+                "system": {
+                    "statsInboundUplink": true,
+                    "statsInboundDownlink": true
+                }
+            }
+        }"#,
+    )
+    .expect("parse stats config");
+    let registry = std::sync::Arc::new(crate::stats::StatsRegistry::new());
+    let stats_state = crate::stats::StatsState::from_xray_config_with_registry(
+        &config,
+        std::sync::Arc::clone(&registry),
+        "xhttp-bridge-test".to_string(),
+    );
+    let payload = b"logical-payload".to_vec();
+    let expected_uplink = build_vless_tcp_request(USER_ID, 1, &payload).len() as i64;
+    let expected_downlink = (encode_vless_response_header(0, None).len() + payload.len()) as i64;
+
+    let (_response, result) =
+        run_http1_bridge_request(USER_ID, test_clients(), payload, 8192, Some(&stats_state)).await;
+    result.unwrap();
+
+    assert_eq!(
+        registry.get(
+            &crate::stats::inbound_traffic_uplink("xhttp-bridge-test"),
+            false
+        ),
+        Ok(expected_uplink),
+        "XHTTP inbound uplink must count the logical VLESS request body only"
+    );
+    assert_eq!(
+        registry.get(
+            &crate::stats::inbound_traffic_downlink("xhttp-bridge-test"),
+            false
+        ),
+        Ok(expected_downlink),
+        "XHTTP inbound downlink must count the logical VLESS response body only"
+    );
+    assert_eq!(
+        registry.get(
+            &crate::stats::inbound_traffic_uplink("xhttp-bridge-test"),
+            true
+        ),
+        Ok(expected_uplink),
+        "XHTTP logical inbound counters remain resettable through the shared registry"
+    );
+    assert_eq!(
+        registry.get(
+            &crate::stats::inbound_traffic_uplink("xhttp-bridge-test"),
+            false
+        ),
+        Ok(0)
+    );
+}
+
+#[tokio::test]
 async fn large_transfer_roundtrip_through_bridge() {
     let payload = vec![0xCDu8; 256 * 1024];
     let (response, result) =
-        run_http1_bridge_request(USER_ID, test_clients(), payload, 128 * 1024).await;
+        run_http1_bridge_request(USER_ID, test_clients(), payload, 128 * 1024, None).await;
     result.unwrap();
     assert!(response.starts_with(b"HTTP/1.1 200 OK"));
 }
@@ -180,7 +248,7 @@ async fn large_transfer_roundtrip_through_bridge() {
 #[tokio::test]
 async fn eof_propagation_with_zero_length_body() {
     let (response, result) =
-        run_http1_bridge_request(USER_ID, test_clients(), Vec::new(), 4096).await;
+        run_http1_bridge_request(USER_ID, test_clients(), Vec::new(), 4096, None).await;
     result.unwrap();
     assert!(response.starts_with(b"HTTP/1.1 200 OK"));
 }
@@ -191,6 +259,28 @@ async fn vless_auth_failure_does_not_send_http_ok_or_leak_details() {
     let vless_body = build_vless_tcp_request(UNKNOWN_ID, 443, b"secret-payload");
     let request = http1_post_request("/xhttp", "example.com", &vless_body);
     let (_, prebuffer) = split_http_request(&request);
+    let stats_config: crate::config::XrayConfig = serde_json::from_str(
+        r#"{
+            "stats": {},
+            "policy": {
+                "levels": {"0": {"statsUserUplink": true, "statsUserDownlink": true}},
+                "system": {
+                    "statsInboundUplink": true,
+                    "statsInboundDownlink": true,
+                    "statsOutboundUplink": true,
+                    "statsOutboundDownlink": true
+                }
+            },
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+        }"#,
+    )
+    .expect("parse stats config");
+    let registry = std::sync::Arc::new(crate::stats::StatsRegistry::new());
+    let stats_state = crate::stats::StatsState::from_xray_config_with_registry(
+        &stats_config,
+        std::sync::Arc::clone(&registry),
+        "xhttp-bridge-test".to_string(),
+    );
 
     let (mut client, server) = tokio::io::duplex(4096);
     let bridge_task = tokio::spawn(async move {
@@ -202,7 +292,7 @@ async fn vless_auth_failure_does_not_send_http_ok_or_leak_details() {
             2,
             Instant::now(),
             &users,
-            None,
+            Some(&stats_state),
             None,
             None,
         )
@@ -219,6 +309,29 @@ async fn vless_auth_failure_does_not_send_http_ok_or_leak_details() {
     assert!(!text.starts_with("HTTP/1.1 200 OK"));
     assert!(!text.to_ascii_lowercase().contains("permission"));
     assert!(!text.contains("secret-payload"));
+    assert!(
+        registry
+            .get(
+                &crate::stats::inbound_traffic_uplink("xhttp-bridge-test"),
+                false
+            )
+            .expect("inbound counter is registered before VLESS auth")
+            > 0
+    );
+    assert_eq!(
+        registry.get(
+            &crate::stats::inbound_traffic_downlink("xhttp-bridge-test"),
+            false
+        ),
+        Ok(0),
+        "rejected auth has no VLESS response body"
+    );
+    assert!(registry.query("user>>>", false).is_empty());
+    assert_eq!(
+        registry.get(&crate::stats::outbound_traffic_uplink("direct"), false),
+        Ok(0),
+        "rejected auth never selects or charges an outbound"
+    );
 }
 
 #[tokio::test]

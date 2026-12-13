@@ -558,18 +558,20 @@ where
         None,
         socket_meta,
         router,
+        None,
         inbound,
         on_ready_to_respond,
     )
     .await
 }
 
-async fn prepare_vless_relay_with_router<S>(
+async fn prepare_vless_relay_with_router_and_policy<S>(
     stream: S,
     users: &VlessUserManager,
     stats_state: Option<&StatsState>,
     socket_meta: &RouteSocketMeta,
     router: Option<&Arc<RuntimeRouter>>,
+    policy_override: Option<&VlessInboundPolicy>,
 ) -> std::io::Result<(VlessRelayPrepared<S>, Option<StatsConnection>)>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -581,32 +583,8 @@ where
         stats_state,
         socket_meta,
         router,
+        policy_override,
         || async { Ok(()) },
-    )
-    .await
-}
-
-async fn prepare_vless_relay_with_hook<S, F, Fut>(
-    stream: S,
-    users: &VlessUserManager,
-    stats_state: Option<&StatsState>,
-    socket_meta: &RouteSocketMeta,
-    router: Option<&Arc<RuntimeRouter>>,
-    on_ready_to_respond: F,
-) -> std::io::Result<(VlessRelayPrepared<S>, Option<StatsConnection>)>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    F: FnOnce() -> Fut,
-    Fut: Future<Output = std::io::Result<()>>,
-{
-    prepare_vless_relay_with_hook_and_router(
-        stream,
-        None,
-        Some(users),
-        stats_state,
-        socket_meta,
-        router,
-        on_ready_to_respond,
     )
     .await
 }
@@ -618,6 +596,7 @@ async fn prepare_vless_relay_with_hook_and_router<S, F, Fut>(
     stats_state: Option<&StatsState>,
     socket_meta: &RouteSocketMeta,
     router: Option<&Arc<RuntimeRouter>>,
+    policy_override: Option<&VlessInboundPolicy>,
     on_ready_to_respond: F,
 ) -> std::io::Result<(VlessRelayPrepared<S>, Option<StatsConnection>)>
 where
@@ -626,7 +605,10 @@ where
     Fut: Future<Output = std::io::Result<()>>,
 {
     let mut stream = stream;
-    let policy = auth_ctx.map(|ctx| ctx.vless_policy()).unwrap_or_default();
+    let policy = policy_override
+        .cloned()
+        .or_else(|| auth_ctx.map(VlessInboundAuthContext::vless_policy))
+        .unwrap_or_default();
     let inbound = match read_vless_request_with_policy(&mut stream, policy).await {
         Ok(VlessRequestRead::ClosedBeforeRequest) => {
             return Err(vless_closed_before_request_error());
@@ -642,6 +624,7 @@ where
         stats_state,
         socket_meta,
         router,
+        policy_override,
         inbound,
         on_ready_to_respond,
     )
@@ -655,6 +638,7 @@ async fn prepare_vless_relay_from_inbound<S, F, Fut>(
     legacy_stats: Option<&StatsState>,
     socket_meta: &RouteSocketMeta,
     router: Option<&Arc<RuntimeRouter>>,
+    policy_override: Option<&VlessInboundPolicy>,
     inbound: VlessInboundRequest,
     on_ready_to_respond: F,
 ) -> std::io::Result<(VlessRelayPrepared<S>, Option<StatsConnection>)>
@@ -699,7 +683,9 @@ where
     } else {
         legacy_stats.cloned().map(Arc::new)
     };
-    let inbound_policy = inbound_policy_from_sources(auth_ctx, stats_state.as_deref());
+    let inbound_policy = policy_override
+        .cloned()
+        .unwrap_or_else(|| inbound_policy_from_sources(auth_ctx, stats_state.as_deref()));
     debug!(
         stage = stages::VLESS_AUTH_OK,
         duration_ms = vless_started.elapsed().as_millis(),
@@ -1508,6 +1494,7 @@ where
         None,
         socket_meta,
         router,
+        None,
         || async { Ok(()) },
     )
     .await;
@@ -1604,8 +1591,39 @@ pub async fn handle_vless_tcp_inbound_with_socket_meta<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let policy = inbound_policy_from_sources(None, stats_state);
+    handle_vless_tcp_inbound_with_socket_meta_and_policy(
+        stream,
+        users,
+        stats_state,
+        socket_meta,
+        router,
+        &policy,
+    )
+    .await
+}
+
+pub async fn handle_vless_tcp_inbound_with_socket_meta_and_policy<S>(
+    stream: S,
+    users: &VlessUserManager,
+    stats_state: Option<&StatsState>,
+    socket_meta: &RouteSocketMeta,
+    router: Option<&Arc<RuntimeRouter>>,
+    policy: &VlessInboundPolicy,
+) -> std::io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let prepared_result = swallow_vless_closed_before_request(
-        prepare_vless_relay_with_router(stream, users, stats_state, socket_meta, router).await,
+        prepare_vless_relay_with_router_and_policy(
+            stream,
+            users,
+            stats_state,
+            socket_meta,
+            router,
+            Some(policy),
+        )
+        .await,
     )?;
     let Some((prepared, stats)) = prepared_result else {
         return Ok(());
@@ -1628,7 +1646,7 @@ where
                 stats.as_ref(),
                 socket_meta,
                 users.sniffing_enabled(),
-                inbound_policy_from_sources(None, stats_state),
+                policy.clone(),
             );
             return run_prepared_mux_relay(
                 prepared,
@@ -1726,12 +1744,41 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = std::io::Result<()>>,
 {
-    let prepared_result = prepare_vless_relay_with_hook(
+    let policy = inbound_policy_from_sources(None, stats_state);
+    handle_vless_tcp_inbound_with_socket_meta_and_response_hook_and_policy(
         stream,
         users,
         stats_state,
         socket_meta,
         router,
+        &policy,
+        on_ready_to_respond,
+    )
+    .await
+}
+
+pub async fn handle_vless_tcp_inbound_with_socket_meta_and_response_hook_and_policy<S, F, Fut>(
+    stream: S,
+    users: &VlessUserManager,
+    stats_state: Option<&StatsState>,
+    socket_meta: &RouteSocketMeta,
+    router: Option<&Arc<RuntimeRouter>>,
+    policy: &VlessInboundPolicy,
+    on_ready_to_respond: F,
+) -> std::io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = std::io::Result<()>>,
+{
+    let prepared_result = prepare_vless_relay_with_hook_and_router(
+        stream,
+        None,
+        Some(users),
+        stats_state,
+        socket_meta,
+        router,
+        Some(policy),
         on_ready_to_respond,
     )
     .await;
@@ -1757,7 +1804,7 @@ where
                 stats.as_ref(),
                 socket_meta,
                 users.sniffing_enabled(),
-                inbound_policy_from_sources(None, stats_state),
+                policy.clone(),
             );
             return run_prepared_mux_relay(
                 prepared,
@@ -1846,6 +1893,7 @@ where
         stats_state,
         socket_meta,
         router,
+        None,
         inbound,
         || async { Ok(()) },
     )

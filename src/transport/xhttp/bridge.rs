@@ -15,15 +15,14 @@ use tokio::time::timeout;
 use tracing::{debug, trace, warn};
 
 use crate::routing::{RouteSocketMeta, RuntimeRouter};
-use crate::stats::StatsState;
-use crate::vless::{
-    handle_vless_tcp_inbound_with_socket_meta,
-    handle_vless_tcp_inbound_with_socket_meta_and_response_hook, VlessUserManager,
-};
+use crate::stats::{StatsIo, StatsIoKind, StatsState};
+use crate::vless::VlessInboundPolicy;
+use crate::vless::VlessUserManager;
 
 pub const XHTTP_BRIDGE_CHANNEL_CAPACITY: usize = 16;
 pub const XHTTP_BRIDGE_READ_CHUNK: usize = 16 * 1024;
 pub const XHTTP_BRIDGE_WRITE_TIMEOUT: Duration = Duration::from_secs(120);
+const XHTTP_RESPONSE_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
 const HTTP1_CHUNKED_RESPONSE_HEAD: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
 
@@ -103,6 +102,39 @@ pub async fn run_http1_stream_one_bridge_with_socket_meta<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let policy = inbound_policy_from_stats(stats_state);
+    run_http1_stream_one_bridge_with_socket_meta_and_policy(
+        stream,
+        prebuffer,
+        content_length,
+        inbound_tag,
+        conn_id,
+        started,
+        users,
+        stats_state,
+        socket_meta,
+        router,
+        &policy,
+    )
+    .await
+}
+
+pub async fn run_http1_stream_one_bridge_with_socket_meta_and_policy<S>(
+    stream: S,
+    prebuffer: Bytes,
+    content_length: Option<u64>,
+    inbound_tag: &str,
+    conn_id: u64,
+    started: Instant,
+    users: &VlessUserManager,
+    stats_state: Option<&StatsState>,
+    socket_meta: &RouteSocketMeta,
+    router: Option<&Arc<RuntimeRouter>>,
+    policy: &VlessInboundPolicy,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     debug!(inbound_tag, conn_id, "xhttp bridge started");
 
     let (read_half, write_half) = tokio::io::split(stream);
@@ -143,15 +175,19 @@ where
             pending: None,
         },
     };
+    let logical_inbound_stats =
+        stats_state.and_then(|state| state.session(None, None, socket_meta.source_ip));
+    let bridge = StatsIo::new(bridge, logical_inbound_stats, StatsIoKind::InboundTransport);
 
     let hook_started = Arc::clone(&http_response_started);
     let hook_writer = Arc::clone(&writer);
-    let result = handle_vless_tcp_inbound_with_socket_meta_and_response_hook(
+    let result = crate::vless::inbound::handle_vless_tcp_inbound_with_socket_meta_and_response_hook_and_policy(
         bridge,
         users,
         stats_state,
         socket_meta,
         router,
+        policy,
         move || async move {
             let mut writer = hook_writer.lock().await;
             writer
@@ -214,6 +250,33 @@ pub async fn run_h2_stream_one_bridge(
 
 pub async fn run_h2_stream_one_bridge_with_socket_meta(
     recv: h2::RecvStream,
+    respond: h2::server::SendResponse<Bytes>,
+    inbound_tag: &str,
+    conn_id: u64,
+    started: Instant,
+    users: &VlessUserManager,
+    stats_state: Option<&StatsState>,
+    socket_meta: &RouteSocketMeta,
+    router: Option<&Arc<RuntimeRouter>>,
+) -> io::Result<()> {
+    let policy = inbound_policy_from_stats(stats_state);
+    run_h2_stream_one_bridge_with_socket_meta_and_policy(
+        recv,
+        respond,
+        inbound_tag,
+        conn_id,
+        started,
+        users,
+        stats_state,
+        socket_meta,
+        router,
+        &policy,
+    )
+    .await
+}
+
+pub async fn run_h2_stream_one_bridge_with_socket_meta_and_policy(
+    recv: h2::RecvStream,
     mut respond: h2::server::SendResponse<Bytes>,
     inbound_tag: &str,
     conn_id: u64,
@@ -222,6 +285,7 @@ pub async fn run_h2_stream_one_bridge_with_socket_meta(
     stats_state: Option<&StatsState>,
     socket_meta: &RouteSocketMeta,
     router: Option<&Arc<RuntimeRouter>>,
+    policy: &VlessInboundPolicy,
 ) -> io::Result<()> {
     debug!(inbound_tag, conn_id, "xhttp bridge started");
 
@@ -255,14 +319,18 @@ pub async fn run_h2_stream_one_bridge_with_socket_meta(
             pending: None,
         },
     };
+    let logical_inbound_stats =
+        stats_state.and_then(|state| state.session(None, None, socket_meta.source_ip));
+    let bridge = StatsIo::new(bridge, logical_inbound_stats, StatsIoKind::InboundTransport);
 
     let hook_started = Arc::clone(&http_response_started);
-    let result = handle_vless_tcp_inbound_with_socket_meta_and_response_hook(
+    let result = crate::vless::inbound::handle_vless_tcp_inbound_with_socket_meta_and_response_hook_and_policy(
         bridge,
         users,
         stats_state,
         socket_meta,
         router,
+        policy,
         move || async move {
             let response = Response::builder()
                 .status(StatusCode::OK)
@@ -416,6 +484,38 @@ where
     R: AsyncRead + Unpin + Send + 'static,
     F: FnMut(Bytes) -> io::Result<()> + Send + 'static,
 {
+    let policy = inbound_policy_from_stats(stats_state);
+    run_packet_up_bridge_with_socket_meta_and_policy(
+        upload,
+        on_download,
+        inbound_tag,
+        conn_id,
+        session_id,
+        users,
+        stats_state,
+        socket_meta,
+        router,
+        &policy,
+    )
+    .await
+}
+
+pub async fn run_packet_up_bridge_with_socket_meta_and_policy<R, F>(
+    upload: R,
+    on_download: F,
+    inbound_tag: &str,
+    conn_id: u64,
+    session_id: &str,
+    users: &VlessUserManager,
+    stats_state: Option<&StatsState>,
+    socket_meta: &RouteSocketMeta,
+    router: Option<&Arc<RuntimeRouter>>,
+    policy: &VlessInboundPolicy,
+) -> io::Result<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    F: FnMut(Bytes) -> io::Result<()> + Send + 'static,
+{
     debug!(
         inbound_tag,
         conn_id, session_id, "xhttp packet-up bridge started"
@@ -429,10 +529,19 @@ where
             pending: None,
         },
     };
+    let logical_inbound_stats =
+        stats_state.and_then(|state| state.session(None, None, socket_meta.source_ip));
+    let bridge = StatsIo::new(bridge, logical_inbound_stats, StatsIoKind::InboundTransport);
 
-    let result =
-        handle_vless_tcp_inbound_with_socket_meta(bridge, users, stats_state, socket_meta, router)
-            .await;
+    let result = crate::vless::inbound::handle_vless_tcp_inbound_with_socket_meta_and_policy(
+        bridge,
+        users,
+        stats_state,
+        socket_meta,
+        router,
+        policy,
+    )
+    .await;
 
     match result {
         Ok(()) => {
@@ -472,10 +581,14 @@ async fn finish_bridge_common(
     result: io::Result<()>,
 ) -> io::Result<()> {
     pumps.request_pump.abort();
-    if !pumps.response_pump.is_finished() {
-        pumps.response_pump.abort();
+    let mut response_pump = pumps.response_pump;
+    if timeout(XHTTP_RESPONSE_CLOSE_TIMEOUT, &mut response_pump)
+        .await
+        .is_err()
+    {
+        response_pump.abort();
+        let _ = response_pump.await;
     }
-    let _ = pumps.response_pump.await;
 
     match result {
         Ok(()) => {
@@ -528,6 +641,17 @@ fn bridge_failure_reason(err: &io::Error) -> &'static str {
         io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe => "client_disconnect",
         _ => "relay_error",
     }
+}
+
+fn inbound_policy_from_stats(stats_state: Option<&StatsState>) -> VlessInboundPolicy {
+    stats_state
+        .and_then(|state| {
+            state
+                .policy_config
+                .as_deref()
+                .map(VlessInboundPolicy::from_policy_config_level_zero)
+        })
+        .unwrap_or_default()
 }
 
 async fn pump_http1_request_body<R>(

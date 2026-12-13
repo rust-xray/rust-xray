@@ -455,6 +455,129 @@ async fn add_inbound_starts_listener_and_lists_full_config() {
 }
 
 #[tokio::test]
+async fn dynamic_add_xhttp_reality_creates_and_removes_transport_listener() {
+    let port = pick_free_port();
+    let (addr, runtime, _registry) = spawn_crud_server().await;
+    let listeners_before = runtime.inbound.physical_listener_count();
+    let mut inbound = reality_inbound_config("dynamic-xhttp-in", port);
+    inbound.transport =
+        rust_xray::config::InboundTransportConfig::XHttp(rust_xray::config::XHttpRuntimeConfig {
+            path: "/dynamic-xhttp".to_string(),
+            host: Some("xhttp.example.test".to_string()),
+            mode: "stream-up".to_string(),
+        });
+    let handler_config = encode_inbound_handler_config(&inbound, &[]).expect("encode XHTTP");
+    let mut client = HandlerServiceClient::new(
+        Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap(),
+    );
+    client
+        .add_inbound(AddInboundRequest {
+            inbound: Some(handler_config),
+        })
+        .await
+        .expect("dynamic XHTTP listener creation");
+    let dynamic_config = runtime
+        .inbound
+        .listener_config_for_tag("dynamic-xhttp-in")
+        .expect("dynamic inbound handler registered");
+    let timeout_policy = dynamic_config
+        .auth_context()
+        .vless_policy()
+        .timeouts_for_level(0);
+    assert_eq!(
+        timeout_policy.connection_idle,
+        std::time::Duration::from_secs(17),
+        "dynamic XHTTP must inherit the startup Freedom connection idle policy"
+    );
+    assert_eq!(
+        timeout_policy.uplink_only,
+        std::time::Duration::from_secs(13)
+    );
+    assert_eq!(
+        timeout_policy.downlink_only,
+        std::time::Duration::from_secs(11)
+    );
+    assert_eq!(
+        runtime.inbound.physical_listener_count(),
+        listeners_before + 1
+    );
+    let probe = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        tokio::net::TcpStream::connect(format!("127.0.0.1:{port}")),
+    )
+    .await
+    .expect("connect timeout")
+    .expect("XHTTP REALITY listener bound");
+    drop(probe);
+
+    client
+        .remove_inbound(RemoveInboundRequest {
+            tag: "dynamic-xhttp-in".to_string(),
+        })
+        .await
+        .expect("remove dynamic XHTTP listener");
+    assert_eq!(runtime.inbound.physical_listener_count(), listeners_before);
+    assert!(!runtime
+        .inbound
+        .list_tags()
+        .iter()
+        .any(|tag| tag == "dynamic-xhttp-in"));
+    let rebound = tokio::net::TcpListener::bind(format!("127.0.0.1:{port}"))
+        .await
+        .expect("removed XHTTP listener releases port");
+    drop(rebound);
+}
+
+#[tokio::test]
+async fn dynamic_add_inbound_rejects_vision_over_xhttp_before_listener_creation() {
+    let (addr, runtime, _registry) = spawn_crud_server().await;
+    let listeners_before = runtime.inbound.physical_listener_count();
+    let mut inbound = reality_inbound_config("invalid-xhttp-vision", pick_free_port());
+    inbound.transport =
+        rust_xray::config::InboundTransportConfig::XHttp(rust_xray::config::XHttpRuntimeConfig {
+            path: "/xhttp".to_string(),
+            host: None,
+            mode: "stream-one".to_string(),
+        });
+    let user_id = Uuid::parse_str("55555555-5555-5555-5555-555555555555").unwrap();
+    let user = ManagedUser {
+        id: user_id,
+        account_wire_id: user_id,
+        email: "unsupported-dynamic@example.test".to_string(),
+        flow: Some("xtls-rprx-vision".to_string()),
+        level: None,
+        testseed: rust_xray::vless::UPSTREAM_DEFAULT_TESTSEED,
+        expiry_secs: None,
+        reverse_tag: None,
+    };
+    let handler_config = encode_inbound_handler_config(&inbound, &[user]).expect("encode");
+    let mut client = HandlerServiceClient::new(
+        Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap(),
+    );
+    let err = client
+        .add_inbound(AddInboundRequest {
+            inbound: Some(handler_config),
+        })
+        .await
+        .expect_err("dynamic Vision over XHTTP must fail normalization");
+    assert_eq!(err.code(), Code::InvalidArgument);
+    assert!(!runtime
+        .inbound
+        .list_tags()
+        .iter()
+        .any(|tag| tag == "invalid-xhttp-vision"));
+    assert_eq!(runtime.inbound.physical_listener_count(), listeners_before);
+}
+
+#[tokio::test]
 async fn remove_inbound_closes_listener_and_frees_port() {
     let port = pick_free_port();
     let (addr, _runtime, _registry) = spawn_crud_server().await;

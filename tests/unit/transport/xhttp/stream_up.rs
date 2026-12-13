@@ -14,6 +14,85 @@ async fn take_reader_from_launch(launch: StreamUpBridgeLaunch) -> PacketUpSessio
     launch.reader
 }
 
+#[tokio::test]
+async fn stream_up_bridge_uses_get_peer_for_get_first_and_upload_first() {
+    let get_peer = RouteSocketMeta {
+        source_ip: Some("192.0.2.11".parse().unwrap()),
+        source_port: 41002,
+        ..Default::default()
+    };
+
+    let get_first = XHttpStreamUpManager::for_test(std::time::Duration::from_secs(30), 8);
+    let _download = get_first
+        .bind_download_attachment_with_socket_meta("peer-get-first", get_peer.clone())
+        .expect("GET attachment");
+    assert!(get_first
+        .bind_download_attachment_with_socket_meta(
+            "peer-get-first",
+            RouteSocketMeta {
+                source_ip: Some("192.0.2.99".parse().unwrap()),
+                source_port: 49999,
+                ..Default::default()
+            }
+        )
+        .is_err());
+    let upload = get_first
+        .attach_upload("peer-get-first", test_limits())
+        .expect("upload attachment");
+    let launch = get_first
+        .launch_upload_bridge_for_handle(&upload)
+        .expect("launch result")
+        .expect("bridge launch");
+    let selected = wait_for_download_peer(launch.download_peer, std::time::Duration::from_secs(1))
+        .await
+        .expect("GET peer available before dispatch");
+    assert_eq!(selected.source_ip, get_peer.source_ip);
+    assert_eq!(selected.source_port, get_peer.source_port);
+    get_first.close_session("peer-get-first", "test_complete");
+
+    let upload_first = XHttpStreamUpManager::for_test(std::time::Duration::from_secs(30), 8);
+    let upload = upload_first
+        .attach_upload("peer-upload-first", test_limits())
+        .expect("upload attachment");
+    let launch = upload_first
+        .launch_upload_bridge_for_handle(&upload)
+        .expect("launch result")
+        .expect("bridge launch");
+    let waiter = tokio::spawn(wait_for_download_peer(
+        launch.download_peer,
+        std::time::Duration::from_secs(1),
+    ));
+    tokio::task::yield_now().await;
+    let _download = upload_first
+        .bind_download_attachment_with_socket_meta("peer-upload-first", get_peer.clone())
+        .expect("GET attachment after upload");
+    let selected = waiter.await.unwrap().expect("GET peer wakes bridge");
+    assert_eq!(selected.source_ip, get_peer.source_ip);
+    assert_eq!(selected.source_port, get_peer.source_port);
+    upload_first.close_session("peer-upload-first", "test_complete");
+}
+
+#[tokio::test(start_paused = true)]
+async fn stream_up_bridge_peer_wait_expires_without_get_attachment() {
+    let manager = XHttpStreamUpManager::for_test(std::time::Duration::from_secs(30), 8);
+    let upload = manager
+        .attach_upload("abandoned-upload", test_limits())
+        .expect("upload attachment");
+    let launch = manager
+        .launch_upload_bridge_for_handle(&upload)
+        .expect("launch result")
+        .expect("bridge launch");
+    let waiter = tokio::spawn(wait_for_download_peer(
+        launch.download_peer,
+        std::time::Duration::from_secs(5),
+    ));
+    tokio::task::yield_now().await;
+    tokio::time::advance(std::time::Duration::from_secs(5)).await;
+    assert!(waiter.await.unwrap().is_none());
+    manager.close_session_if_current(&launch.session_id, &launch.runtime, "test_abandoned_upload");
+    assert_eq!(manager.meta_session_count(), 0);
+}
+
 #[test]
 fn first_upload_creates_session_second_reuses() {
     let manager = XHttpStreamUpManager::for_test(std::time::Duration::from_secs(30), 8);

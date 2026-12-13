@@ -4,10 +4,10 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tracing::{debug, warn};
 
 use super::mode::EffectiveXHttpMode;
@@ -17,6 +17,7 @@ use super::packet_up_input::{
 use super::session::{
     cross_mode_session_lock, XHttpSessionEnsureOutcome, XHttpSessionError, XHttpSessionManager,
 };
+use crate::routing::RouteSocketMeta;
 use crate::stats::StatsState;
 use crate::vless::VlessUserManager;
 
@@ -48,6 +49,8 @@ pub struct PacketUpBridgeLaunch {
     pub session_id: String,
     pub reader: PacketUpSessionInputReader,
     pub runtime: Arc<PacketUpSessionRuntime>,
+    download_peer: watch::Receiver<Option<RouteSocketMeta>>,
+    peer_wait_timeout: Duration,
 }
 
 pub struct PacketUpUploadHandle {
@@ -102,6 +105,7 @@ pub struct PacketUpSessionRuntime {
     bytes_streamed: AtomicU64,
     download_listeners: Mutex<Vec<mpsc::Sender<Bytes>>>,
     pending_download: Mutex<PendingDownload>,
+    download_peer_tx: watch::Sender<Option<RouteSocketMeta>>,
 }
 
 #[derive(Default)]
@@ -378,6 +382,14 @@ impl XHttpPacketUpManager {
         &self,
         session_id: &str,
     ) -> Result<PacketUpDownloadAttachment, XHttpSessionError> {
+        self.bind_download_attachment_with_socket_meta(session_id, RouteSocketMeta::default())
+    }
+
+    pub(crate) fn bind_download_attachment_with_socket_meta(
+        &self,
+        session_id: &str,
+        socket_meta: RouteSocketMeta,
+    ) -> Result<PacketUpDownloadAttachment, XHttpSessionError> {
         let _mode_guard = cross_mode_session_lock();
         if super::stream_up::shared_stream_up_manager().has_runtime_session(session_id) {
             return Err(XHttpSessionError::ModeConflict);
@@ -402,6 +414,7 @@ impl XHttpPacketUpManager {
         if !listeners.is_empty() {
             return Err(XHttpSessionError::DownloadAlreadyAttached);
         }
+        runtime.download_peer_tx.send_replace(Some(socket_meta));
         let (tx, rx) = mpsc::channel(PACKET_UP_DOWNLOAD_CHANNEL);
         let mut pending = runtime
             .pending_download
@@ -542,6 +555,7 @@ impl XHttpPacketUpManager {
             bytes_streamed: AtomicU64::new(0),
             download_listeners: Mutex::new(Vec::new()),
             pending_download: Mutex::new(PendingDownload::default()),
+            download_peer_tx: watch::channel(None).0,
         })
     }
 
@@ -657,6 +671,8 @@ impl XHttpPacketUpManager {
             session_id: runtime.session_id.clone(),
             reader,
             runtime: Arc::clone(runtime),
+            download_peer: runtime.download_peer_tx.subscribe(),
+            peer_wait_timeout: self.meta.idle_timeout(),
         }))
     }
 }
@@ -707,8 +723,8 @@ pub fn spawn_packet_up_bridge(
     stats_state: Option<StatsState>,
     inbound_tag: String,
     conn_id: u64,
-    socket_meta: crate::routing::RouteSocketMeta,
     router: Option<Arc<crate::routing::RuntimeRouter>>,
+    vless_policy: crate::vless::VlessInboundPolicy,
 ) {
     let session_id = launch.session_id.clone();
     let runtime_for_download = Arc::clone(&launch.runtime);
@@ -716,18 +732,32 @@ pub fn spawn_packet_up_bridge(
     let manager = shared_packet_up_manager();
     tokio::spawn(async move {
         let started = Instant::now();
-        let result = crate::transport::xhttp::bridge::run_packet_up_bridge_with_socket_meta(
-            launch.reader,
-            move |chunk| broadcast_download(&runtime_for_broadcast, chunk),
-            &inbound_tag,
-            conn_id,
-            &session_id,
-            &users,
-            stats_state.as_ref(),
-            &socket_meta,
-            router.as_ref(),
-        )
-        .await;
+        let socket_meta =
+            match wait_for_download_peer(launch.download_peer, launch.peer_wait_timeout).await {
+                Some(socket_meta) => socket_meta,
+                None => {
+                    manager.close_session_if_current(
+                        &session_id,
+                        &runtime_for_download,
+                        "download_peer_timeout",
+                    );
+                    return;
+                }
+            };
+        let result =
+            crate::transport::xhttp::bridge::run_packet_up_bridge_with_socket_meta_and_policy(
+                launch.reader,
+                move |chunk| broadcast_download(&runtime_for_broadcast, chunk),
+                &inbound_tag,
+                conn_id,
+                &session_id,
+                &users,
+                stats_state.as_ref(),
+                &socket_meta,
+                router.as_ref(),
+                &vless_policy,
+            )
+            .await;
         manager.close_session_if_current(&session_id, &runtime_for_download, "bridge_completed");
         if let Err(err) = result {
             warn!(
@@ -747,6 +777,25 @@ pub fn spawn_packet_up_bridge(
             );
         }
     });
+}
+
+async fn wait_for_download_peer(
+    mut receiver: watch::Receiver<Option<RouteSocketMeta>>,
+    wait_timeout: Duration,
+) -> Option<RouteSocketMeta> {
+    tokio::time::timeout(wait_timeout, async move {
+        loop {
+            if let Some(socket_meta) = receiver.borrow_and_update().clone() {
+                return Some(socket_meta);
+            }
+            if receiver.changed().await.is_err() {
+                return None;
+            }
+        }
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

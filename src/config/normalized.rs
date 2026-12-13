@@ -205,6 +205,40 @@ fn normalize_inbound(
     config: &XrayConfig,
     api_dokodemo_tag: Option<&str>,
 ) -> std::io::Result<NormalizedInbound> {
+    if inbound
+        .protocol
+        .as_deref()
+        .is_some_and(|protocol| eq_ignore_ascii_case(protocol, "vless"))
+        && !is_vless_reality_inbound(inbound)
+    {
+        let stream = inbound.stream_settings.as_ref();
+        let network = stream
+            .and_then(|stream| stream.network.as_deref())
+            .unwrap_or("tcp")
+            .trim();
+        let security = stream
+            .and_then(|stream| stream.security.as_deref())
+            .unwrap_or("none")
+            .trim();
+        let is_xhttp =
+            eq_ignore_ascii_case(network, "xhttp") || eq_ignore_ascii_case(network, "splithttp");
+        let reason = if is_xhttp {
+            "VLESS XHTTP requires REALITY security with realitySettings; standalone plaintext or TLS-only XHTTP is unsupported"
+        } else if eq_ignore_ascii_case(security, "tls") {
+            "TLS-only VLESS inbound transport is not supported"
+        } else if eq_ignore_ascii_case(security, "reality") {
+            "VLESS REALITY inbound requires realitySettings"
+        } else if stream.is_none()
+            || eq_ignore_ascii_case(network, "tcp")
+            || eq_ignore_ascii_case(network, "raw")
+        {
+            "plain VLESS raw/TCP is supported through HandlerService dynamic configuration, not startup JSON"
+        } else {
+            "unsupported VLESS startup transport/security combination"
+        };
+        return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, reason));
+    }
+
     if is_vless_reality_inbound(inbound) {
         return Ok(NormalizedInbound::VlessReality(
             normalize_vless_reality_inbound(inbound)?,

@@ -1,6 +1,6 @@
 # VLESS-4F Forward VLESS Closure Record
 
-## Latest closure status — VLESS-4F.4D.2 (2026-12-13)
+## Latest closure status — VLESS-4F.4D.3 (2026-12-13)
 
 - VLESS-4F.0 through VLESS-4F.2: **READY**.
 - VLESS-4F.3A, VLESS-4F.3B, VLESS-4F.3C.1–3, VLESS-4F.3C overall, and
@@ -30,8 +30,13 @@
   route and statistics evidence, the supported Native UDP/Mux/XUDP paths, and
   the final workspace gates are recorded below. This does not claim complete
   XHTTP parity.
-- VLESS-4F.4D, VLESS-4F.4, and VLESS-4F remain **NOT_READY** while 4D.3 and
-  later stages are open.
+- VLESS-4F.4D.3: **READY** after correcting XHTTP logical accounting and GET
+  peer context, validating Freedom policy through XHTTP forwarding, closing
+  the bounded session/configuration checks, and passing the final test and
+  live gates recorded below.
+- VLESS-4F.4D overall: **READY** for the scoped accepted REALITY/shared
+  transport closure. VLESS-4F.4 and VLESS-4F remain **NOT_READY** pending later
+  integration and interoperability stages.
 
 ## Status
 
@@ -42,8 +47,10 @@
   evidence are recorded in the corresponding stage sections below.
 - VLESS-4F.4A, VLESS-4F.4B, VLESS-4F.4C, VLESS-4F.4D.1, and
   VLESS-4F.4D.2: **READY**;
-- VLESS-4F.4D.3 and subsequent VLESS-4F stages remain open.
-- VLESS-4F overall: **NOT_READY**; do not infer completion of 4F.4–4F.6.
+- VLESS-4F.4D.3 and 4D overall: **READY**, scoped as recorded in the 4D.3
+  section below.
+- VLESS-4F.4E, 4F.5, 4F.6, VLESS-4F.4 overall, and VLESS-4F overall remain
+  **NOT_READY**; do not infer completion of those stages.
 
 ## Historical VLESS-4F.0/4F.1 repository state
 
@@ -3190,6 +3197,11 @@ No validation-owned detached worker/listener remained.
 
 ## VLESS-4F.4D.2 — XHTTP and Shared Transport Integration
 
+This section records the 4D.2 close snapshot. Its remaining accounting,
+split-peer, timeout, and configuration findings were resolved or dispositioned
+in VLESS-4F.4D.3 below; use the 4D.3 section for current status and final
+artifacts.
+
 **Status: READY**, scoped to the currently implemented XHTTP server contract
 and the shared forward VLESS runtime. This does not claim full Xray XHTTP
 parity. Packet-down, XHTTP XMUX, Vision-over-XHTTP, VLESS Encryption over
@@ -3497,5 +3509,297 @@ dedicated XHTTP Freedom-expiry measurement, official H1 origin test, official
 bad-user/flow/abandoned-leg runs, exhaustive transport/Encryption matrix, and
 Go reference counter comparison were not performed. VLESS-4F.4D.3 (transport
 configuration/final integration closure), exhaustive interop, reverse/outbound
-work, and all later roadmap stages remain deferred. VLESS-4F.4D.2 is READY;
-4D overall, 4F.4 overall, and 4F overall remain NOT_READY. 4D.3 has not begun.
+work, and all later roadmap stages remain deferred. VLESS-4F.4D.2 was READY at
+that stage close. This section records its superseding 4D.3 findings.
+
+## VLESS-4F.4D.3 — Transport Configuration, XHTTP Integration Gaps and Final Transport Closure
+
+**Status: READY**, scoped to the currently implemented raw/REALITY and XHTTP
+inbound paths. This closes the known XHTTP logical accounting, split-session
+source context, selected Freedom policy, and configuration-boundary gaps. It
+does not claim full Xray transport parity or close VLESS-4F.4E.
+
+### Repository state and provenance
+
+- Published baseline: `513bdb5a4d72b1f86e761d59dffb7d5c8c5acf1c`.
+- Initial and final local HEAD: `513bdb5a4d72b1f86e761d59dffb7d5c8c5acf1c`.
+- Branch: `experiment`; cached `origin/experiment` matches local HEAD and
+  `git rev-list --left-right --count HEAD...origin/experiment` is `0 0`.
+- Initial worktree was clean. `git fetch origin experiment` was attempted
+  during this stage but could not open `.git/FETCH_HEAD` (`Operation not
+  permitted`); the cached ref is not represented as a fresh fetch. The
+  independently published baseline was supplied and verified before this
+  stage. Final worktree changes are limited to scoped runtime, tests, fixture,
+  and documentation files. No reset, merge, rebase, commit, or push occurred.
+- Previous stages 4F.3 overall, 4F.4A, 4F.4B, 4F.4C, 4F.4D.1, and 4F.4D.2
+  remain preserved as READY.
+- Xray-core source: `/private/tmp/vless4d2-upstream/xray-core`, commit
+  `52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120` (26.9.9).
+- REALITY source reference: `8cdf7bf9c7f09cb9814bf08c3eb877f68b85fba8`.
+- Official Xray 26.9.9 client:
+  `/private/tmp/vless4d2-upstream/official-client/xray`, SHA-256
+  `7616e4d8d5b8bedaee14ebe167954e24f35ccea58cdb941600e2ff76509fc31c`.
+- Pinned Go reference executable:
+  `/private/tmp/vless4d2-upstream/xray-core/xray-reference`, SHA-256
+  `65f7b06dcc5d6e523ef2b274b7008e1d89933f251f3557f922d7494b23e6d7e2`.
+- Toolchain: `rustc 1.97.1 (8bab26f4f 2026-07-14)`,
+  `cargo 1.97.1 (c980f4866 2026-06-30)`. Release used default Cargo features
+  (`default = []`).
+- Release: `target/release/rust-xray`, SHA-256
+  `61eaa9850e357e2da5367ec73c4873669f0ef8bd33aaa25a0d8d3ec0bb5ff2f2`.
+  The binary was built from the dirty scoped worktree and is identified by its
+  digest plus source provenance, not by the clean Git SHA alone.
+
+### XHTTP accounting correction
+
+Pinned Go `transport/internet/splithttp/hub.go::ServeHTTP` parses HTTP before
+constructing `splitConn` from a request-body reader and response writer, then
+calls `h.ln.addConn(stat.Connection(&conn))`. In split modes the logical
+reader is the upload queue and the logical peer is the GET request peer.
+`transport/internet/splithttp/connection.go::splitConn` exposes that peer.
+Outer HTTP headers and HTTP/2 frames are outside the stat connection; VLESS
+request/response framing is inside it.
+
+At the 4D.2 baseline Rust attached inbound-system accounting to decrypted
+REALITY application bytes before HTTP parsing, so XHTTP counters included HTTP
+headers and frame bytes. The focused logical-counter reproducer failed before
+the fix (`expected 41, observed 0`). `src/reality/server.rs` now disables that
+wrapper only for XHTTP. `src/transport/xhttp/bridge.rs` attaches
+`StatsIoKind::InboundTransport` to the assembled logical body stream. Raw/TCP
+REALITY and fallback accounting are unchanged.
+
+This boundary counts logical body reads and accepted logical writes once.
+Multiple packet-up POST bodies form one continuous input; each logical
+downlink write is counted once. Partial failed writes and bytes returned with
+read errors retain the shared `StatsIo` semantics. User and selected-outbound
+counters retain their independent VLESS dispatcher and route boundaries.
+
+- HTTP headers and HTTP/2 framing are excluded from inbound system totals.
+- VLESS framing is included. The live example measured inbound uplink 233 =
+  26-byte VLESS request prefix + 207 bytes of inner application stream, and
+  downlink 228 = 2-byte VLESS response header + 226 inner response bytes.
+- Mux metadata traversing the logical VLESS parent stream remains inside the
+  inbound boundary. Mux parent user accounting includes VLESS Mux metadata;
+  selected child outbound counters follow the actual selected route.
+- An invalid-UUID bridge registers inbound uplink before authentication, as Go
+  does, but creates no user counter, response body, or outbound traffic.
+- The logical inbound counter remains resettable through the shared registry.
+
+The paired final-release comparison used the pinned client, HTTP/2 over
+REALITY, stream-one, identical local target, and a 55-byte fixed POST body with
+SHA-256 `a7a73cc6f68e6044e28abcecd194cd810ba4886da1db97c47f7bf21d26477416`.
+
+| Server | Active inbound up/down | Active user up/down | Active selected outbound up/down | Final inbound up/down | Final user and selected outbound up/down |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Rust | 233 / 179 | 207 / 178 | 207 / 179 | 233 / 228 | 207 / 226 |
+| Pinned Go | 233 / 180 | 207 / 178 | 207 / 179 | 233 / 228 | 207 / 226 |
+
+Active values were sampled during response delivery; the transient downlink
+difference is observation timing. Both servers finished at identical inbound,
+user, and selected-outbound totals and returned the exact response hash. No
+XHTTP first-write omission was reproduced: Go's XHTTP listener uses `splitConn`,
+not the syscall-backed raw/TCP connection implicated in the separately
+documented buffered-response quirk. That unrelated omission was not copied.
+Artifact: `/private/tmp/vless4d2-upstream/xhttp-accounting-4d3/report.json`.
+
+### Split-session GET peer correction
+
+Go `ServeHTTP` derives `remoteAddr` from the HTTP request that creates the
+logical GET connection. `upsertSession` can run when either leg arrives first,
+but the eventual GET owns the split connection's peer. Forwarded addresses are
+used only when socket settings mark them trusted.
+
+The 4D.2 Rust path launched the VLESS bridge from upload work and retained the
+upload peer. The before-fix routing control used distinct peers: GET
+`192.0.2.10:41001` matches a source IP/port rule; upload `192.0.2.20:42002`
+resolves to default. Rust now publishes GET `RouteSocketMeta` through a watch
+channel and waits for it before stream-up or packet-up bridge dispatch. It
+does not trust arbitrary `X-Forwarded-For`.
+
+Deterministic tests cover GET-first and upload-first for stream-up and
+packet-up, distinct IPs/ports, same IP with different ports, missing GET,
+duplicate GET, cancellation, concurrent sessions, cross-mode collision, stale
+workers, and session-ID reuse. The actual packet-up runtime regression forwards
+a VLESS request through `RuntimeRouter` to a loopback target. The GET peer
+selects `get-peer`; the upload-peer control selects default. OnlineMap records
+only `192.0.2.10` while active and is empty after close. Selected outbound
+counters rise while default stays 0/0. Stream-up uses the same policy-aware
+bridge entrypoint and GET-peer wait.
+
+The official final-release packet-up run observed POST sequence 0 plus GET,
+one VLESS TCP dispatch, exact response hash, and client/server exit 0. It used
+the same local peer on both legs; distinct peers remain deterministic runtime
+evidence. Artifact:
+`/private/tmp/vless4d2-upstream/xhttp-auto-server-packet-up-final/report.json`.
+
+### Freedom policy and session lifecycle
+
+XHTTP bridge calls previously failed to propagate the inbound's
+`VlessInboundPolicy` into the shared VLESS handler. The pre-fix timeout
+diagnostic had selected Freedom `userLevel=1` but default relay policy. The
+bridges now pass the policy for stream-one, stream-up, and packet-up.
+HandlerService AddInbound now builds its auth context with the same startup
+policy; a dynamic XHTTP test checks inherited timeout values.
+
+The final-release timeout case used authenticated user level 0 with
+`connIdle=15`, `uplinkOnly=12`, `downlinkOnly=11`, and an explicit route to a
+Freedom outbound at `settings.userLevel=1` with `connIdle=5`, `uplinkOnly=4`,
+`downlinkOnly=3`. Blackhole was the default and was not selected. XHTTP session
+and packet-up receive defaults were 30 seconds; request and connection
+timeouts exceeded this relay expiry. The VLESS handshake timer remained tied
+to the authenticated level. Sixty-six bytes echoed exactly over 2.725 seconds;
+after activity stopped the target received EOF after 8.279 seconds, consistent
+with the sampled 5-second Freedom policy. The target socket closed and client
+and server exited 0. Deterministic paused-time tests cover idle sampling and
+directional timeout sequences. Artifact:
+`/private/tmp/vless4d2-upstream/xhttp-freedom-timeout-4d3/report.json`.
+
+Lifecycle tests cover upload without GET, GET without upload, cancellation
+before attachment and during forwarding, early downlink data, pending packet
+queues, duplicate/out-of-order uploads, stale worker rejection, ID reuse, and
+listener shutdown. The early response queue remains bounded at 32 chunks / 512
+KiB. Cross-mode collisions fail with conflict; close and idle cleanup remove
+only the runtime identity they own. The official client does not expose a
+reliable control for every individual abandoned-leg interleaving, so those
+sequences are deterministic tests; ordinary stream-up and packet-up forwarding
+pass live.
+
+The timeout harness's immediate SOCKS-port bind probe briefly saw the port
+unavailable while TCP close settled. The final follow-up found no listener on
+that port and successfully rebound all four harness ports (`64198`–`64201`)
+with `SO_REUSEADDR`. No owned process or outbound target socket remained.
+
+### Transport configuration and dynamic consistency
+
+Startup JSON goes through `normalize_config`. HandlerService AddInbound decodes
+and validates its typed config before creating or registering a listener.
+Normalization errors therefore do not create partial listeners. Startup JSON
+VLESS listeners require REALITY; plain VLESS raw/TCP remains supported through
+the dynamic HandlerService path.
+
+| Transport / alias | Security | VLESS flow / Encryption | Normalization | Listener path / runtime result | Classification |
+| --- | --- | --- | --- | --- | --- |
+| `raw`, legacy `tcp` | REALITY | empty or supported TCP Vision; none, 1RTT, supported 0RTT | aliases normalize to RawTcp | shared raw transport and VLESS handler | Supported scoped path |
+| `xhttp`, `splithttp` | REALITY | empty flow; VLESS Encryption rejected | both normalize to XHTTP | accepted REALITY stream → HTTP parser → shared VLESS bridge | Experimental HTTP/2 path |
+| XHTTP default, stream-one, stream-up, packet-up, client/server auto, tested auto download settings | REALITY | empty flow, VLESS decryption `none` | startup and HandlerService typed configs | HTTP/2 listener; split modes use GET peer and one VLESS dispatch | Experimental verified |
+| Native UDP, VLESS Mux TCP, generic Mux UDP, XUDP | REALITY + XHTTP stream-one | shared VLESS commands; not XHTTP XMUX | accepted | shared VLESS UDP/Mux handlers | Experimental verified |
+| Plain `raw` / `tcp` | none | empty flow; Encryption none tested | startup JSON explicitly rejected; HandlerService accepts | dynamic raw listener only | Scoped dynamic support |
+| Raw/TCP | TLS only | any | explicit Unsupported at startup; dynamic stream decoder rejects | no TLS-only VLESS listener | Unsupported combination |
+| XHTTP / SplitHTTP | none or TLS | any | explicit Unsupported at startup; dynamic typed config rejects before registration | no plaintext/TLS XHTTP listener | Unsupported combination |
+| XHTTP | REALITY | Vision or VLESS Encryption | rejected at normalization and dynamic AddInbound | no listener/partial handler | Unsupported combination |
+| REALITY gRPC | REALITY | n/a | explicit Unsupported | no gRPC listener | Unsupported transport |
+| REALITY WebSocket | REALITY | n/a | explicit InvalidInput | no WebSocket listener | Unsupported transport |
+| REALITY KCP/mKCP, HTTPUpgrade, Hysteria, unknown network | REALITY | n/a | explicit transport error | no raw fallback | Unsupported transport |
+| XHTTP packet-down / XMUX | REALITY | n/a | packet-down returns 501 to direct requests; official client rejects its mode; no XMUX bridge | unavailable | Unsupported feature |
+| HTTP/1.1 packet-up chunked upload | HTTP/1.1 local fixture | empty flow | bounded parser accepts | local fixture only | Partial; no official H1 origin claim |
+| HTTP/1.1 stream-one chunked upload | HTTP/1.1 | empty flow | rejected | no stream-one bridge | Unsupported combination |
+
+VLESS Mux TCP and generic Mux UDP are VLESS features inside the XHTTP logical
+stream, not XHTTP XMUX. VLESS XUDP is VLESS packet encoding, not XHTTP
+packet-down. VLESS Encryption 0RTT is separate from REALITY TLS resumption.
+The HandlerService XHTTP add/remove test verifies listener count, inherited
+policy, and port release; dynamic Vision/XHTTP rejection leaves listener count
+unchanged. Startup normalization explicitly rejects standalone plaintext/TLS
+XHTTP, startup-only plain VLESS, and TLS-only VLESS.
+
+### Final current-release live matrix
+
+All rows use final Rust release SHA-256
+`61eaa9850e357e2da5367ec73c4873669f0ef8bd33aaa25a0d8d3ec0bb5ff2f2` and
+official client SHA-256
+`7616e4d8d5b8bedaee14ebe167954e24f35ccea58cdb941600e2ff76509fc31c`, except
+the explicit pinned Go reference column.
+
+| Case | Requested / actual path | Result | Artifact |
+| --- | --- | --- | --- |
+| Raw/REALITY baseline | ordinary TCP, VLESS Encryption 1RTT, Vision, Native UDP, accepted-path rejection, pre-auth fallback, raw/tcp aliases | 40 phases pass, 0 failures; exact local HTTP target and negative/fallback probes | `/private/tmp/vless4d2-upstream/raw-reality-final-release-4d3/report.txt` |
+| Encryption 1RTT | TCP modes, Vision, Mux TCP, XUDP, Native UDP, generic Mux UDP | All 9 scoped live rows pass with local targets | `/private/tmp/vless4d2-upstream/vless-encryption-final-release-4d3/` |
+| Native UDP / Mux / XUDP | raw/REALITY with local UDP targets | Native UDP, generic Mux UDP, XUDP, DNS/STUN, blackhole routing, StatsService pass | `/private/tmp/vless4d2-upstream/udp-final-release-4d3/` |
+| XHTTP mode matrix | default, stream-one, stream-up, packet-up, client auto, auto + separate download; HTTP/2 over REALITY | Six supported modes pass; 12 curl operations return 200 and exact response hash; packet-down client parse rejects before XHTTP request | `/private/tmp/vless4d2-upstream/xhttp-final-release-4d3/report.txt` |
+| Server auto packet-up | packet-up client; server auto; POST sequence 0 plus GET | One VLESS TCP auth/dispatch, exact hash, client/server 0, all four ports rebound | `/private/tmp/vless4d2-upstream/xhttp-auto-server-packet-up-final/report.json` |
+| Go/Rust accounting | stream-one HTTP/2 REALITY; same official client, fixed body, local target | Final totals match: inbound 233/228, user 207/226, selected Freedom 207/226; exact payload hash | `/private/tmp/vless4d2-upstream/xhttp-accounting-4d3/report.json` |
+| XHTTP route / online | stream-one source route | `xhttp-alt-freedom` 207/226; Blackhole 0/0; online IP present while active and empty after close | `/private/tmp/vless4d2-upstream/xhttp-routed-final/report.json` |
+| XHTTP Native UDP / Mux / XUDP | stream-one; VLESS Udp/Mux commands | All four exact local probes pass; selected outbound rises and default remains zero | `/private/tmp/vless4d2-upstream/xhttp-combinations-final/report.json` |
+| XHTTP invalid UUID | accepted REALITY then XHTTP VLESS auth failure | No response body or outbound route; curl 52 expected; client/server 0; no fallback | `/private/tmp/vless4d2-upstream/xhttp-invalid-user-final/report.json` |
+| Freedom expiry | XHTTP stream-one; level-0 user routed to level-1 Freedom; Blackhole default | 66 exact bytes; EOF at 8.279s under sampled 5s `connIdle`; target socket closed | `/private/tmp/vless4d2-upstream/xhttp-freedom-timeout-4d3/report.json` |
+| HTTP/1.1 boundary | local chunked packet-up fixture | 7 integration tests pass; no official H1 origin claim | `tests/xhttp_h1_chunked_live_probe.rs` |
+
+The final UDP runner reports external QUIC/UDP 443 blocked by environment and
+IPv6 XUDP not tested. The pinned client does not expose distinct source peers
+on split legs and does not naturally trigger XUDP cross-parent reattach; those
+behaviors have deterministic coverage. HTTP/1.1 evidence is a local fixture,
+not official-client origin interoperability.
+
+### Implementation and before/after regressions
+
+- Moved XHTTP inbound `StatsIo` to the logical body bridge only; raw/REALITY
+  counters remain unchanged. Red/green logical counter, reset, invalid-auth,
+  partial-I/O, Go-reference, and live-total evidence is above.
+- Replaced upload-peer dispatch context with GET-selected source metadata in
+  stream-up and packet-up; route, online IP, split ordering, cancellation, and
+  stale-session tests pass.
+- Propagated selected Freedom policy through XHTTP bridge calls and dynamic
+  HandlerService auth context; live expiry and dynamic inherited-policy checks
+  pass.
+- Made startup plaintext/TLS XHTTP, startup-only plain VLESS, and TLS-only
+  VLESS explicit normalization rejections. Dynamic plain raw/TCP remains
+  supported through HandlerService.
+- No REALITY crypto, raw transport, VLESS parser, shared router, Mux, or XUDP
+  runtime behavior was rewritten for these fixes.
+
+Changed files: `src/config/normalized.rs`, `src/reality/server.rs`,
+`src/runtime/inbound_manager.rs`, `src/transport/xhttp/{bridge,mod,packet_up,
+stream_up,transport}.rs`, `src/vless/inbound.rs`, matching files under
+`tests/unit/config`, `tests/unit/stats`, and `tests/unit/transport/xhttp`,
+`tests/api_handler_crud.rs`,
+`tests/fixtures/remna/reality_vless_api_config.json`, `README.md`,
+`docs/compatibility-status.md`, `docs/xhttp-compat-notes.md`, and this report.
+
+### Validation and closure
+
+Before final aggregate validation, the targeted runs passed: XHTTP module 143,
+HTTP/1.1 integration 7, normalized configuration 15, HandlerService CRUD 10,
+VLESS inbound 18, stats session 14, Freedom policy 9, routing 62 passed / 1
+ignored. Focused accounting, invalid-auth, GET-peer runtime, sampled timeout,
+partial-write, and dynamic-policy tests passed. `cargo build --release` exited
+0 and produced the release digest above. The consistency script's single
+`cargo test` execution exited 0: the library target reported 1,851 passed, 0
+failed, and 5 ignored; all integration targets completed without failures.
+`cargo fmt` and the script's default `cargo check` also passed. Its overall
+exit was 1 only because the packet-up documentation assertion ran before the
+notes spelled out `text/event-stream` and `501 Not Implemented`. After that
+documentation correction, the exact packet-up static assertion passed;
+`cargo fmt --all -- --check`, `cargo check --workspace --all-targets`,
+`cargo clippy --workspace --all-targets -- -D warnings`, Python smoke
+acceptance (6 passed), shell syntax checks, and `git diff --check` all exited
+0. The full consistency script was not rerun because it includes the same full
+workspace test suite; its test execution already passed, and the sole failed
+static assertion was rerun successfully after the docs fix.
+
+No live production changes followed the final release build. Harnesses stopped
+their owned client/server processes and target listeners. Registry assertions
+cover session and worker cleanup; target sockets closed on expiry. The
+timeout-case SOCKS port had a transient immediate bind delay; a later listener
+inspection found no listener and all four ports rebound.
+
+### Remaining limitations and next stage
+
+- In-scope correctness blockers demonstrated in 4D.3: none remain.
+- Unsupported: plaintext or TLS-only XHTTP, TLS-only VLESS startup, REALITY
+  gRPC/WebSocket, XHTTP packet-down, XHTTP XMUX, Vision over XHTTP, VLESS
+  Encryption over XHTTP, and HTTP/3 XHTTP server.
+- Experimental: XHTTP stream-one, stream-up, packet-up, auto, and the tested
+  Native UDP/Mux/XUDP combinations remain scoped to HTTP/2 over REALITY.
+- Official-client limits: distinct split-leg peers and XUDP parent reattach
+  require deterministic tests; official HTTP/1.1 origin interoperability is
+  not claimed.
+- Environmental limits: QUIC UDP/443 could not reach its external peer and
+  IPv6 XUDP was not run.
+- Intentional differences: raw/TCP first-buffered-response accounting
+  behavior is not imitated where XHTTP's logical stream does not exhibit it;
+  forwarded peer headers are not trusted without trusted-proxy settings.
+- Deferred: VLESS-4F.4E, exhaustive 4F.5 interoperability, reverse/outbound
+  work, performance-only work, and canonical multi-run smoke closure.
+
+VLESS-4F.4D.3 and scoped VLESS-4F.4D are READY. VLESS-4F.4E can safely begin
+as a separate stage after this handoff. This task did not start 4F.4E.

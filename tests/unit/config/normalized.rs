@@ -147,6 +147,39 @@ fn splithttp_alias_normalizes_to_xhttp() {
 }
 
 #[test]
+fn xhttp_rejects_non_reality_security_during_normalization() {
+    for security in ["none", "tls"] {
+        let json = vless_reality_json("xhttp", true).replace(
+            r#""security": "reality""#,
+            &format!(r#""security": "{security}""#),
+        );
+        let config: XrayConfig = serde_json::from_str(&json).expect("parse XHTTP config");
+        let err = normalize_config(&config).expect_err("non-REALITY XHTTP is unsupported");
+        assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+        assert!(err.to_string().contains("VLESS XHTTP requires REALITY"));
+    }
+}
+
+#[test]
+fn startup_plain_vless_and_tls_only_inbounds_are_explicitly_rejected() {
+    let plain = vless_reality_json("tcp", false)
+        .replace(r#""security": "reality""#, r#""security": "none""#);
+    let config: XrayConfig = serde_json::from_str(&plain).expect("parse plain VLESS config");
+    let err = normalize_config(&config).expect_err("startup plain VLESS is not a listener path");
+    assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+    assert!(err
+        .to_string()
+        .contains("HandlerService dynamic configuration"));
+
+    let tls = vless_reality_json("tcp", false)
+        .replace(r#""security": "reality""#, r#""security": "tls""#);
+    let config: XrayConfig = serde_json::from_str(&tls).expect("parse TLS-only VLESS config");
+    let err = normalize_config(&config).expect_err("TLS-only VLESS is unsupported");
+    assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+    assert!(err.to_string().contains("TLS-only VLESS"));
+}
+
+#[test]
 fn websocket_reality_rejected() {
     let config: XrayConfig = serde_json::from_str(&vless_reality_json("ws", false)).unwrap();
     let err = normalize_config(&config).unwrap_err();

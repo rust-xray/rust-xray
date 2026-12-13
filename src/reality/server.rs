@@ -169,10 +169,14 @@ where
         state,
     )
     .await?;
-    // Xray's TCP listener completes REALITY before the inbound worker wraps
-    // the accepted connection with CounterConnection. Count the resulting
-    // decrypted TLS application stream (including VLESS Encryption framing),
-    // not the outer REALITY records read from the socket.
+    // Xray's TCP listener counts the decrypted REALITY application stream.
+    // XHTTP is different: its listener attaches CounterConnection to the
+    // assembled logical request-body/response-body stream after HTTP parsing.
+    // The XHTTP bridge applies that boundary after split-session assembly.
+    let inbound_stats = match transport {
+        InboundTransportConfig::RawTcp => inbound_stats,
+        InboundTransportConfig::XHttp(_) => None,
+    };
     let tls_app_stream = tls_app_stream.with_inbound_stats(inbound_stats);
     debug!(
         conn_id = mux_trace.map(|trace| trace.conn_id),

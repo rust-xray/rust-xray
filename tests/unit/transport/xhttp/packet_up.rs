@@ -14,6 +14,465 @@ async fn take_reader_from_launch(launch: PacketUpBridgeLaunch) -> PacketUpSessio
     launch.reader
 }
 
+#[tokio::test]
+async fn packet_up_bridge_uses_get_peer_for_get_first_and_upload_first() {
+    let get_peer: RouteSocketMeta = RouteSocketMeta {
+        source_ip: Some("192.0.2.10".parse().unwrap()),
+        source_port: 41001,
+        ..Default::default()
+    };
+    let upload_peer = RouteSocketMeta {
+        source_ip: Some("192.0.2.20".parse().unwrap()),
+        source_port: 42002,
+        ..Default::default()
+    };
+
+    let get_first = XHttpPacketUpManager::for_test(std::time::Duration::from_secs(30), 8);
+    let _download = get_first
+        .bind_download_attachment_with_socket_meta("peer-get-first", get_peer.clone())
+        .expect("GET attachment");
+    assert!(get_first
+        .bind_download_attachment_with_socket_meta("peer-get-first", upload_peer.clone())
+        .is_err());
+    let mut upload = get_first
+        .begin_upload_packet("peer-get-first", Some(0), test_limits())
+        .expect("upload attachment");
+    let launch = get_first
+        .append_upload_chunk(&mut upload, Bytes::from_static(b"x"))
+        .expect("upload chunk")
+        .expect("bridge launch");
+    let selected = wait_for_download_peer(launch.download_peer, std::time::Duration::from_secs(1))
+        .await
+        .expect("GET peer available before dispatch");
+    assert_eq!(selected.source_ip, get_peer.source_ip);
+    assert_eq!(selected.source_port, get_peer.source_port);
+    get_first.close_session("peer-get-first", "test_complete");
+
+    let upload_first = XHttpPacketUpManager::for_test(std::time::Duration::from_secs(30), 8);
+    let mut upload = upload_first
+        .begin_upload_packet("peer-upload-first", Some(0), test_limits())
+        .expect("upload attachment");
+    let launch = upload_first
+        .append_upload_chunk(&mut upload, Bytes::from_static(b"x"))
+        .expect("upload chunk")
+        .expect("bridge launch");
+    let waiter = tokio::spawn(wait_for_download_peer(
+        launch.download_peer,
+        std::time::Duration::from_secs(1),
+    ));
+    tokio::task::yield_now().await;
+    let _download = upload_first
+        .bind_download_attachment_with_socket_meta("peer-upload-first", get_peer.clone())
+        .expect("GET attachment after upload");
+    let selected = waiter.await.unwrap().expect("GET peer wakes bridge");
+    assert_eq!(selected.source_ip, get_peer.source_ip);
+    assert_eq!(selected.source_port, get_peer.source_port);
+    let route_config = crate::config::xray::raw::RoutingConfig {
+        rules: vec![crate::config::xray::raw::RoutingRuleObject {
+            rule_type: Some("field".to_string()),
+            outbound_tag: Some("get-peer".to_string()),
+            extra: std::collections::BTreeMap::from([
+                ("sourceIP".to_string(), serde_json::json!(["192.0.2.10/32"])),
+                ("sourcePort".to_string(), serde_json::json!("41001")),
+            ]),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let outbounds = crate::runtime::RuntimeOutboundManager::new();
+    for tag in ["default", "get-peer"] {
+        outbounds
+            .register_startup_outbound(&crate::config::xray::raw::OutboundObject {
+                tag: Some(tag.to_string()),
+                protocol: Some("freedom".to_string()),
+                extra: Default::default(),
+            })
+            .expect("outbound registration");
+    }
+    let router = crate::routing::RuntimeRouter::new(
+        Some(&route_config),
+        outbounds,
+        std::sync::Arc::new(crate::dns::DnsEngine::with_mux_defaults()),
+        false,
+        None,
+    )
+    .expect("runtime router");
+    let auth = crate::vless::user_manager::VlessAuthenticatedClient {
+        id: uuid::Uuid::nil(),
+        email: Some("split-peer@example.test".to_string()),
+        flow: None,
+        level: Some(0),
+        testseed: crate::vless::UPSTREAM_DEFAULT_TESTSEED,
+        inbound_tag: "peer-test".to_string(),
+        reverse_tag: None,
+    };
+    let route_context = crate::routing::route_context_from_vless(
+        "peer-test",
+        &auth,
+        &crate::vless::protocol::VlessDestination::Ip("198.51.100.20".parse().unwrap(), 443),
+        &[],
+        &selected,
+        false,
+        crate::routing::NetworkKind::Tcp,
+    );
+    let decision = router
+        .pick_route_with_default(route_context)
+        .await
+        .expect("GET source-address route");
+    assert_eq!(decision.outbound_tag, "get-peer");
+    let upload_route_context = crate::routing::route_context_from_vless(
+        "peer-test",
+        &auth,
+        &crate::vless::protocol::VlessDestination::Ip("198.51.100.20".parse().unwrap(), 443),
+        &[],
+        &upload_peer,
+        false,
+        crate::routing::NetworkKind::Tcp,
+    );
+    let old_upload_context_decision = router
+        .pick_route_with_default(upload_route_context)
+        .await
+        .expect("upload-leg source-address route");
+    assert_eq!(old_upload_context_decision.outbound_tag, "default");
+    let same_ip_different_port = RouteSocketMeta {
+        source_ip: get_peer.source_ip,
+        source_port: upload_peer.source_port,
+        ..Default::default()
+    };
+    let same_ip_context = crate::routing::route_context_from_vless(
+        "peer-test",
+        &auth,
+        &crate::vless::protocol::VlessDestination::Ip("198.51.100.20".parse().unwrap(), 443),
+        &[],
+        &same_ip_different_port,
+        false,
+        crate::routing::NetworkKind::Tcp,
+    );
+    assert_eq!(
+        router
+            .pick_route_with_default(same_ip_context)
+            .await
+            .expect("source-port-only route check")
+            .outbound_tag,
+        "default"
+    );
+
+    let registry = std::sync::Arc::new(crate::stats::StatsRegistry::new());
+    let online_stats = crate::stats::StatsSession::new(
+        std::sync::Arc::clone(&registry),
+        crate::stats::StatsPolicy {
+            user_online: true,
+            ..crate::stats::StatsPolicy::disabled()
+        },
+        None,
+        "peer-test".to_string(),
+        "get-peer".to_string(),
+        auth.email.clone(),
+        auth.level,
+        selected.source_ip,
+    );
+    let online_guard = online_stats
+        .begin_session()
+        .expect("online source tracking");
+    let online_map = registry
+        .get_online_map(&crate::stats::user_online("split-peer@example.test"))
+        .expect("user online map");
+    assert_eq!(online_map.count(), 1);
+    let mut online_ips = Vec::new();
+    online_map.for_each(|ip, _| {
+        online_ips.push(ip.to_string());
+        true
+    });
+    assert_eq!(online_ips, vec!["192.0.2.10"]);
+    drop(online_guard);
+    assert_eq!(online_map.count(), 0);
+    upload_first.close_session("peer-upload-first", "test_complete");
+}
+
+#[tokio::test(start_paused = true)]
+async fn packet_up_bridge_peer_wait_expires_without_get_attachment() {
+    let manager = XHttpPacketUpManager::for_test(std::time::Duration::from_secs(30), 8);
+    let mut upload = manager
+        .begin_upload_packet("abandoned-upload", Some(0), test_limits())
+        .expect("upload attachment");
+    let launch = manager
+        .append_upload_chunk(&mut upload, Bytes::from_static(b"x"))
+        .expect("upload chunk")
+        .expect("bridge launch");
+    let waiter = tokio::spawn(wait_for_download_peer(
+        launch.download_peer,
+        std::time::Duration::from_secs(5),
+    ));
+    tokio::task::yield_now().await;
+    tokio::time::advance(std::time::Duration::from_secs(5)).await;
+    assert!(waiter.await.unwrap().is_none());
+    manager.close_session_if_current(&launch.session_id, &launch.runtime, "test_abandoned_upload");
+    assert_eq!(manager.meta_session_count(), 0);
+}
+
+#[tokio::test]
+async fn packet_up_dispatch_uses_get_peer_for_route_and_online_tracking() {
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    const USER_ID: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    let payload = b"get-peer-route";
+    let get_peer = RouteSocketMeta {
+        source_ip: Some("192.0.2.10".parse().unwrap()),
+        source_port: 41001,
+        ..Default::default()
+    };
+    let upload_peer = RouteSocketMeta {
+        source_ip: Some("192.0.2.20".parse().unwrap()),
+        source_port: 42002,
+        ..Default::default()
+    };
+
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = target.local_addr().unwrap().port();
+    let (target_received_tx, target_received_rx) = tokio::sync::oneshot::channel();
+    let (release_target_tx, release_target_rx) = tokio::sync::oneshot::channel();
+    let target_task = tokio::spawn(async move {
+        let (mut socket, _) = target.accept().await.unwrap();
+        let mut received = Vec::new();
+        socket.read_to_end(&mut received).await.unwrap();
+        target_received_tx.send(received).unwrap();
+        release_target_rx.await.unwrap();
+        socket.write_all(b"route-response").await.unwrap();
+        socket.shutdown().await.unwrap();
+    });
+
+    let request = {
+        let mut request = vec![0];
+        request.extend_from_slice(&USER_ID);
+        request.extend_from_slice(&[0, 1]);
+        request.extend_from_slice(&target_port.to_be_bytes());
+        request.push(1);
+        request.extend_from_slice(&[127, 0, 0, 1]);
+        request.extend_from_slice(payload);
+        request
+    };
+    let manager = XHttpPacketUpManager::for_test(Duration::from_secs(30), 8);
+    let _get_attachment = manager
+        .bind_download_attachment_with_socket_meta("runtime-get-peer", get_peer.clone())
+        .expect("GET attachment");
+    let mut upload = manager
+        .begin_upload_packet("runtime-get-peer", Some(0), test_limits())
+        .expect("upload attachment");
+    let launch = manager
+        .append_upload_chunk(&mut upload, Bytes::from(request.clone()))
+        .expect("upload request")
+        .expect("bridge launch");
+    manager
+        .commit_upload_packet(&upload)
+        .expect("commit upload");
+    manager.finish_upload_packet("runtime-get-peer");
+    let selected_peer = wait_for_download_peer(launch.download_peer, Duration::from_secs(1))
+        .await
+        .expect("GET peer selected for logical session");
+    manager.close_session("runtime-get-peer", "test_upload_complete");
+
+    let xray_config: crate::config::XrayConfig = serde_json::from_str(
+        r#"{
+            "stats": {},
+            "policy": {
+                "levels": {"0": {
+                    "statsUserUplink": true,
+                    "statsUserDownlink": true,
+                    "statsUserOnline": true
+                }},
+                "system": {
+                    "statsInboundUplink": true,
+                    "statsInboundDownlink": true,
+                    "statsOutboundUplink": true,
+                    "statsOutboundDownlink": true
+                }
+            },
+            "outbounds": [
+                {"tag": "default", "protocol": "freedom"},
+                {"tag": "get-peer", "protocol": "freedom"}
+            ]
+        }"#,
+    )
+    .expect("stats config");
+    let registry = std::sync::Arc::new(crate::stats::StatsRegistry::new());
+    let stats_state = crate::stats::StatsState::from_xray_config_with_registry(
+        &xray_config,
+        std::sync::Arc::clone(&registry),
+        "peer-test".to_string(),
+    );
+    let route_config = crate::config::xray::raw::RoutingConfig {
+        rules: vec![crate::config::xray::raw::RoutingRuleObject {
+            rule_type: Some("field".to_string()),
+            outbound_tag: Some("get-peer".to_string()),
+            extra: std::collections::BTreeMap::from([
+                ("sourceIP".to_string(), serde_json::json!(["192.0.2.10/32"])),
+                ("sourcePort".to_string(), serde_json::json!("41001")),
+            ]),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let outbounds = crate::runtime::RuntimeOutboundManager::new();
+    for tag in ["default", "get-peer"] {
+        outbounds
+            .register_startup_outbound(&crate::config::xray::raw::OutboundObject {
+                tag: Some(tag.to_string()),
+                protocol: Some("freedom".to_string()),
+                extra: Default::default(),
+            })
+            .expect("register outbound");
+    }
+    let router = std::sync::Arc::new(
+        crate::routing::RuntimeRouter::new(
+            Some(&route_config),
+            outbounds,
+            std::sync::Arc::new(crate::dns::DnsEngine::with_mux_defaults()),
+            false,
+            None,
+        )
+        .expect("router"),
+    );
+    let get_peer_context = crate::routing::route_context_from_vless(
+        "peer-test",
+        &crate::vless::user_manager::VlessAuthenticatedClient {
+            id: uuid::Uuid::from_bytes(USER_ID),
+            email: Some("split-peer@example.test".to_string()),
+            flow: None,
+            level: Some(0),
+            testseed: crate::vless::UPSTREAM_DEFAULT_TESTSEED,
+            inbound_tag: "peer-test".to_string(),
+            reverse_tag: None,
+        },
+        &crate::vless::protocol::VlessDestination::Ip("198.51.100.20".parse().unwrap(), 443),
+        &[],
+        &selected_peer,
+        false,
+        crate::routing::NetworkKind::Tcp,
+    );
+    assert_eq!(
+        router
+            .pick_route_with_default(get_peer_context)
+            .await
+            .expect("GET peer route")
+            .outbound_tag,
+        "get-peer"
+    );
+    let upload_context = crate::routing::route_context_from_vless(
+        "peer-test",
+        &crate::vless::user_manager::VlessAuthenticatedClient {
+            id: uuid::Uuid::from_bytes(USER_ID),
+            email: Some("split-peer@example.test".to_string()),
+            flow: None,
+            level: Some(0),
+            testseed: crate::vless::UPSTREAM_DEFAULT_TESTSEED,
+            inbound_tag: "peer-test".to_string(),
+            reverse_tag: None,
+        },
+        &crate::vless::protocol::VlessDestination::Ip("198.51.100.20".parse().unwrap(), 443),
+        &[],
+        &upload_peer,
+        false,
+        crate::routing::NetworkKind::Tcp,
+    );
+    assert_eq!(
+        router
+            .pick_route_with_default(upload_context)
+            .await
+            .expect("upload peer route")
+            .outbound_tag,
+        "default"
+    );
+
+    let users = std::sync::Arc::new(crate::vless::VlessUserManager::new(
+        "peer-test",
+        vec![crate::vless::VlessClient {
+            id: uuid::Uuid::from_bytes(USER_ID),
+            email: Some("split-peer@example.test".to_string()),
+            flow: None,
+            level: Some(0),
+            testseed: crate::vless::UPSTREAM_DEFAULT_TESTSEED,
+            reverse_tag: None,
+        }],
+    ));
+    let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Bytes>::new()));
+    let captured_by_bridge = std::sync::Arc::clone(&captured);
+    let policy = crate::vless::VlessInboundPolicy::default();
+    let bridge = tokio::spawn(async move {
+        crate::transport::xhttp::bridge::run_packet_up_bridge_with_socket_meta_and_policy(
+            launch.reader,
+            move |chunk| {
+                captured_by_bridge.lock().unwrap().push(chunk);
+                Ok(())
+            },
+            "peer-test",
+            1,
+            "runtime-get-peer",
+            &users,
+            Some(&stats_state),
+            &selected_peer,
+            Some(&router),
+            &policy,
+        )
+        .await
+    });
+
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), target_received_rx)
+            .await
+            .expect("target did not receive the VLESS payload")
+            .unwrap(),
+        payload
+    );
+    let online_map = registry
+        .get_online_map(&crate::stats::user_online("split-peer@example.test"))
+        .expect("online map registered");
+    assert_eq!(online_map.count(), 1);
+    let mut active_ips = Vec::new();
+    online_map.for_each(|ip, _| {
+        active_ips.push(ip.to_string());
+        true
+    });
+    assert_eq!(active_ips, vec!["192.0.2.10"]);
+    release_target_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), bridge)
+        .await
+        .expect("VLESS bridge did not complete")
+        .unwrap()
+        .expect("VLESS bridge completed");
+    tokio::time::timeout(Duration::from_secs(3), target_task)
+        .await
+        .expect("target worker did not complete")
+        .unwrap();
+    assert_eq!(online_map.count(), 0);
+
+    let uplink = registry
+        .get(&crate::stats::outbound_traffic_uplink("get-peer"), false)
+        .unwrap();
+    let downlink = registry
+        .get(&crate::stats::outbound_traffic_downlink("get-peer"), false)
+        .unwrap();
+    assert!(uplink > 0);
+    assert!(downlink > 0);
+    assert_eq!(
+        registry.get(&crate::stats::outbound_traffic_uplink("default"), false),
+        Ok(0)
+    );
+    let response: Vec<u8> = captured
+        .lock()
+        .unwrap()
+        .iter()
+        .flat_map(|chunk| chunk.iter().copied())
+        .collect();
+    assert!(response.ends_with(b"route-response"));
+    assert_eq!(
+        request.len() as i64,
+        registry
+            .get(&crate::stats::inbound_traffic_uplink("peer-test"), false)
+            .unwrap()
+    );
+}
+
 #[test]
 fn first_packet_creates_session_second_reuses() {
     let manager = XHttpPacketUpManager::for_test(std::time::Duration::from_secs(30), 8);

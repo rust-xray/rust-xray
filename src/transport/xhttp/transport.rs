@@ -15,11 +15,11 @@ use crate::config::XHttpSettings;
 use crate::routing::{RouteSocketMeta, RuntimeRouter};
 use crate::stats::StatsState;
 use crate::tls::PrefixedStream;
-use crate::vless::VlessUserManager;
+use crate::vless::{VlessInboundPolicy, VlessUserManager};
 
 use super::bridge::{
-    h2_send_chunk, run_h2_stream_one_bridge_with_socket_meta,
-    run_http1_stream_one_bridge_with_socket_meta, write_http1_chunked_chunk,
+    h2_send_chunk, run_h2_stream_one_bridge_with_socket_meta_and_policy,
+    run_http1_stream_one_bridge_with_socket_meta_and_policy, write_http1_chunked_chunk,
 };
 use super::diagnostics::{
     build_request_shape, classify_request_leg, h2_content_length, h2_header_names,
@@ -55,6 +55,7 @@ struct XHttpInboundMeta {
     stats_state: Option<StatsState>,
     socket_meta: RouteSocketMeta,
     router: Option<Arc<RuntimeRouter>>,
+    vless_policy: VlessInboundPolicy,
 }
 
 const MAX_HTTP_HEADER_SIZE: usize = 16 * 1024;
@@ -1175,9 +1176,12 @@ async fn handle_packet_up_h2_download(
     mut respond: h2::server::SendResponse<Bytes>,
     inbound_tag: &str,
     conn_id: u64,
+    meta: XHttpInboundMeta,
 ) -> io::Result<()> {
     let manager = shared_packet_up_manager();
-    let download = match manager.bind_download_attachment(&session_id) {
+    let download = match manager
+        .bind_download_attachment_with_socket_meta(&session_id, meta.socket_meta.clone())
+    {
         Ok(download) => download,
         Err(err) => {
             warn!(
@@ -1287,8 +1291,8 @@ async fn handle_packet_up_h2_upload(
                             meta.stats_state.clone(),
                             inbound_tag.to_string(),
                             conn_id,
-                            meta.socket_meta.clone(),
                             meta.router.clone(),
+                            meta.vless_policy.clone(),
                         );
                     }
                     Ok(None) => {}
@@ -1342,8 +1346,8 @@ async fn handle_packet_up_h2_upload(
             meta.stats_state.clone(),
             inbound_tag.to_string(),
             conn_id,
-            meta.socket_meta.clone(),
             meta.router.clone(),
+            meta.vless_policy.clone(),
         );
     }
 
@@ -1474,7 +1478,7 @@ async fn handle_xhttp_h2_packet_up(
             body_hint = %body_hint,
             "xhttp packet-up request received"
         );
-        return handle_packet_up_h2_download(session_id, respond, inbound_tag, conn_id).await;
+        return handle_packet_up_h2_download(session_id, respond, inbound_tag, conn_id, meta).await;
     }
 
     send_h2_empty_response(respond, StatusCode::METHOD_NOT_ALLOWED).await
@@ -1485,9 +1489,12 @@ async fn handle_stream_up_h2_download(
     mut respond: h2::server::SendResponse<Bytes>,
     inbound_tag: &str,
     conn_id: u64,
+    meta: XHttpInboundMeta,
 ) -> io::Result<()> {
     let manager = shared_stream_up_manager();
-    let download = match manager.bind_download_attachment(&session_id) {
+    let download = match manager
+        .bind_download_attachment_with_socket_meta(&session_id, meta.socket_meta.clone())
+    {
         Ok(download) => download,
         Err(err) => {
             warn!(
@@ -1623,8 +1630,8 @@ async fn handle_stream_up_h2_upload(
             meta.stats_state.clone(),
             inbound_tag.to_string(),
             conn_id,
-            meta.socket_meta.clone(),
             meta.router.clone(),
+            meta.vless_policy.clone(),
         );
     }
 
@@ -1770,7 +1777,7 @@ async fn handle_xhttp_h2_stream_up(
             body_hint = %body_hint,
             "xhttp stream-up download request received"
         );
-        return handle_stream_up_h2_download(session_id, respond, inbound_tag, conn_id).await;
+        return handle_stream_up_h2_download(session_id, respond, inbound_tag, conn_id, meta).await;
     }
 
     send_h2_empty_response(respond, StatusCode::METHOD_NOT_ALLOWED).await
@@ -1781,9 +1788,12 @@ async fn handle_packet_up_http1_download<S: AsyncWrite + Unpin>(
     session_id: String,
     inbound_tag: &str,
     conn_id: u64,
+    meta: XHttpInboundMeta,
 ) -> io::Result<()> {
     let manager = shared_packet_up_manager();
-    let download = match manager.bind_download_attachment(&session_id) {
+    let download = match manager
+        .bind_download_attachment_with_socket_meta(&session_id, meta.socket_meta.clone())
+    {
         Ok(download) => download,
         Err(err) => {
             warn!(
@@ -2099,8 +2109,8 @@ async fn handle_packet_up_http1_upload<S: AsyncRead + AsyncWrite + Unpin>(
             meta.stats_state.clone(),
             inbound_tag.to_string(),
             conn_id,
-            meta.socket_meta.clone(),
             meta.router.clone(),
+            meta.vless_policy.clone(),
         );
     }
 
@@ -2134,9 +2144,12 @@ async fn handle_stream_up_http1_download<S: AsyncWrite + Unpin>(
     session_id: String,
     inbound_tag: &str,
     conn_id: u64,
+    meta: XHttpInboundMeta,
 ) -> io::Result<()> {
     let manager = shared_stream_up_manager();
-    let download = match manager.bind_download_attachment(&session_id) {
+    let download = match manager
+        .bind_download_attachment_with_socket_meta(&session_id, meta.socket_meta.clone())
+    {
         Ok(download) => download,
         Err(err) => {
             warn!(
@@ -2263,8 +2276,8 @@ async fn handle_stream_up_http1_upload<S: AsyncRead + AsyncWrite + Unpin>(
             meta.stats_state.clone(),
             inbound_tag.to_string(),
             conn_id,
-            meta.socket_meta.clone(),
             meta.router.clone(),
+            meta.vless_policy.clone(),
         );
     }
 
@@ -2391,8 +2404,14 @@ where
                 Ok(session_id) => session_id,
                 Err(_) => return write_status(&mut stream, "400 Bad Request").await,
             };
-        return handle_stream_up_http1_download(&mut stream, session_id, inbound_tag, conn_id)
-            .await;
+        return handle_stream_up_http1_download(
+            &mut stream,
+            session_id,
+            inbound_tag,
+            conn_id,
+            meta,
+        )
+        .await;
     }
 
     write_status(&mut stream, "405 Method Not Allowed").await
@@ -2466,8 +2485,14 @@ where
                 Ok(session_id) => session_id,
                 Err(_) => return write_status(&mut stream, "400 Bad Request").await,
             };
-        return handle_packet_up_http1_download(&mut stream, session_id, inbound_tag, conn_id)
-            .await;
+        return handle_packet_up_http1_download(
+            &mut stream,
+            session_id,
+            inbound_tag,
+            conn_id,
+            meta,
+        )
+        .await;
     }
 
     write_status(&mut stream, "405 Method Not Allowed").await
@@ -2506,12 +2531,44 @@ where
 }
 
 pub async fn serve_xhttp_stream_one_with_socket_meta<S>(
+    stream: S,
+    settings: &XHttpSettings,
+    users: Arc<VlessUserManager>,
+    stats_state: Option<&StatsState>,
+    socket_meta: RouteSocketMeta,
+    router: Option<Arc<RuntimeRouter>>,
+) -> std::io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let policy = stats_state
+        .and_then(|state| {
+            state
+                .policy_config
+                .as_deref()
+                .map(VlessInboundPolicy::from_policy_config_level_zero)
+        })
+        .unwrap_or_default();
+    serve_xhttp_stream_one_with_socket_meta_and_policy(
+        stream,
+        settings,
+        users,
+        stats_state,
+        socket_meta,
+        router,
+        policy,
+    )
+    .await
+}
+
+pub async fn serve_xhttp_stream_one_with_socket_meta_and_policy<S>(
     mut stream: S,
     settings: &XHttpSettings,
     users: Arc<VlessUserManager>,
     stats_state: Option<&StatsState>,
     socket_meta: RouteSocketMeta,
     router: Option<Arc<RuntimeRouter>>,
+    vless_policy: VlessInboundPolicy,
 ) -> std::io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -2539,6 +2596,7 @@ where
         stats_state: stats_state.cloned(),
         socket_meta,
         router,
+        vless_policy,
     };
     let prefixed = PrefixedStream::new(stream, preface.clone());
     if preface.as_slice() == HTTP2_PREFACE {
@@ -2763,7 +2821,7 @@ where
     }
 
     let content_length = request_content_length(&head)?;
-    run_http1_stream_one_bridge_with_socket_meta(
+    run_http1_stream_one_bridge_with_socket_meta_and_policy(
         stream,
         Bytes::from(prebuffer),
         content_length,
@@ -2774,6 +2832,7 @@ where
         meta.stats_state.as_ref(),
         &meta.socket_meta,
         meta.router.as_ref(),
+        &meta.vless_policy,
     )
     .await
 }
@@ -3082,7 +3141,7 @@ async fn handle_xhttp_h2_request(
         return Ok(());
     }
 
-    run_h2_stream_one_bridge_with_socket_meta(
+    run_h2_stream_one_bridge_with_socket_meta_and_policy(
         request.into_body(),
         respond,
         inbound_tag,
@@ -3092,6 +3151,7 @@ async fn handle_xhttp_h2_request(
         meta.stats_state.as_ref(),
         &meta.socket_meta,
         meta.router.as_ref(),
+        &meta.vless_policy,
     )
     .await
 }

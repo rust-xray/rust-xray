@@ -90,13 +90,14 @@ where
     );
 
     let settings = config.to_settings();
-    let result = serve_xhttp_stream_one_with_socket_meta(
+    let result = transport::serve_xhttp_stream_one_with_socket_meta_and_policy(
         stream,
         &settings,
         Arc::clone(&users),
         handler.stats().as_deref(),
         handler.socket_meta().clone(),
         handler.router().cloned(),
+        handler.auth_context().vless_policy(),
     )
     .await;
 

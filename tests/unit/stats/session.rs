@@ -535,6 +535,36 @@ async fn outbound_system_counter_keeps_partial_bytes_from_failed_write() {
     );
 }
 
+#[tokio::test]
+async fn inbound_transport_counter_keeps_partial_bytes_from_failed_write() {
+    let registry = Arc::new(StatsRegistry::new());
+    let session = StatsSession::new(
+        Arc::clone(&registry),
+        StatsPolicy {
+            inbound_downlink: true,
+            ..StatsPolicy::disabled()
+        },
+        None,
+        "logical-in".to_string(),
+        String::new(),
+        None,
+        None,
+        None,
+    );
+    let mut writer = StatsIo::new(
+        PartialThenFailWriter {
+            wrote_prefix: false,
+        },
+        Some(session),
+        StatsIoKind::InboundTransport,
+    );
+    assert!(writer.write_all(b"abcdef").await.is_err());
+    assert_eq!(
+        registry.get("inbound>>>logical-in>>>traffic>>>downlink", false),
+        Ok(2)
+    );
+}
+
 struct BytesThenFailReader {
     failed: bool,
 }
