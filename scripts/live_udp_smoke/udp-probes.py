@@ -134,7 +134,12 @@ def stun_binding_request() -> bytes:
 
 
 def probe_echo(
-    proxy_port: int, host: str, port: int, rounds: int = 3, payload_offset: int = 0
+    proxy_port: int,
+    host: str,
+    port: int,
+    rounds: int = 3,
+    payload_offset: int = 0,
+    hold_seconds: float = 0,
 ) -> None:
     control = socket.create_connection(("127.0.0.1", proxy_port), timeout=15.0)
     control.settimeout(15.0)
@@ -190,6 +195,8 @@ def probe_echo(
                     f"echo datagram round={idx} bytes={size} "
                     f"sha256={hashlib.sha256(response).hexdigest()} boundary=exact"
                 )
+            if hold_seconds > 0:
+                time.sleep(hold_seconds)
         finally:
             udp.close()
     finally:
@@ -314,8 +321,9 @@ def main() -> int:
         host = sys.argv[3]
         dport = int(sys.argv[4])
         rounds = int(sys.argv[5]) if len(sys.argv) > 5 else 3
-        probe_echo(port, host, dport, rounds)
-        print(f"echo ok rounds={rounds}")
+        hold_seconds = int(sys.argv[6]) / 1000 if len(sys.argv) > 6 else 0
+        probe_echo(port, host, dport, rounds, hold_seconds=hold_seconds)
+        print(f"echo ok rounds={rounds} hold_ms={int(hold_seconds * 1000)}")
         return 0
     if mode == "echo-multiple":
         host = sys.argv[3]

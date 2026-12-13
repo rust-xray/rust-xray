@@ -739,7 +739,9 @@ where
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "x25519"))?,
     );
     let united = *compose_united_key(&pfs, &parts.nfs_key).as_bytes();
-    let mut xor = XorTrafficReader::new_client_download_with_skip(&united, server_random, 16);
+    // The 16-byte server prewrite was removed above; XOR begins at the
+    // first encrypted traffic-frame byte, as in upstream's raw stream wrapper.
+    let mut xor = XorTrafficReader::new_client_download_with_skip(&united, server_random, 0);
     apply_xor_read_for_test(&mut xor, &mut frame);
     if frame.len() < 5 {
         return Err(io::Error::new(

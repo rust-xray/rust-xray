@@ -1,6 +1,6 @@
 # VLESS-4F Forward VLESS Closure Record
 
-## Latest closure status — VLESS-4F.4E (2026-12-13)
+## Latest closure status — VLESS-4F.5C (2026-12-13)
 
 - VLESS-4F.0 through VLESS-4F.2: **READY**.
 - VLESS-4F.3A, VLESS-4F.3B, VLESS-4F.3C.1–3, VLESS-4F.3C overall, and
@@ -37,8 +37,10 @@
 - VLESS-4F.4D overall: **READY** for the scoped accepted REALITY/shared
   transport closure.
 - VLESS-4F.4E and VLESS-4F.4 overall: **READY** for the documented supported
-  integration scope. VLESS-4F.5 and 4F.6 remain pending; VLESS-4F overall is
-  **NOT_READY**.
+  integration scope.
+- VLESS-4F.5A, 5B, and 5C: **READY** for their recorded scoped matrices.
+  VLESS-4F.5 overall remains **NOT_READY** pending 5D and 5E; VLESS-4F overall
+  remains **NOT_READY** pending 5D, 5E, and 4F.6.
 
 ## Status
 
@@ -52,7 +54,9 @@
 - VLESS-4F.4D.3 and 4D overall: **READY**, scoped as recorded in the 4D.3
   section below.
 - VLESS-4F.4E and VLESS-4F.4 overall: **READY**, scoped as recorded in 4E
-  below. VLESS-4F.5, 4F.6, and overall VLESS-4F remain **NOT_READY**.
+  below.
+- VLESS-4F.5A, 5B, and 5C: **READY**; 5D and 5E remain pending. VLESS-4F.5
+  and overall VLESS-4F remain **NOT_READY**; 4F.6 also remains pending.
 
 ## Historical VLESS-4F.0/4F.1 repository state
 
@@ -4548,3 +4552,194 @@ Generic Mux UDP, XUDP, Vision+XUDP, and same-parent mixed TCP+Generic UDP.
 No live 0RTT conclusion follows from this list. VLESS-4F.5C can safely begin as
 the separately scoped 0RTT stage. VLESS-4F.5 overall remains NOT_READY pending
 5C, 5D, and 5E; VLESS-4F overall remains NOT_READY.
+
+## VLESS-4F.5C — Actual resumed VLESS Encryption 0RTT matrix
+
+**Status: READY for the scoped resumed VLESS Encryption 0RTT matrix.** This
+section records actual ticket-based Encryption 0RTT on a new accepted REALITY
+connection. It does not treat REALITY TLS resumption, fresh Encryption 1RTT,
+or a retry after a rejected ticket as resumed success. VLESS-4F.5 and VLESS-4F
+remain NOT_READY pending their later stages.
+
+### Pinned behavior and applicability
+
+The reference is Xray-core 26.9.9 commit
+`52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120`, especially
+[`proxy/vless/encryption/client.go`](https://github.com/XTLS/Xray-core/blob/52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120/proxy/vless/encryption/client.go),
+[`server.go`](https://github.com/XTLS/Xray-core/blob/52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120/proxy/vless/encryption/server.go),
+and the pinned [VLESS inbound dispatcher](https://github.com/XTLS/Xray-core/blob/52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120/proxy/vless/inbound/inbound.go).
+The client uses a fresh 1RTT handshake when its process-local
+`ClientInstance` has no unexpired ticket. After 1RTT it retains the opaque
+ticket and PFS key in that instance. A later outbound handshake on a new
+transport presents the ticket with a fresh NFS exchange. The server stores PFS
+state in memory for the configured lifetime; successful 0RTT does not issue a
+replacement ticket. The same ticket can be resumed again with a different NFS
+exchange, while an exact duplicate ticket+NFS replay is rejected. Unknown or
+expired presented tickets fail the Encryption handshake; the pinned client
+does not transparently retry that rejected connection as fresh 1RTT. A server
+restart loses the in-memory ticket state. Native, xorpub, and random all use
+the same resume branch; random additionally wraps application records.
+
+After accepted resumption, Rust passes the decrypted CommonConn to the shared
+VLESS authentication/command dispatcher. Thus Vision and the forward command
+remain independently validated. Vision TCP and Vision Mux XUDP are applicable;
+Vision native UDP and Vision Mux TCP children remain source-backed rejects.
+REALITY TLS session resumption is not implemented and was not part of this
+stage.
+
+### Frozen candidate matrix and classifications
+
+Before live execution, C01-N was `REQUIRED_SUPPORTED` based on the historical
+native TCP resume run. Every other candidate was `IMPLEMENTED_UNVERIFIED`:
+implementation and deterministic coverage existed, but its applicable
+appearance/path combination had no current-stage actual-resume result yet.
+All 24 cases completed using the pinned stock client and the same tested Rust
+release. Final `REQUIRED_SUPPORTED` classifications below mean only the
+documented forward 0RTT case, not complete Xray parity.
+
+| Data path | native | xorpub | random |
+| --- | --- | --- | --- |
+| Ordinary TCP | REQUIRED_SUPPORTED; official-client 0RTT LIVE PASS | REQUIRED_SUPPORTED; official-client 0RTT LIVE PASS | REQUIRED_SUPPORTED; official-client 0RTT LIVE PASS |
+| Vision TCP | REQUIRED_SUPPORTED; official-client 0RTT LIVE PASS | REQUIRED_SUPPORTED; official-client 0RTT LIVE PASS | REQUIRED_SUPPORTED; official-client 0RTT LIVE PASS |
+| Native UDP | REQUIRED_SUPPORTED; official-client 0RTT LIVE PASS | REQUIRED_SUPPORTED; official-client 0RTT LIVE PASS | REQUIRED_SUPPORTED; official-client 0RTT LIVE PASS |
+| Mux TCP | REQUIRED_SUPPORTED; official-client 0RTT LIVE PASS | REQUIRED_SUPPORTED; official-client 0RTT LIVE PASS | REQUIRED_SUPPORTED; official-client 0RTT LIVE PASS |
+| Generic Mux UDP | REQUIRED_SUPPORTED; official-client 0RTT LIVE PASS | REQUIRED_SUPPORTED; official-client 0RTT LIVE PASS | REQUIRED_SUPPORTED; official-client 0RTT LIVE PASS |
+| XUDP | REQUIRED_SUPPORTED; official-client 0RTT LIVE PASS | REQUIRED_SUPPORTED; official-client 0RTT LIVE PASS | REQUIRED_SUPPORTED; official-client 0RTT LIVE PASS |
+| Vision plus XUDP | REQUIRED_SUPPORTED; official-client 0RTT LIVE PASS | REQUIRED_SUPPORTED; official-client 0RTT LIVE PASS | REQUIRED_SUPPORTED; official-client 0RTT LIVE PASS |
+| Mixed Mux TCP and Generic UDP | REQUIRED_SUPPORTED; official-client 0RTT LIVE PASS | REQUIRED_SUPPORTED; official-client 0RTT LIVE PASS | REQUIRED_SUPPORTED; official-client 0RTT LIVE PASS |
+
+| Case | Initial classification | Final classification | Evidence category |
+| --- | --- | --- | --- |
+| C01-N | REQUIRED_SUPPORTED | REQUIRED_SUPPORTED | Official-client live 0RTT PASS |
+| C01-X | IMPLEMENTED_UNVERIFIED | REQUIRED_SUPPORTED | Official-client live 0RTT PASS |
+| C01-R | IMPLEMENTED_UNVERIFIED | REQUIRED_SUPPORTED | Official-client live 0RTT PASS |
+| C02-N | IMPLEMENTED_UNVERIFIED | REQUIRED_SUPPORTED | Official-client live 0RTT PASS |
+| C02-X | IMPLEMENTED_UNVERIFIED | REQUIRED_SUPPORTED | Official-client live 0RTT PASS |
+| C02-R | IMPLEMENTED_UNVERIFIED | REQUIRED_SUPPORTED | Official-client live 0RTT PASS |
+| C03-N | IMPLEMENTED_UNVERIFIED | REQUIRED_SUPPORTED | Official-client live 0RTT PASS |
+| C03-X | IMPLEMENTED_UNVERIFIED | REQUIRED_SUPPORTED | Official-client live 0RTT PASS |
+| C03-R | IMPLEMENTED_UNVERIFIED | REQUIRED_SUPPORTED | Official-client live 0RTT PASS |
+| C04-N | IMPLEMENTED_UNVERIFIED | REQUIRED_SUPPORTED | Official-client live 0RTT PASS |
+| C04-X | IMPLEMENTED_UNVERIFIED | REQUIRED_SUPPORTED | Official-client live 0RTT PASS |
+| C04-R | IMPLEMENTED_UNVERIFIED | REQUIRED_SUPPORTED | Official-client live 0RTT PASS |
+| C05-N | IMPLEMENTED_UNVERIFIED | REQUIRED_SUPPORTED | Official-client live 0RTT PASS |
+| C05-X | IMPLEMENTED_UNVERIFIED | REQUIRED_SUPPORTED | Official-client live 0RTT PASS |
+| C05-R | IMPLEMENTED_UNVERIFIED | REQUIRED_SUPPORTED | Official-client live 0RTT PASS |
+| C06-N | IMPLEMENTED_UNVERIFIED | REQUIRED_SUPPORTED | Official-client live 0RTT PASS |
+| C06-X | IMPLEMENTED_UNVERIFIED | REQUIRED_SUPPORTED | Official-client live 0RTT PASS |
+| C06-R | IMPLEMENTED_UNVERIFIED | REQUIRED_SUPPORTED | Official-client live 0RTT PASS |
+| C07-N | IMPLEMENTED_UNVERIFIED | REQUIRED_SUPPORTED | Official-client live 0RTT PASS |
+| C07-X | IMPLEMENTED_UNVERIFIED | REQUIRED_SUPPORTED | Official-client live 0RTT PASS |
+| C07-R | IMPLEMENTED_UNVERIFIED | REQUIRED_SUPPORTED | Official-client live 0RTT PASS |
+| C08-N | IMPLEMENTED_UNVERIFIED | REQUIRED_SUPPORTED | Official-client live 0RTT PASS |
+| C08-X | IMPLEMENTED_UNVERIFIED | REQUIRED_SUPPORTED | Official-client live 0RTT PASS |
+| C08-R | IMPLEMENTED_UNVERIFIED | REQUIRED_SUPPORTED | Official-client live 0RTT PASS |
+
+### Detailed resumed-connection evidence
+
+Each live case used the same unmodified Xray 26.9.9 client process for initial
+ticket creation and the subsequent new connection. Rust logs show two distinct
+accepted REALITY connection IDs (`2` for initial Encryption 1RTT and `3` for
+the resumed connection), exactly one 1RTT marker, and exactly one server
+`VLESS encryption 0-RTT resume accepted` marker. Mux cases additionally show
+distinct parent IDs. The runner compares exact body bytes or exact UDP
+datagrams; HTTP status alone is not accepted. The exact TCP body is 65,536
+bytes, SHA-256
+`0bca3b5b2577c1341e7c61a10d9b664333ab04ed8976c8b594a75353dc2fb0ef`.
+Native UDP and XUDP payload sizes are 1, 17, 255, and 1,024 bytes.
+
+| Case | Appearance | Initial handshake | New connection | Actual resume | Flow | Command | Payload | Route/accounting | Lifecycle | Result and artifacts |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| C01-N | native | Fresh 1RTT Tcp; ticket cached in same client PID | REALITY conn_id 3, distinct from conn_id 2 | Server accepted 0RTT | empty | Tcp; encrypted raw relay | Exact 65,536-byte request and response | matrix-freedom and user counters positive; matrix-blackhole 0/0 | client/server/probe 0; target and REALITY target 143; relay complete | PASS; `/private/tmp/vless4f5c-c01-native-r1` |
+| C01-X | xorpub | Fresh 1RTT Tcp; ticket cached in same client PID | REALITY conn_id 3 | Server accepted 0RTT | empty | Tcp; encrypted raw relay | Exact 65,536-byte request and response | Same selected/user counters; Blackhole 0/0 | Same clean relay and exits | PASS; `/private/tmp/vless4f5c-c01-xorpub-r1` |
+| C01-R | random | Fresh 1RTT Tcp; ticket cached in same client PID | REALITY conn_id 3 | Server accepted 0RTT | empty | Tcp; random wrapper and encrypted raw relay | Exact 65,536-byte request and response | Same selected/user counters; Blackhole 0/0 | Same clean relay and exits | PASS; `/private/tmp/vless4f5c-c01-random-fixed` |
+| C02-N | native | Fresh 1RTT Vision Tcp; ticket cached in same client PID | REALITY conn_id 3 | Server accepted 0RTT | xtls-rprx-vision | Tcp; encrypted Vision relay | Exact 65,536-byte response | matrix-freedom/user positive; Blackhole 0/0 | client/server 0; targets 143; relay complete | PASS; `/private/tmp/vless4f5c-c02-native` |
+| C02-X | xorpub | Fresh 1RTT Vision Tcp; ticket cached in same client PID | REALITY conn_id 3 | Server accepted 0RTT | xtls-rprx-vision | Tcp; encrypted Vision relay | Exact 65,536-byte response | Same selected/user counters; Blackhole 0/0 | Same clean relay and exits | PASS; `/private/tmp/vless4f5c-c02-xorpub` |
+| C02-R | random | Fresh 1RTT Vision Tcp; ticket cached in same client PID | REALITY conn_id 3 | Server accepted 0RTT | xtls-rprx-vision | Tcp; random wrapper plus encrypted Vision relay | Exact 65,536-byte response | Same selected/user counters; Blackhole 0/0 | Same clean relay and exits | PASS; `/private/tmp/vless4f5c-c02-random` |
+| C03-N | native | Fresh 1RTT TCP seed; ticket cached in same client PID | REALITY conn_id 3 | Server accepted 0RTT | empty | Udp; native VLESS UDP, no Mux | Four exact datagrams, 1/17/255/1,024 bytes | matrix-freedom/user positive; Blackhole 0/0 | UDP relay completed; client/server/probe 0; target exits 143 | PASS; `/private/tmp/vless4f5c-c03-native-rerun`; IPv6 `[::1]` representative `/private/tmp/vless4f5c-c03-native-ipv6` |
+| C03-X | xorpub | Fresh 1RTT TCP seed; ticket cached in same client PID | REALITY conn_id 3 | Server accepted 0RTT | empty | Udp; cone rewrite disabled only for this client | Same exact datagrams and boundaries | Same selected/user counters; Blackhole 0/0 | Association completed and sockets released; exits 0/143 | PASS; `/private/tmp/vless4f5c-c03-xorpub` |
+| C03-R | random | Fresh 1RTT TCP seed; ticket cached in same client PID | REALITY conn_id 3 | Server accepted 0RTT | empty | Udp; cone rewrite disabled only for this client | Same exact datagrams and boundaries | Same selected/user counters; Blackhole 0/0 | Association completed and sockets released; exits 0/143 | PASS; `/private/tmp/vless4f5c-c03-random` |
+| C04-N | native | Fresh 1RTT Mux parent with two held TCP children | New REALITY conn_id 3 and distinct resumed Mux parent | Server accepted 0RTT on resumed parent | empty | Mux; two concurrent TCP children | Both 65,536-byte bodies exact; distinct child IDs | matrix-freedom/user positive; Blackhole 0/0 | Children/parents complete independently; client/server 0; targets 143 | PASS; `/private/tmp/vless4f5c-c04-native-final` |
+| C04-X | xorpub | Same fresh Mux parent setup | Distinct REALITY connection and resumed parent | Server accepted 0RTT | empty | Mux; two concurrent TCP children | Both bodies exact; child identities distinct | Same selected/user counters; Blackhole 0/0 | Parent cleanup; client/server 0; targets 143 | PASS; `/private/tmp/vless4f5c-c04-xorpub` |
+| C04-R | random | Same fresh Mux parent setup | Distinct REALITY connection and resumed parent | Server accepted 0RTT | empty | Mux; two concurrent TCP children | Both bodies exact; child identities distinct | Same selected/user counters; Blackhole 0/0 | Parent cleanup; client/server 0; targets 143 | PASS; `/private/tmp/vless4f5c-c04-random` |
+| C05-N | native | Fresh Mux parent with two held TCP children | New REALITY conn_id 3 and resumed parent | Server accepted 0RTT | empty | Mux; two Generic UDP children, no GlobalID | Four exact datagrams per child, 1/17/255/1,024 bytes | matrix-freedom/user positive; Blackhole 0/0 | Independent child completion; parent cleanup; client/server 0 | PASS; `/private/tmp/vless4f5c-c05-native` |
+| C05-X | xorpub | Same fresh Mux parent setup | Distinct resumed parent on conn_id 3 | Server accepted 0RTT | empty | Mux; two Generic UDP children, no GlobalID | Same exact datagrams/boundaries | Same selected/user counters; Blackhole 0/0 | Parent cleanup; client/server 0; target 143 | PASS; `/private/tmp/vless4f5c-c05-xorpub` |
+| C05-R | random | Same fresh Mux parent setup | Distinct resumed parent on conn_id 3 | Server accepted 0RTT | empty | Mux; two Generic UDP children, no GlobalID | Same exact datagrams/boundaries | Same selected/user counters; Blackhole 0/0 | Parent cleanup; client/server 0; target 143 | PASS; `/private/tmp/vless4f5c-c05-random` |
+| C06-N | native | Fresh XUDP Mux parent with two held XUDP associations | New REALITY conn_id 3 and distinct resumed Mux parent | Server accepted 0RTT | empty | Mux; two XUDP children with GlobalIDs | Four exact datagrams per resumed association | matrix-freedom/user positive; Blackhole 0/0 | Four detached associations expired after grace; client/server 0; targets 143 | PASS; `/private/tmp/vless4f5c-c06-native-rerun` |
+| C06-X | xorpub | Same fresh XUDP parent setup | Distinct resumed parent on conn_id 3 | Server accepted 0RTT | empty | Mux; two XUDP children with GlobalIDs | Same exact variable datagrams | Same selected/user counters; Blackhole 0/0 | Four associations expired; clean exits | PASS; `/private/tmp/vless4f5c-c06-xorpub` |
+| C06-R | random | Same fresh XUDP parent setup | Distinct resumed parent on conn_id 3 | Server accepted 0RTT | empty | Mux; two XUDP children with GlobalIDs | Same exact variable datagrams | Same selected/user counters; Blackhole 0/0 | Four associations expired; clean exits | PASS; `/private/tmp/vless4f5c-c06-random` |
+| C07-N | native | Fresh Vision+XUDP 1RTT Mux parent with two held XUDP associations | New REALITY conn_id 3 and distinct resumed parent | Server accepted 0RTT | xtls-rprx-vision | Mux; Vision+XUDP children with GlobalIDs | Four exact datagrams per resumed association | matrix-freedom/user positive; Blackhole 0/0 | Four associations expired; client/server 0; targets 143 | PASS; `/private/tmp/vless4f5c-c07-native` |
+| C07-X | xorpub | Same fresh Vision+XUDP parent setup | Distinct resumed parent on conn_id 3 | Server accepted 0RTT | xtls-rprx-vision | Mux; Vision+XUDP children with GlobalIDs | Same exact variable datagrams | Same selected/user counters; Blackhole 0/0 | Four associations expired; client/server 0; targets 143 | PASS; `/private/tmp/vless4f5c-c07-xorpub-rerun` |
+| C07-R | random | Same fresh Vision+XUDP parent setup | Distinct resumed parent on conn_id 3 | Server accepted 0RTT | xtls-rprx-vision | Mux; Vision+XUDP children with GlobalIDs | Same exact variable datagrams | Same selected/user counters; Blackhole 0/0 | Four associations expired; client/server 0; targets 143 | PASS; `/private/tmp/vless4f5c-c07-random` |
+| C08-N | native | Fresh Mux parent with two held TCP children | New REALITY conn_id 3 and distinct resumed parent | Server accepted 0RTT | empty | Mux; concurrent TCP and Generic UDP children | TCP body exact; four exact UDP datagrams | matrix-freedom/user positive; Blackhole 0/0 | Independent children/parent complete; client/server 0; targets 143 | PASS; `/private/tmp/vless4f5c-c08-native` |
+| C08-X | xorpub | Same fresh Mux parent setup | Distinct resumed parent on conn_id 3 | Server accepted 0RTT | empty | Mux; concurrent TCP and Generic UDP children | TCP body exact; four exact UDP datagrams, no GlobalID | Same selected/user counters; Blackhole 0/0 | Child and parent cleanup; client/server 0; targets 143 | PASS; `/private/tmp/vless4f5c-c08-xorpub` |
+| C08-R | random | Same fresh Mux parent setup | Distinct resumed parent on conn_id 3 | Server accepted 0RTT | empty | Mux; concurrent TCP and Generic UDP children | TCP body exact; four exact UDP datagrams, no GlobalID | Same selected/user counters; Blackhole 0/0 | Child and parent cleanup; client/server 0; targets 143 | PASS; `/private/tmp/vless4f5c-c08-random` |
+
+All fresh and resumed cases used selected Freedom `matrix-freedom`; its
+uplink/downlink counters and authenticated user counters increased. The
+configured default `matrix-blackhole` remained 0/0. Stats were queried before
+the server was stopped. For C03, the scoped `XRAY_CONE_DISABLED=true` setting
+was applied only to the native-UDP client. Generic Mux UDP rows explicitly had
+no XUDP GlobalID markers. XUDP rows used two child IDs per parent, GlobalID
+markers, and exact datagram boundaries; each case observed the four detached
+associations expire through the runtime grace/sweep lifecycle. The native-mode
+IPv6 C03 case also passed with a new accepted resumed connection and exact
+datagrams to `[::1]`.
+
+### Session state, negative boundaries, and defect correction
+
+| Scenario | Pinned expectation / boundary | Evidence and result |
+| --- | --- | --- |
+| Fresh session and ticket | 1RTT issues a ticket only when lifetime permits; the official client retains the opaque ticket/PFS state in its live process | Every live row has an initial 1RTT marker and the same official-client PID later sends a new connection accepted on the 0RTT branch; ticket bytes were neither printed nor stored in the ledger |
+| Ticket lifetime | Client local expiry selects fresh 1RTT before dialing; server cache expiry rejects equality and later times | `zero_rtt_security::expiry_boundary_strict_less_than`, `minute_bucket_prunes_before_per_entry_expiry`, and `expired_sessions_do_not_leave_an_unbounded_ticket_index`; PASS in the Encryption suite |
+| Missing/unknown/expired state | A missing, unknown, or expired server entry means invalid-ticket noise followed by handshake failure after REALITY acceptance; this is before Encryption resume acceptance and does not fall back | `unknown_and_expired_ticket_emit_equivalent_noise_class`, `zero_rtt_unknown_ticket_writes_noise_and_fails`, expiry tests, and accepted-path no-fallback tests; PASS |
+| Ticket reuse and replay | Pinned upstream permits same ticket with a fresh NFS key; exact ticket+NFS replay is rejected | `ticket_reusable_with_fresh_nfs_exchange`, `zero_rtt_exact_wire_replay_rejected`, and concurrent fresh-NFS test; PASS |
+| Duplicate/concurrent attempts | Different fresh NFS exchanges may concurrently reuse one ticket; identical replay must not | `concurrent_fresh_nfs_same_ticket_both_succeed` and exact replay regression; PASS |
+| Session invalidation | Expiry or cache pruning removes the ticket and its associated replay keys; a later attempt is an unknown-ticket rejection | `replay_keys_cleared_when_session_removed`, `minute_bucket_prunes_before_per_entry_expiry`, and expired-session index tests; PASS |
+| Server restart / incompatible key state | Server session state is memory-only; unknown state is rejected; no automatic server-side 1RTT retry | Pinned Xray source inspection and isolated session-cache behavior; not a live process-restart interoperability row |
+| Malformed resumption input / connection termination | Truncated IV or ticket, invalid ticket AEAD, invalid NFS, and I/O termination during the hello fail the handshake | `zero_rtt_truncated_iv_rejected`, `zero_rtt_truncated_ticket_ciphertext_rejected`, `zero_rtt_corrupt_ticket_tag_rejected`, and `zero_rtt_corrupt_nfs_relay_rejected`; PASS |
+| Buffered application data | Initial application records coalesced with the resume hello are delivered once through CommonConn and VLESS dispatch | `zero_rtt_immediate_vless_initial_payload_reaches_target_once`, `zero_rtt_coalesced_and_fragmented_reads_same_payload`, and `zero_rtt_commonconn_stable_after_first_record`; PASS |
+| Invalid authenticated traffic after accepted resume | Invalid encrypted records fail after resume acceptance, without invalid-ticket noise or fallback | `zero_rtt_bad_traffic_immediately_after_accepted_resume_fails_read` and `zero_rtt_accepted_resume_post_traffic_failure_writes_no_noise`; PASS |
+| Invalid UUID after accepted resume | Fail after Encryption acceptance, before outbound target dispatch | `zero_rtt_accepted_resume_unknown_uuid_fails_before_outbound_dispatch`; PASS, target listener remained unopened |
+| Incompatible Vision flow after accepted resume | Fail after Encryption acceptance, before outbound target dispatch | `zero_rtt_accepted_resume_incompatible_vision_flow_fails_before_dispatch`; PASS, target listener remained unopened |
+| Vision Native UDP after accepted resume | Unsupported command; no UDP target packet is dispatched | `zero_rtt_accepted_resume_vision_native_udp_fails_before_udp_dispatch`; PASS |
+| Accepted-path fallback boundary | REALITY/Encryption/VLESS post-acceptance failures close and never relay to `dest` | `encrypted_traffic_decrypt_failure_does_not_fallback`, `reality_accepted_malformed_vless_request_fails_without_fallback_dest`, and `reality_accepted_forward_rvs_rejected_without_fallback_dest`; PASS |
+| Fresh 1RTT retry distinction | A client with no unexpired local ticket starts 1RTT. A server-rejected presented ticket does not count as retry success | Pinned source inspection; all live results require the 0RTT accepted marker and no row relies on a fresh retry |
+
+One correctness defect was demonstrated. In random mode the server prepends its
+16-byte 0RTT prewrite through `pending_prewrite`; the frame-level XOR wrapper
+must then transform the encrypted frame from byte zero. The Rust server also
+set the XOR reader's `outbound_skip` to 16, leaving the first 16 encrypted frame
+bytes untransformed. The pinned client accepted the resumed Encryption
+handshake, but the response failed with an empty reply/Broken pipe in the
+pre-fix C01-R artifact `/private/tmp/vless4f5c-c01-random` (release SHA
+`d56a182364cd902d25b2e156e5ad9dd194aeac4b32767bfebbc8a9306018b231`).
+`src/vless/encryption/server.rs` now uses a frame skip of zero because the
+prewrite is prepended separately. The former permissive random matrix test was
+replaced with `zero_rtt_random_download_uses_frame_level_xor_after_prewrite`,
+which decrypts the exact frame and payload. The focused test passed, and all
+three random-mode paths C01/C02/C03 plus C04–C08 passed on the rebuilt release
+below. No fresh 1RTT behavior changed.
+
+Preserved failed harness attempts are not counted as passes: the first C03-N
+attempt stopped the server before its relay-complete marker and was rerun at
+`/private/tmp/vless4f5c-c03-native-rerun`; early C04-N log-order assertions
+were corrected and rerun at `/private/tmp/vless4f5c-c04-native-final`; the
+first C06-N expiry wait was shorter than the separate 60s expiry and 60s sweep
+timers and was rerun at `/private/tmp/vless4f5c-c06-native-rerun`; an in-flight
+script edit interrupted the first C07-X final assertion and was rerun at
+`/private/tmp/vless4f5c-c07-xorpub-rerun`. Each final row above uses the
+successful rerun artifact. The C01-R pre-fix failure was a product correctness
+failure and is retained as before/after evidence.
+
+### Provenance, validation, cleanup, and handoff
+
+- Initial local HEAD and cached `origin/experiment`: `63a80477c1a89ee9a766f2d6814bf4ac7ecfbed7`; branch `experiment`; divergence `0 0`; initial worktree clean. `git fetch origin experiment` could not refresh metadata because the sandbox denied writes to `.git/FETCH_HEAD` (`Operation not permitted`). The cached tracking ref equals the supplied independently verified published baseline, so remote freshness is recorded as unavailable rather than newly verified. No reset, merge, rebase, or discard was performed.
+- Pinned Xray source checkout: `/private/tmp/vless4d2-upstream/xray-core`, commit `52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120` (26.9.9); REALITY source reference: `8cdf7bf9c7f09cb9814bf08c3eb877f68b85fba8`. The official unmodified Xray executable is `/private/tmp/vless4d2-upstream/official-client/xray`, version 26.9.9, `darwin/arm64`, SHA-256 `7616e4d8d5b8bedaee14ebe167954e24f35ccea58cdb941600e2ff76509fc31c`; its release archive SHA-256 is `b7cf765d60ccc703853d4218c49a1eacc5bca764543b9540bdeaf45c951afc7d`.
+- The common tested release for all successful 5C live rows was built from the dirty 5C source tree after the random-mode correction, with Rust 1.97.1/Cargo 1.97.1 and default features. Its path is `target/release/rust-xray`, SHA-256 `e152f2f3ef23850d562e5435fd5fecc43d840a496f554ecdf067941414722929`. The final release build reproduced the same digest; all live rows therefore share one identified production artifact.
+- The earlier 5A/5B ledger records release SHA-256 `d56a182364cd902d25b2e156e5ad9dd194aeac4b32767bfebbc8a9306018b231`. That executable was not present at `target/release/rust-xray` after the 5C build or elsewhere under `/private/tmp` during this final check, so its historical hash is retained from the prior evidence and is not represented as a new rehash. The current 5C rows use only the separately identified `e152...` release above.
+- Candidate artifacts are case-specific under `/private/tmp/vless4f5c-*`; each successful row retains generated client/server configs, client/server/REALITY logs, exact payload or datagram logs, route stats, and probe outputs. Client/server/probe waits exited 0; owned HTTP, UDP, and REALITY targets exited 143 on TERM. XUDP cases observed four expired detached associations before server shutdown. Final cleanup inspected 48 configured TCP/UDP ports across 36 stage artifact directories: no open sockets remained. PID-specific `lsof` checks found no open files for any of the 34 recorded Rust server PIDs. No validation-owned client, server, target, Mux child, or listener remained. Valid session tickets are in-memory test state and are not classified as leaked runtime resources.
+- Targeted validation passed: `cargo test --lib vless::encryption` (204 passed), `cargo test --lib xudp` (53 passed), `cargo test --lib vision` (87 passed, 1 ignored), `cargo test --lib freedom` (24 passed), `cargo test --lib does_not_fallback` (4 passed), `cargo test --lib fallback_dest` (7 passed), and `cargo test --lib zero_rtt_accepted_resume` (5 passed). Smoke acceptance passed 6/6. The accepted-resume fixtures were corrected to include the Vision request addon after an initial fixture-only `UnexpectedEof`; all five focused cases then passed.
+- Static and build validation passed: `cargo fmt --all -- --check`, `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo build --release`, Python smoke acceptance, shell syntax checks, Python compilation checks, and `git diff --check`. The required `bash scripts/check-project-consistency.sh` exited 0. Its single full workspace test run emitted 42 suite summaries: 2,194 passed, 0 failed, 16 ignored. The 16 ignored tests remain the 11 external API cases and five performance benchmarks. The separate 5B complete workspace aggregate was not recorded and is not estimated; the 5A historical baseline remains 2,188 passed, 0 failed, 16 ignored over 42 suite summaries. The 11 external API cases had passed separately during 4F.4E.
+- Final repository state: branch `experiment`, local HEAD and cached `origin/experiment` both `63a80477c1a89ee9a766f2d6814bf4ac7ecfbed7`, divergence `0 0`; `git fetch origin experiment` remained unavailable because the sandbox denied writes to `.git/FETCH_HEAD`. The supplied independently verified published baseline matches local HEAD; the remote was not freshly refreshed. The worktree contains only the recorded 5C source, test, harness, and documentation changes plus the two new Mux probe/target scripts. No unrelated changes were present initially or discarded.
+- VLESS-4F.5D is the next stage for XHTTP and dynamic runtime behavior. It was not started here and can safely begin using the actual 5C resumed-0RTT capability matrix above. VLESS-4F.5 overall remains **NOT_READY** pending 5D and 5E; VLESS-4F overall remains **NOT_READY** pending 5D, 5E, and 4F.6.

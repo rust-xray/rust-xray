@@ -1,8 +1,8 @@
 # VLESS Encryption 0RTT
 
 This document describes the implemented **inbound** `mlkem768x25519plus` 0RTT
-behavior against Xray-core `main` at
-`cd4ce973e9f6ef3a7acf9a7030927b4143f9ea47`. It does not document or claim
+behavior against pinned Xray-core 26.9.9 at
+`52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120`. It does not document or claim
 VLESS outbound encryption.
 
 ## Handshake and traffic semantics
@@ -14,9 +14,9 @@ state in its bounded session cache.
 
 A 0RTT client presents that ticket through the current NFS-protected hello and
 uses the cached state to derive CommonConn keys immediately. The server sends a
-16-byte random prewrite value before its first encrypted traffic record; this is
-especially relevant to `random` mode, whose CTR state consumes the configured
-prewrite offset before normal traffic.
+16-byte random prewrite value separately before its first encrypted traffic
+record. In `random` mode, the application frame's direction-specific CTR starts
+at frame byte zero; the separate prewrite is not counted as a frame skip.
 
 | Item | Current behavior |
 | ---- | ---------------- |
@@ -31,6 +31,21 @@ prewrite offset before normal traffic.
 | Disabled lifetime | 0RTT rejected as `ResumeNotAllowed` |
 | Cache bound | At most 1024 stored sessions; overflow clears the bounded store |
 | Cleanup | Expiry and minute-bucket pruning remove sessions and replay keys |
+
+The pinned client keeps its ticket and PFS key in the VLESS Encryption
+`ClientInstance`, in process memory. A new outbound connection can resume while
+that client-side ticket lifetime remains valid. If the client has no valid
+local ticket, it performs a fresh 1RTT handshake. A successful resume does not
+issue a replacement ticket. The server's ticket-to-PFS map is also in memory;
+restarting the server removes resumable state. A server rejection of a
+presented-but-unknown ticket fails that handshake after writing invalid-ticket
+noise; the pinned client does not transparently retry that rejected connection
+as fresh 1RTT. REALITY TLS resumption is a separate, unsupported mechanism.
+
+After the Encryption resume succeeds, Rust returns the decrypted
+`CommonConn` to the same VLESS authentication and command dispatcher used for
+fresh 1RTT. Vision, native UDP, Mux, Generic Mux UDP, and XUDP therefore remain
+separate VLESS/runtime decisions after the resumed Encryption boundary.
 
 Unknown, expired, malformed, AEAD-failed, or replayed encrypted handshakes never
 fall back to the REALITY destination. After REALITY acceptance, they close.
@@ -55,19 +70,27 @@ a standalone authorization check: the server cache expiry is authoritative.
 
 | Feature | Status | Verification | Notes |
 | ------- | ------ | ------------ | ----- |
-| TCP | Working | LIVE PASS | Native 0RTT TCP smoke resumes after 1RTT |
-| Vision TCP | Working | DETERMINISTIC PASS | Direct remains blocked under encryption |
-| Native UDP | Working | DETERMINISTIC PASS | Vision native UDP is REJECTED BY PROTOCOL |
-| Mux TCP | Working | DETERMINISTIC PASS | CommonConn transport reuse |
-| Generic Mux UDP | Working | DETERMINISTIC PASS | Persistent associations |
-| XUDP | Working | DETERMINISTIC PASS | GlobalID lifecycle |
+| TCP | Working | LIVE PASS, 3/3 appearances | Native, xorpub, and random actual 0RTT after ticket-bearing 1RTT |
+| Vision TCP | Working | LIVE PASS, 3/3 appearances | Actual Vision flow remains inside the resumed Encryption stream; direct remains blocked |
+| Native UDP | Working | LIVE PASS, 3/3 appearances | Actual `command=Udp`, cone rewrite disabled for these clients; Vision native UDP is REJECTED BY PROTOCOL |
+| Mux TCP | Working | LIVE PASS, 3/3 appearances | New resumed Mux parent; two concurrent TCP children |
+| Generic Mux UDP | Working | LIVE PASS, 3/3 appearances | New resumed parent; no XUDP GlobalID markers |
+| XUDP | Working | LIVE PASS, 3/3 appearances | New resumed parent; exact datagrams and detached association expiry |
+| Vision plus XUDP | Working | LIVE PASS, 3/3 appearances | Vision flow, Mux command, and XUDP children on the resumed parent |
+| Mixed Mux TCP and Generic UDP | Working | LIVE PASS, 3/3 appearances | New resumed parent with concurrent TCP and Generic UDP children |
 | DNS fast path | Working | UPSTREAM CLIENT HARNESS LIMITATION | No corresponding upstream 0RTT client harness row |
-| `native` / `xorpub` / `random` | Working | unit + 1RTT LIVE PASS | Traffic appearance modes |
+| `native` / `xorpub` / `random` | Working | 0RTT LIVE PASS across all 24 candidates | Appearance does not replace authentication |
 
-The 1RTT encryption harness exercises live TCP, Vision, Mux, generic UDP, XUDP,
-native UDP, and the modes. The separate 0RTT live harness proves native TCP
-resumption; other 0RTT transport rows are deterministic coverage, not live
-claims.
+The 0RTT runner uses the unmodified pinned Xray 26.9.9 client, keeps the client
+process alive between initial 1RTT and resumption, and requires a distinct new
+accepted REALITY connection plus the server's 0RTT acceptance marker. All 24
+candidate combinations passed with exact payload checks. Generic Mux UDP and
+XUDP remain separate: the former has no GlobalID marker, while the latter
+verifies GlobalID children and detached-session expiry. See the 5C ledger in
+[`docs/development/vless-4f-closure.md`](development/vless-4f-closure.md#vless-4f5c--actual-resumed-vless-encryption-0rtt-matrix)
+for per-case release identity, artifacts, process statuses, session-state
+regressions, and the random-mode correction. REALITY TLS resumption remains
+unsupported and is not implied by these Encryption resumes.
 
 ## Security notes
 

@@ -260,7 +260,11 @@ impl VlessEncryptionServer {
             Some(XorConnState {
                 outbound_ctr: CtrStream::new(united_key.as_bytes(), &server_random),
                 inbound_ctr: CtrStream::new(united_key.as_bytes(), &iv),
-                outbound_skip: 16,
+                // `VlessEncryptedStream` prepends `server_random` after XOR has
+                // been applied to the traffic frame. Upstream's stream wrapper
+                // skips those 16 raw prewrite bytes; this frame-level wrapper
+                // must start XOR at the first byte of the encrypted frame.
+                outbound_skip: 0,
                 inbound_skip: 0,
             })
         } else {

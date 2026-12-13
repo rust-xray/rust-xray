@@ -71,11 +71,15 @@ The detailed matrix labels evidence as `LIVE PASS`, `DETERMINISTIC PASS`,
 `UPSTREAM CLIENT HARNESS LIMITATION`, or `REJECTED BY PROTOCOL`; deterministic
 coverage is never presented as a live smoke result.
 
-Inbound VLESS Encryption fresh 1RTT now has 24 pinned-client server-side live
-passes: native, xorpub, and random appearance modes across eight supported
-forward data paths, including Vision+XUDP and mixed Mux children. This is
-separate from the 0RTT matrix; it does not claim full Xray-core parity. See the
-[VLESS-4F.5B ledger](docs/development/vless-4f-closure.md#vless-4f5b--vless-encryption-fresh-1rtt-interoperability).
+Inbound VLESS Encryption fresh 1RTT and actual resumed 0RTT each have 24
+pinned-client server-side live passes: native, xorpub, and random appearance
+modes across eight supported forward data paths, including Vision+XUDP and
+mixed Mux children. The 0RTT cases require a distinct new accepted REALITY
+connection and server-confirmed Encryption resumption. These scoped matrices
+do not claim full Xray-core parity. See the [5B fresh 1RTT
+ledger](docs/development/vless-4f-closure.md#vless-4f5b--vless-encryption-fresh-1rtt-interoperability)
+and [5C resumed 0RTT
+ledger](docs/development/vless-4f-closure.md#vless-4f5c--actual-resumed-vless-encryption-0rtt-matrix).
 
 ## Known gaps
 

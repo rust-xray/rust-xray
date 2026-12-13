@@ -39,16 +39,19 @@ VLESS-4F.3 overall, 4F.4A, 4F.4B, 4F.4C, and scoped VLESS-4F.4D are READY.
 VLESS-4F.4E closes the supported integration scope, including the split-session
 XHTTP Freedom timeout and response-worker cleanup correction. These are
 bounded closures with pinned source comparison, deterministic regressions, and
-pinned-client runs; they do not claim complete Xray parity. VLESS-4F.5A and
-VLESS-4F.5B are READY. VLESS-4F.5C, 5D, 5E, and 4F.6 remain pending, so
-VLESS-4F.5 and VLESS-4F overall remain NOT_READY.
+pinned-client runs; they do not claim complete Xray parity. VLESS-4F.5A, 5B,
+and 5C are READY. The 5C actual-resumption matrix passed all 24
+native, xorpub, and random appearance/path candidates with a distinct new
+accepted REALITY connection and server-confirmed Encryption 0RTT. VLESS-4F.5D,
+5E, and 4F.6 remain pending, so VLESS-4F.5 and VLESS-4F overall remain
+NOT_READY.
 
 See [VLESS-4F.4E](development/vless-4f-closure.md#vless-4f4e--integration-final-closure)
-for the final supported integration evidence, current release provenance,
-limitation ledger, and VLESS-4F.5 input matrix. The 5B section records the
-fresh 1RTT Encryption appearance-mode/forward-command matrix; it makes no live
-0RTT claim. The earlier 4D sections retain the detailed accepted-path and
-XHTTP subsystem evidence.
+for the final supported integration evidence, current release provenance, and
+limitation ledger. The 5B section records the fresh 1RTT Encryption matrix;
+the 5C section records actual resumed 0RTT on new connections across all 24
+appearance/path candidates. The earlier 4D sections retain the detailed
+accepted-path and XHTTP subsystem evidence.
 
 ## Traffic statistics and accounting
 
@@ -86,12 +89,12 @@ not expose Go runtime/GC metrics and returns zero for those GetSysStats fields. 
 | `mlkem768x25519plus` inbound | Working | unit + upstream vectors | Validated parser and NFS key chain |
 | Modes: `native`, `xorpub`, `random` | Working | unit + 24-row fresh 1RTT LIVE PASS | All three modes passed ordinary TCP, Vision, Native UDP, Mux TCP, Generic Mux UDP, XUDP, Vision+XUDP, and mixed Mux server paths; appearance does not replace authentication |
 | 1RTT | Working | LIVE PASS across all 24 mode/path candidates | Fresh Encryption handshake is separately observed after REALITY TLS; ticket issuance and CommonConn |
-| 0RTT | Working | LIVE PASS TCP + deterministic matrix | Stored server session state and CommonConn reuse |
+| 0RTT | Working | LIVE PASS across all 24 appearance/path candidates | Ticket-bearing 1RTT followed by a server-confirmed resume on a distinct accepted REALITY connection; stored server session state and CommonConn reuse |
 | Ticket/session cache | Working | unit | Bounded to 1024 sessions; expiry pruning |
 | Replay protection | Working | unit | Per-ticket exact NFS replay key; fresh valid NFS may reuse ticket |
-| TCP / Vision / Vision+XUDP | Working | LIVE PASS 1RTT across native, xorpub, and random | Vision TCP and Vision XUDP retain the Encryption stream boundary; Vision native UDP remains rejected |
-| Mux TCP / generic Mux UDP / XUDP / mixed Mux | Working | LIVE PASS 1RTT across native, xorpub, and random; deterministic 0RTT | Encryption-transparent transport dispatch; same-parent mixed TCP and Generic UDP children verified |
-| Native UDP | Working | LIVE PASS 1RTT across native, xorpub, and random + deterministic 0RTT | Native command is `Udp`; Vision native UDP remains rejected |
+| TCP / Vision / Vision+XUDP | Working | LIVE PASS 1RTT and resumed 0RTT across native, xorpub, and random | Vision TCP and Vision XUDP retain the Encryption stream boundary; Vision native UDP remains rejected |
+| Mux TCP / Generic Mux UDP / XUDP / mixed Mux | Working | LIVE PASS 1RTT and resumed 0RTT across native, xorpub, and random | Resumed Mux parent verified; Generic UDP has no GlobalID, XUDP has GlobalID children, and mixed TCP/Generic UDP children were exact |
+| Native UDP | Working | LIVE PASS 1RTT and resumed 0RTT across native, xorpub, and random | Resumed native command is `Udp`; Vision native UDP remains rejected |
 | VLESS outbound encryption | PROTOCOL GAP | audit | Not implemented |
 
 ## UDP, Mux, and XUDP
@@ -275,13 +278,15 @@ is absent from the raw/REALITY transport.
 | `make live-smoke` | Canonical serial live runner | Builds one fresh release binary, then runs REALITY, UDP, VLESS Encryption (1RTT/0RTT), and XHTTP with per-suite cleanup and a unified summary |
 | `scripts/live_udp_smoke/run-live-udp-smoke.sh` | LIVE PASS | Native UDP, generic Mux UDP, XUDP, routing; Vision-native-UDP rejection |
 | `scripts/live_vless_encryption_smoke/run-live-vless-encryption-smoke.sh` | LIVE PASS | Encrypted 1RTT TCP, Vision, Mux, XUDP, UDP and modes |
-| `scripts/live_vless_encryption_smoke/run-live-vless-encryption-0rtt-smoke.sh` | LIVE PASS | Native 0RTT TCP resume after 1RTT ticket issuance |
+| `scripts/live_vless_encryption_smoke/run-live-vless-encryption-0rtt-smoke.sh` | LIVE PASS | All 24 candidate rows: native, xorpub, and random resumed TCP, Vision, Native UDP, Mux TCP, Generic Mux UDP, XUDP, Vision+XUDP, and mixed Mux |
 | `scripts/live_vless_reverse_smoke/run-live-vless-reverse-smoke.sh` | LIVE PASS | Upstream Xray bridge Rvs parent ↔ rust-xray portal child TCP echo |
 
 The scripts produce their own reports; this repository does not store a single
 current aggregate report, so no new test counts are invented here. Upstream
 client-harness limitations and deterministic-only rows are identified in
-[VLESS Encryption 0RTT](vless-encryption-0rtt.md).
+[VLESS Encryption 0RTT](vless-encryption-0rtt.md). Per-case actual-resumption
+identity, payloads, route/accounting, and artifacts are in the VLESS-4F.5C
+execution ledger.
 
 ## Missing and deferred
 

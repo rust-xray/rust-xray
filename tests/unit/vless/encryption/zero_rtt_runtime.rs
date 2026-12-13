@@ -50,12 +50,22 @@ fn build_vless_tcp_request_with_addons(
     port: u16,
     payload: &[u8],
 ) -> Vec<u8> {
+    build_vless_request(user_id, addons, 0x01, port, payload)
+}
+
+fn build_vless_request(
+    user_id: &[u8; 16],
+    addons: &[u8],
+    command: u8,
+    port: u16,
+    payload: &[u8],
+) -> Vec<u8> {
     let mut buf = Vec::new();
     buf.push(0);
     buf.extend_from_slice(user_id);
     buf.push(addons.len() as u8);
     buf.extend_from_slice(addons);
-    buf.push(0x01);
+    buf.push(command);
     buf.extend_from_slice(&port.to_be_bytes());
     buf.extend_from_slice(&[0x01, 127, 0, 0, 1]);
     buf.extend_from_slice(payload);
@@ -567,7 +577,7 @@ async fn run_zero_rtt_full_duplex(mode: XorMode, client_a: &[u8], server_b: &[u8
             assert!(result.is_zero_rtt);
             if mode == XorMode::Random {
                 assert!(result.xor_conn.is_some());
-                assert_eq!(result.xor_conn.as_ref().expect("xor").outbound_skip, 16);
+                assert_eq!(result.xor_conn.as_ref().expect("xor").outbound_skip, 0);
             }
             let server_random = result.server_prewrite.expect("prewrite");
             let _ = server_random_tx.send(server_random);
@@ -619,7 +629,7 @@ async fn run_zero_rtt_full_duplex(mode: XorMode, client_a: &[u8], server_b: &[u8
 }
 
 #[tokio::test]
-async fn zero_rtt_random_download_decrypt_matrix_finds_working_combo() {
+async fn zero_rtt_random_download_uses_frame_level_xor_after_prewrite() {
     use crate::reality::key_share::MLKEM768_SHARED_SECRET_LEN;
     use crate::vless::encryption::aead::TrafficAead;
     use crate::vless::encryption::handshake::TrafficDirectionKeys;
@@ -677,44 +687,25 @@ async fn zero_rtt_random_download_decrypt_matrix_finds_working_combo() {
     );
     let united = *compose_united_key(&pfs, &parts.nfs_key).as_bytes();
 
-    let mut winning = None;
-    for skip in [0usize, 16] {
-        for first_record in [true, false] {
-            if raw.len() <= 16 {
-                continue;
-            }
-            let mut frame = raw[16..].to_vec();
-            let mut xor =
-                XorTrafficReader::new_client_download_with_skip(&united, &server_random, skip);
-            crate::vless::encryption::stream::apply_xor_read_for_test(&mut xor, &mut frame);
-            if frame.len() < 5 {
-                continue;
-            }
-            let header: [u8; 5] = frame[..5].try_into().expect("hdr");
-            if decode_traffic_header(&header).is_err() {
-                continue;
-            }
-            let payload_len = decode_traffic_header(&header).expect("len") as usize;
-            if frame.len() < 5 + payload_len {
-                continue;
-            }
-            let body = &frame[5..5 + payload_len];
-            let download = TrafficDirectionKeys {
-                aead: TrafficAead::new(&server_random, &united, resume.use_aes),
-                context_label: server_random.to_vec(),
-            };
-            let mut reader = if first_record {
-                EncryptedReader::new(download, united, resume.use_aes)
-            } else {
-                EncryptedReader::new_post_handshake(download, united, resume.use_aes)
-            };
-            if reader.decrypt_record(&header, body).is_ok() {
-                winning = Some((skip, first_record));
-            }
-        }
-    }
-    let (skip, first_record) = winning.expect("expected at least one decrypt combo to succeed");
-    assert_eq!((skip, first_record), (16, false));
+    assert!(raw.len() > 16);
+    assert_eq!(&raw[..16], &server_random);
+    let mut frame = raw[16..].to_vec();
+    let mut xor = XorTrafficReader::new_client_download_with_skip(&united, &server_random, 0);
+    crate::vless::encryption::stream::apply_xor_read_for_test(&mut xor, &mut frame);
+    assert!(frame.len() >= 5);
+    let header: [u8; 5] = frame[..5].try_into().expect("traffic header");
+    let payload_len = decode_traffic_header(&header).expect("valid traffic header") as usize;
+    assert!(frame.len() >= 5 + payload_len);
+    let body = &frame[5..5 + payload_len];
+    let download = TrafficDirectionKeys {
+        aead: TrafficAead::new(&server_random, &united, resume.use_aes),
+        context_label: server_random.to_vec(),
+    };
+    let mut reader = EncryptedReader::new_post_handshake(download, united, resume.use_aes);
+    let opened = reader
+        .decrypt_record(&header, body)
+        .expect("upstream frame-level XOR and post-handshake AEAD");
+    assert_eq!(opened, server_b);
 }
 
 #[tokio::test]
@@ -857,5 +848,94 @@ async fn zero_rtt_accepted_resume_malformed_vless_fails_closed() {
     assert!(
         result.is_err(),
         "malformed vless after accepted 0rtt must fail"
+    );
+}
+
+#[tokio::test]
+async fn zero_rtt_accepted_resume_unknown_uuid_fails_before_outbound_dispatch() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind target");
+    let target_port = listener.local_addr().expect("target addr").port();
+    let secret = server_secret_for_tests();
+    let config = server_config_with_ticket_lifetime(&secret, 600, 600);
+    let server = Arc::new(VlessEncryptionServer::from_config(config.clone()).expect("server"));
+    let (resume, _) = perform_1rtt_and_capture_resume(server.as_ref(), &config, 99).await;
+    let mut unknown_id = USER_ID;
+    unknown_id[15] ^= 0x01;
+    let request = build_vless_tcp_request(&unknown_id, target_port, b"must-not-dispatch");
+    let encrypted =
+        zero_rtt_encrypted_stream(server.as_ref(), &config, &resume, &[&request], 18).await;
+
+    let error = handle_vless_tcp_inbound_with_auth_context(
+        encrypted,
+        &test_auth_context(),
+        &Default::default(),
+        None,
+    )
+    .await
+    .expect_err("unknown UUID after accepted 0-RTT must fail closed");
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), listener.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn zero_rtt_accepted_resume_incompatible_vision_flow_fails_before_dispatch() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind target");
+    let target_port = listener.local_addr().expect("target addr").port();
+    let secret = server_secret_for_tests();
+    let config = server_config_with_ticket_lifetime(&secret, 600, 600);
+    let server = Arc::new(VlessEncryptionServer::from_config(config.clone()).expect("server"));
+    let (resume, _) = perform_1rtt_and_capture_resume(server.as_ref(), &config, 99).await;
+    let addons = encode_vision_flow_addons_protobuf();
+    let request = build_vless_tcp_request_with_addons(&USER_ID, &addons, target_port, b"no-route");
+    let encrypted =
+        zero_rtt_encrypted_stream(server.as_ref(), &config, &resume, &[&request], 19).await;
+
+    let error = handle_vless_tcp_inbound_with_auth_context(
+        encrypted,
+        &test_auth_context(),
+        &Default::default(),
+        None,
+    )
+    .await
+    .expect_err("incompatible Vision flow after accepted 0-RTT must fail closed");
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), listener.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn zero_rtt_accepted_resume_vision_native_udp_fails_before_udp_dispatch() {
+    let target = UdpSocket::bind("127.0.0.1:0").await.expect("bind target");
+    let target_port = target.local_addr().expect("target addr").port();
+    let secret = server_secret_for_tests();
+    let config = server_config_with_ticket_lifetime(&secret, 600, 600);
+    let server = Arc::new(VlessEncryptionServer::from_config(config.clone()).expect("server"));
+    let (resume, _) = perform_1rtt_and_capture_resume(server.as_ref(), &config, 99).await;
+    let addons = encode_vision_flow_addons_protobuf();
+    let request = build_vless_request(&USER_ID, &addons, 0x02, target_port, b"must-not-dispatch");
+    let encrypted =
+        zero_rtt_encrypted_stream(server.as_ref(), &config, &resume, &[&request], 20).await;
+
+    let error = handle_vless_tcp_inbound_with_auth_context(
+        encrypted,
+        &vision_auth_context(),
+        &Default::default(),
+        None,
+    )
+    .await
+    .expect_err("Vision Native UDP after accepted 0-RTT must fail closed");
+    assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+    let mut buffer = [0u8; 64];
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), target.recv_from(&mut buffer))
+            .await
+            .is_err()
     );
 }
