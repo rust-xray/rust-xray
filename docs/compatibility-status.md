@@ -1,7 +1,7 @@
 # Compatibility status
 
 **Branch:** `experiment`<br>
-**rust-xray published closure baseline:** `513bdb5a4d72b1f86e761d59dffb7d5c8c5acf1c`<br>
+**rust-xray published closure baseline:** `2b1dcd6e36f2efa23dcc3a62dab173c9136e7051`<br>
 **Xray-core reference:** [XTLS/Xray-core](https://github.com/XTLS/Xray-core)
 `main` at `52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120` (v26.9.9)<br>
 **REALITY reference:** [XTLS/REALITY](https://github.com/XTLS/REALITY)
@@ -35,22 +35,17 @@ coverage only. `REJECTED BY PROTOCOL` is an intentional validated rejection.
 | DNS fast path | Working, scoped | LIVE PASS + unit | Explicit matching Mux UDP rules use the shared router/outbound; unmatched numeric `:53` uses `DnsEngine` |
 | HandlerService dynamic users | Working | unit + API | Add/remove VLESS users without config rewrite |
 
-Forward VLESS data-plane closure (VLESS-4F.3), VLESS-4F.4A Freedom
-timeout-policy closure, VLESS-4F.4B statistics/accounting closure,
-VLESS-4F.4C routing/runtime integration, VLESS-4F.4D.1 REALITY accepted-path
-integration, and VLESS-4F.4D.2 XHTTP/shared transport integration remain
-READY on published baseline `513bdb5a4d72b1f86e761d59dffb7d5c8c5acf1c` plus
-the scoped VLESS-4F.4D.3 worktree changes. VLESS-4F.4D.3 records final
-transport integration and regression evidence below; the closure report has
-the current gate results and release provenance. These are bounded closures
-with pinned source comparison, deterministic regressions, and pinned-client
-runs; they do not claim complete Xray parity. VLESS-4F.4D, VLESS-4F.4, and
-VLESS-4F overall remain NOT_READY pending later stages.
+VLESS-4F.3 overall, 4F.4A, 4F.4B, 4F.4C, and scoped VLESS-4F.4D are READY.
+VLESS-4F.4E closes the supported integration scope, including the split-session
+XHTTP Freedom timeout and response-worker cleanup correction. These are
+bounded closures with pinned source comparison, deterministic regressions, and
+pinned-client runs; they do not claim complete Xray parity. VLESS-4F.5 and
+4F.6 remain pending, so VLESS-4F overall remains NOT_READY.
 
-See [VLESS-4F.4D.1](development/vless-4f-closure.md#vless-4f4d1--reality-accepted-path-runtime-integration)
-and [VLESS-4F.4D.2](development/vless-4f-closure.md#vless-4f4d2--xhttp-and-shared-transport-integration)
-for the accepted-path/XHTTP matrices, official-client evidence, release
-provenance, and unsupported-feature boundaries.
+See [VLESS-4F.4E](development/vless-4f-closure.md#vless-4f4e--integration-final-closure)
+for the final supported integration evidence, current release provenance,
+limitation ledger, and VLESS-4F.5 input matrix. The earlier 4D sections retain
+the detailed accepted-path and XHTTP subsystem evidence.
 
 ## Traffic statistics and accounting
 
@@ -259,7 +254,7 @@ and environment, so it is not a universal live CI claim.
 | --------- | ------ | -------- |
 | raw / legacy TCP with REALITY | Working | — |
 | Plain raw/TCP without REALITY | HandlerService dynamic path only | Scoped support |
-| XHTTP `stream-one`, `stream-up`, `packet-up`, server `auto` over REALITY HTTP/2 | Experimental, LIVE PASS | TRANSPORT GAP |
+| XHTTP `stream-one`, `stream-up`, `packet-up`, server `auto` over REALITY HTTP/2 | Experimental, LIVE PASS | TRANSPORT GAP; stream-up selected Freedom expiry and response EOF verified in 4F.4E |
 | Native UDP and VLESS Mux TCP / generic UDP / XUDP over tested XHTTP `stream-one` | Experimental, LIVE PASS | TRANSPORT GAP |
 | XHTTP HTTP/1.1 packet-up chunked upload | Partial, DETERMINISTIC PASS | TRANSPORT GAP |
 | XHTTP packet-down, XHTTP XMUX | Gated/unavailable | TRANSPORT GAP |

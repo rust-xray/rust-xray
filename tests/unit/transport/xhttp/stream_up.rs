@@ -281,6 +281,45 @@ async fn disconnect_post_cleans_session() {
     assert!(manager.meta.get("session-a").is_err());
 }
 
+#[tokio::test]
+async fn bridge_completion_closes_download_response_after_queued_bytes() {
+    let manager = XHttpStreamUpManager::for_test(std::time::Duration::from_secs(30), 8);
+    let mut download = manager
+        .bind_download_attachment("session-a")
+        .expect("bind download");
+    let mut upload = manager
+        .attach_upload("session-a", test_limits())
+        .expect("attach upload");
+    let launch = manager
+        .launch_upload_bridge_for_handle(&upload)
+        .expect("launch result")
+        .expect("bridge launch");
+    let runtime = Arc::clone(&launch.runtime);
+    let mut upload_reader = launch.reader;
+    manager
+        .append_upload_chunk(&mut upload, Bytes::from_static(b"upload"))
+        .expect("append upload bytes");
+    broadcast_download(&runtime, Bytes::from_static(b"reply")).expect("queue response bytes");
+
+    assert!(manager.close_session_if_current("session-a", &runtime, "bridge_completed"));
+
+    let mut uplink = [0; 6];
+    upload_reader
+        .read_exact(&mut uplink)
+        .await
+        .expect("read queued upload bytes");
+    assert_eq!(&uplink, b"upload");
+    let mut extra = [0; 1];
+    assert_eq!(upload_reader.read(&mut extra).await.unwrap(), 0);
+    assert_eq!(
+        download.receiver.recv().await,
+        Some(Bytes::from_static(b"reply"))
+    );
+    assert_eq!(download.receiver.recv().await, None);
+    assert!(!manager.has_runtime_session("session-a"));
+    assert_eq!(manager.meta_session_count(), 0);
+}
+
 #[test]
 fn idle_timeout_closes_session() {
     let manager = XHttpStreamUpManager::for_test_with_input(

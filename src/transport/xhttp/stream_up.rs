@@ -420,7 +420,7 @@ impl XHttpStreamUpManager {
                 .lock()
                 .expect("stream-up sessions lock poisoned");
             if let Some(runtime) = sessions.remove(&session_id) {
-                runtime.input.close();
+                Self::close_runtime(&runtime);
             }
         }
         removed
@@ -434,7 +434,7 @@ impl XHttpStreamUpManager {
             .lock()
             .expect("stream-up sessions lock poisoned");
         if let Some(runtime) = sessions.remove(session_id) {
-            runtime.input.close();
+            Self::close_runtime(&runtime);
         }
     }
 
@@ -457,10 +457,19 @@ impl XHttpStreamUpManager {
         }
         let _ = self.meta.close(session_id, reason);
         if let Some(runtime) = sessions.remove(session_id) {
-            runtime.input.close();
+            Self::close_runtime(&runtime);
             return true;
         }
         false
+    }
+
+    fn close_runtime(runtime: &StreamUpSessionRuntime) {
+        runtime.input.close();
+        runtime
+            .download_listeners
+            .lock()
+            .expect("stream-up download listeners lock poisoned")
+            .clear();
     }
 
     pub fn touch_session(&self, session_id: &str) {

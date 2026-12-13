@@ -1,6 +1,6 @@
 # XHTTP Compatibility Notes
 
-Status as of VLESS-4F.4D.3 (2026-12-13). This is a scoped server-side
+Status as of VLESS-4F.4E (2026-12-13). This is a scoped server-side
 integration record. XHTTP modes remain experimental; this document does not
 claim full Xray transport parity.
 
@@ -121,18 +121,26 @@ defaults remain 30 seconds. VLESS handshake policy remains attached to the
 authenticated user level. The Freedom relay timeout comes from the actually
 selected outbound's `settings.userLevel`.
 
-The final-release stream-one timeout case used authenticated level 0 with a
-15-second `connIdle`, a selected Freedom outbound at level 1 with
-`connIdle=5`, `uplinkOnly=4`, and `downlinkOnly=3`, and a 30-second XHTTP
-default. A routing rule selected that Freedom while Blackhole remained the
-default outbound. Sixty-six bytes were echoed exactly over 2.725 seconds. After
-the last write the target saw EOF after 8.279 seconds, within the sampled
-5-second policy window. The outbound target socket closed and the official
-client/server exited 0. A deterministic paused-time test covers sampled
-activity and directional timeout sequences. The stock client did not reliably
-force an immediate server greeting in stream-up; the supported split modes
-were live-validated for forwarding, while timer sequencing remains covered by
-deterministic Freedom tests.
+The stream-one case used authenticated level 0 with a 15-second `connIdle`, a
+selected Freedom outbound at level 1 with `connIdle=5`, `uplinkOnly=4`, and
+`downlinkOnly=3`, and the 30-second XHTTP session default. The stream-up
+follow-up used the same policy with the official Xray 26.9.9 HTTP/2 REALITY
+client. Its stream-up path carried one logical VLESS request over the split
+upload/download session. The local target greeting was `READY`; six 11-byte
+request chunks (66 bytes total) were echoed exactly over 2.733 seconds. After
+the last activity the target observed EOF at 7.252 seconds, within the sampled
+5-second policy window. The client-facing logical stream then observed clean
+EOF at 8.253 seconds; the split download response did not wait for the
+30-second XHTTP session timeout. The deterministic paused-time test continues
+to cover sampled activity and directional timer behavior.
+
+The pre-fix stream-up run delivered the same exact payload and target EOF at
+7.289 seconds, but the client-facing stream stayed open through a 40-second
+application deadline. Session closure removed the runtime entry without
+dropped GET response senders, leaving the download receiver open. Session
+closure now drops those senders after queued response bytes drain; the focused
+regression proves receiver EOF and runtime removal. This is a bounded lifecycle
+fix, not a change to the selected Freedom timer.
 
 Session lifecycle regressions cover upload without GET, GET without upload,
 cancellation before attachment, active bridge cancellation, early response
@@ -189,8 +197,12 @@ policy rather than silently defaulting.
 
 ## Final-release artifacts
 
-- Rust release: `/Users/iphizic/code/rust-xray/target/release/rust-xray`,
-  SHA-256 `61eaa9850e357e2da5367ec73c4873669f0ef8bd33aaa25a0d8d3ec0bb5ff2f2`.
+- 4D.3 paired final release:
+  `/Users/iphizic/code/rust-xray/target/release/rust-xray`, SHA-256
+  `61eaa9850e357e2da5367ec73c4873669f0ef8bd33aaa25a0d8d3ec0bb5ff2f2`.
+- 4E current release for the stream-up timeout rerun:
+  `/Users/iphizic/code/rust-xray/target/release/rust-xray`, SHA-256
+  `d56a182364cd902d25b2e156e5ad9dd194aeac4b32767bfebbc8a9306018b231`.
 - Pinned official Xray client 26.9.9:
   `/private/tmp/vless4d2-upstream/official-client/xray`, SHA-256
   `7616e4d8d5b8bedaee14ebe167954e24f35ccea58cdb941600e2ff76509fc31c`.
@@ -202,6 +214,8 @@ policy rather than silently defaulting.
 - Server-auto packet-up: `/private/tmp/vless4d2-upstream/xhttp-auto-server-packet-up-final/report.json`.
 - Route/online/stats: `/private/tmp/vless4d2-upstream/xhttp-routed-final/report.json`.
 - Selected Freedom timeout: `/private/tmp/vless4d2-upstream/xhttp-freedom-timeout-4d3/report.json`.
+- Split-session stream-up timeout and cleanup:
+  `/private/tmp/vless4d2-upstream/xhttp-split-freedom-timeout-4e/report.json`.
 - Invalid-user accepted-path close: `/private/tmp/vless4d2-upstream/xhttp-invalid-user-final/report.json`.
 - Native UDP, Mux, XUDP over XHTTP: `/private/tmp/vless4d2-upstream/xhttp-combinations-final/report.json`.
 
