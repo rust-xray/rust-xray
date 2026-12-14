@@ -530,8 +530,8 @@ phase_download_100mb() {
 
 phase_wrong_uuid() {
   local client
-  client="$(client_config wrong-uuid "xtls-rprx-vision" "22222222-2222-2222-2222-222222222222")"
-  smoke_start_stack "${SERVER_VISION}" "${client}"
+  client="$(client_config wrong-uuid "" "22222222-2222-2222-2222-222222222222")"
+  smoke_start_stack "${SERVER_EMPTY}" "${client}"
   smoke_expect_curl_fail "wrong-uuid-rejected" -m 20 "${SMOKE_QUICK_URL}"
   smoke_log_contains "unknown vless client id" || smoke_log_contains "REALITY accepted path failed"
 }

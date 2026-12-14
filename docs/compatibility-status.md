@@ -1,7 +1,7 @@
 # Compatibility status
 
 **Branch:** `experiment`<br>
-**rust-xray published closure baseline:** `2b1dcd6e36f2efa23dcc3a62dab173c9136e7051`<br>
+**VLESS-4F.5E source baseline:** `ed4eeff478c21e6290cde9b3ebf48da2ab669c72`<br>
 **Xray-core reference:** [XTLS/Xray-core](https://github.com/XTLS/Xray-core)
 `main` at `52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120` (v26.9.9)<br>
 **REALITY reference:** [XTLS/REALITY](https://github.com/XTLS/REALITY)
@@ -39,12 +39,14 @@ VLESS-4F.3 overall, 4F.4A, 4F.4B, 4F.4C, and scoped VLESS-4F.4D are READY.
 VLESS-4F.4E closes the supported integration scope, including the split-session
 XHTTP Freedom timeout and response-worker cleanup correction. These are
 bounded closures with pinned source comparison, deterministic regressions, and
-pinned-client runs; they do not claim complete Xray parity. VLESS-4F.5A, 5B,
-and 5C are READY. The 5C actual-resumption matrix passed all 24
-native, xorpub, and random appearance/path candidates with a distinct new
-accepted REALITY connection and server-confirmed Encryption 0RTT. VLESS-4F.5D,
-5E, and 4F.6 remain pending, so VLESS-4F.5 and VLESS-4F overall remain
-NOT_READY.
+pinned-client runs; they do not claim complete Xray parity. VLESS-4F.5A through
+5E and VLESS-4F.5 overall are READY for their recorded supported scope. The 5C
+actual-resumption matrix passed all 24 native, xorpub, and random
+appearance/path candidates with a distinct new accepted REALITY connection
+and server-confirmed Encryption 0RTT. The 5E closure reran all eight plain
+VLESS rows and all 24 fresh Encryption 1RTT rows on one final release, then
+retained 5C/5D evidence only after exact release digest equivalence. VLESS-4F.6
+is next; overall VLESS-4F remains NOT_READY until that stage is complete.
 
 See [VLESS-4F.4E](development/vless-4f-closure.md#vless-4f4e--integration-final-closure)
 for the final supported integration evidence, current release provenance, and

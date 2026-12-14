@@ -1,8 +1,10 @@
 # XHTTP Compatibility Notes
 
-Status as of VLESS-4F.5D (2026-12-13). This is a scoped server-side
-integration record. XHTTP modes remain experimental; this document does not
-claim full Xray transport parity.
+Status as of VLESS-4F.5E (2026-12-14). All 18 accepted 5D HTTP/2-over-REALITY
+positive rows remain applicable because the final release SHA-256 exactly
+matches the accepted 5C/5D artifact. This is a scoped server-side integration
+record. XHTTP modes remain experimental; this document does not claim full
+Xray transport parity.
 
 ## Pinned upstream behavior
 

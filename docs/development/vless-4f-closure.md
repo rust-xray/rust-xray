@@ -1,6 +1,6 @@
 # VLESS-4F Forward VLESS Closure Record
 
-## Latest closure status — VLESS-4F.5C (2026-12-13)
+## Latest closure status — VLESS-4F.5E (2026-12-14)
 
 - VLESS-4F.0 through VLESS-4F.2: **READY**.
 - VLESS-4F.3A, VLESS-4F.3B, VLESS-4F.3C.1–3, VLESS-4F.3C overall, and
@@ -38,9 +38,11 @@
   transport closure.
 - VLESS-4F.4E and VLESS-4F.4 overall: **READY** for the documented supported
   integration scope.
-- VLESS-4F.5A, 5B, and 5C: **READY** for their recorded scoped matrices.
-  VLESS-4F.5 overall remains **NOT_READY** pending 5D and 5E; VLESS-4F overall
-  remains **NOT_READY** pending 5D, 5E, and 4F.6.
+- VLESS-4F.5A through 5E and VLESS-4F.5 overall: **READY** for the recorded
+  supported scope. 5A/5B were rerun on the final release; 5C/5D evidence was
+  retained after exact release-artifact equivalence was verified.
+- VLESS-4F.6: **NEXT**. VLESS-4F overall remains **NOT_READY** until that
+  separate stage is complete.
 
 ## Status
 
@@ -55,8 +57,9 @@
   section below.
 - VLESS-4F.4E and VLESS-4F.4 overall: **READY**, scoped as recorded in 4E
   below.
-- VLESS-4F.5A, 5B, and 5C: **READY**; 5D and 5E remain pending. VLESS-4F.5
-  and overall VLESS-4F remain **NOT_READY**; 4F.6 also remains pending.
+- VLESS-4F.5A, 5B, 5C, 5D, 5E, and VLESS-4F.5 overall: **READY** for their
+  recorded supported scope. VLESS-4F.6 is next; overall VLESS-4F remains
+  **NOT_READY** until 4F.6 is complete.
 
 ## Historical VLESS-4F.0/4F.1 repository state
 
@@ -5000,3 +5003,366 @@ source on both legs. No forwarded-address header was trusted.
 VLESS-4F.5D is **READY** for its scoped HTTP/2-over-REALITY and dynamic-runtime
 matrix. VLESS-4F.5 overall and VLESS-4F overall remain **NOT_READY** pending
 5E and 4F.6. Do not begin 5E as part of this stage.
+
+
+## VLESS-4F.5E — Final release evidence reconciliation
+
+**Status: READY (2026-12-14), for the recorded VLESS-4F.5 supported scope.**
+This closes VLESS-4F.5E and VLESS-4F.5. VLESS-4F.6 is NEXT; overall VLESS-4F
+remains NOT_READY. No 4F.6 canonical smoke runs were started. This status is
+not a claim of absolute Xray-core parity or production readiness.
+
+### 1. Baseline, remote, and final worktree
+
+- Before any edits, branch `experiment` was clean at
+  `ed4eeff478c21e6290cde9b3ebf48da2ab669c72`
+  (`test(xhttp): close 5D interoperability matrix`). `origin/experiment` was
+  refreshed from `git@github.com:rust-xray/rust-xray.git`; actual remote HEAD
+  matched local HEAD, divergence `0 0`. This is the independently verified
+  published 5D baseline supplied for this task. Previous HEAD was
+  `89fde31a69d1da910ec45674a2ca213e658cdbec`. No reset, merge, rebase, commit,
+  or push occurred.
+- Actual source HEAD is `ed4eeff478c21e6290cde9b3ebf48da2ab669c72`. Starting
+  source state exactly matched the published baseline. The final working tree
+  contains only the 5E harness changes and reconciliation documentation listed
+  at the end of this ledger; production Rust and test source are unchanged in 5E.
+- Origin remains configured as the repository SSH remote. All port/process
+  checks below were scoped to PIDs and ports found in 5E-owned artifacts.
+
+### 2. Pinned upstream and final executable provenance
+
+| Artifact | Identity and verification |
+| --- | --- |
+| Xray-core | Version 26.9.9, commit `52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120`; pinned source checkout `/private/tmp/vless4d2-upstream/xray-core` |
+| REALITY | Commit `8cdf7bf9c7f09cb9814bf08c3eb877f68b85fba8`; pinned reference source in the accepted upstream checkout/module cache |
+| Official client | Unmodified Xray 26.9.9, commit `52a412d`, `darwin/arm64`; `/private/tmp/vless4e-upstream/official-client/xray`; SHA-256 `7616e4d8d5b8bedaee14ebe167954e24f35ccea58cdb941600e2ff76509fc31c` |
+| Official archive | `/private/tmp/vless4e-upstream/Xray-macos-arm64-v8a-v26.9.9.zip`; SHA-256 `b7cf765d60ccc703853d4218c49a1eacc5bca764543b9540bdeaf45c951afc7d` |
+| Rust release | `/Users/iphizic/code/rust-xray/target/release/rust-xray`; SHA-256 `e152f2f3ef23850d562e5435fd5fecc43d840a496f554ecdf067941414722929`; Mach-O arm64 |
+| Toolchain | `rustc 1.97.1 (8bab26f4f 2026-07-14)`, Cargo `1.97.1 (c980f4866 2026-06-30)`, host `aarch64-apple-darwin`, macOS 27.2.0 arm64 |
+| Build | `cargo build --release`; release/optimized profile; default features (`default = []`) |
+| Lockfile | `Cargo.lock` SHA-256 `5e0894cbd1e755cf06105c7b8f986912197ec881391eb97e271c168b05185dcb` |
+| Harness | Current 5E working-tree SHA-256: `run-live-mux-smoke.sh` `6bc2a19818d9cf4bfbff57ea4f18792657ccb6dec47513d7a1784b1ba807db59`; `mux-probe.py` `50e0b1c1a175955cd46e847a91c24e6db559ec943d5b62ab34d0b421bd629284`; `run-live-smoke.sh` `25cf39441e166214835bec80d28d92e8e680e185cab4784a86d7dc84ca6da129` |
+| Additional runner inputs | `run-live-vless-encryption-smoke.sh` `6954c6abd02abf60186a128c1f551d5a55807478db33db515b3f1dcf9fc5368f`; shared `smoke-lib.sh` `e65a55157ef4582ea68d89614787b9ea430ad461582d5f866de3dee2c1ca2304`; `udp-probes.py` `a749496c3592e374e5a1fc6f12d5e01c777d755f63353634559931abd0920305`; `local-udp-services.py` `2090310a87dd770cc345c63f571eb9e884dcdfab33d459a949fe7a4daea5620a`; `reality-target-server.py` `d866c13b85337afb39e76ba2a1349e3512b389044cc273f6bdece601fd237e35`; `fallback-tcp-servers.py` `bec620995e9ac9a29219702673aeb9aef6bc260998bd6b660ed809e2e7757bcf` |
+
+The rebuilt 5E release reproduced the accepted 5C/5D digest exactly. Identity
+`R2` below means the full release digest in this table; identity `C1` means the
+full official-client path and digest in this table. The user-provided historical
+5A/5B release digest `d56a182364cd902d25b2e156e5ad9dd194aeac4b32767bfebbc8a9306018b231`
+remains in those stage ledgers. That old executable was unavailable for a new
+rehash and is not misrepresented as the executable used by these fresh 5E
+reruns. None of the live rows below used the installed Xray 26.3.27.
+
+### 3. Production impact and evidence applicability
+
+The only production Rust change between 5B HEAD
+`b9b62dffcf59a8364f00257bb47744fa508556ae` and the corrected 5C HEAD
+`89fde31a69d1da910ec45674a2ca213e658cdbec` is the 5C fix in
+`src/vless/encryption/server.rs`: the 16-byte random-mode resumed-0RTT prewrite
+is emitted separately, and per-frame XOR begins at offset zero. The old
+stream-level 16-byte skip is not used. The correction fixes resumed random-mode
+download framing; it does not change ordinary VLESS, fresh 1RTT, native/xorpub
+appearance, routing, accounting, or XHTTP. The exact-frame regression
+`zero_rtt_random_download_uses_frame_level_xor_after_prewrite` remains in place.
+
+The 5C change also updated only Encryption test sources
+(`tests/unit/vless/encryption/client_sim.rs`, `runtime_integration.rs`, and
+`zero_rtt_runtime.rs`). Published 5D changed no production Rust source; it
+added tests and updated documentation/harness. 5E changed three live-harness
+files and these reconciliation documents; there are no 5E production or test
+source changes. Thus: (a) fresh 5A/5B evidence was deliberately rerun on R2;
+(b) all 24 actual-resume 5C rows remain applicable because R2 equals the
+accepted 5C/5D binary and the focused random-frame correction was rerun; and
+(c) all 18 5D XHTTP rows remain applicable because R2 equals the 5D binary and
+no relevant XHTTP/API production or test assertion changed.
+
+### 4. Consolidated 74-row principal positive matrix
+
+The inventory is exactly 8 plain VLESS + 24 fresh Encryption 1RTT + 24 actual
+resumed Encryption 0RTT + 18 XHTTP HTTP/2 over REALITY rows. All row IDs below
+are unique. `C1/R2` in each row resolves to the exact full hashes in the
+provenance table. Every row is `REQUIRED_SUPPORTED / PASS`; expected result is
+exact payload/data-path success, the stated selected route/accounting, and the
+recorded lifecycle. `N/A` means the protocol dimension does not apply.
+Evidence origin is explicitly `fresh 5E rerun` or `retained equivalent-artifact`.
+
+| Stage / original ID | Transport, appearance, flow, actual command and runtime path | XHTTP requested / observed | Encryption handshake | Expected / observed; exact payload evidence | Route and accounting evidence | Lifecycle evidence | Client / release | Evidence origin; artifact; final classification |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 5A/A01 | raw/TCP + REALITY; N/A (no VLESS Encryption); flow `empty`; command `Tcp`; shared routed ordinary TCP stream | N/A | REALITY TLS 1.3 accepted; Encryption N/A | Expected exact supported data path; observed PASS. exact 65,536-byte request/response; SHA-256 `0bca3b5b2577c1341e7c61a10d9b664333ab04ed8976c8b594a75353dc2fb0ef` | selected `mux-alt-direct` 65,536/65,536; user positive; default 0/0 | client/server 0; target 143; accepted path and logical EOF complete | C1 / R2 | fresh 5E rerun; `/private/tmp/vless4f5e-live/A01-plain-tcp-final`; REQUIRED_SUPPORTED / PASS |
+| 5A/A02 | raw/TCP + REALITY; N/A (no VLESS Encryption); flow `xtls-rprx-vision`; command `Tcp`; Vision padded-to-direct relay | N/A | REALITY TLS 1.3 accepted; Encryption N/A | Expected exact supported data path; observed PASS. exact 65,536-byte body/response; SHA-256 `0bca3b5b2577c1341e7c61a10d9b664333ab04ed8976c8b594a75353dc2fb0ef` | Vision marker observed; selected `mux-alt-direct` 65,536/65,536; user positive; default 0/0 | client/server 0; target 143; Vision relay and accepted path complete | C1 / R2 | fresh 5E rerun; `/private/tmp/vless4f5e-live/A02-vision-tcp-final`; REQUIRED_SUPPORTED / PASS |
+| 5A/A03 | raw/TCP + REALITY; N/A (no VLESS Encryption); flow `empty`; command `Udp`; native VLESS UDP relay (no Mux) | N/A | REALITY TLS 1.3 accepted; Encryption N/A | Expected exact supported data path; observed PASS. three exact datagrams with boundaries 1/17/255 bytes | selected `mux-alt-direct` 273/294; user positive; default 0/0 | client/server/probe 0; target 143; UDP association closed | C1 / R2 | fresh 5E rerun; `/private/tmp/vless4f5e-live/A03-native-udp-final`; REQUIRED_SUPPORTED / PASS |
+| 5A/A04 | raw/TCP + REALITY; N/A (no VLESS Encryption); flow `empty`; command `Mux`; two independent Mux TCP children | N/A | REALITY TLS 1.3 accepted; Encryption N/A | Expected exact supported data path; observed PASS. two distinct child IDs/target ports; exact request/response bytes | selected `mux-alt-direct` 63/63; default 0/0 | client/server/probe 0; independent child EOF and survivor; target 143; parent complete | C1 / R2 | fresh 5E rerun; `/private/tmp/vless4f5e-live/A04-mux-tcp`; REQUIRED_SUPPORTED / PASS |
+| 5A/A05 | raw/TCP + REALITY; N/A (no VLESS Encryption); flow `empty`; command `Mux`; two Generic Mux UDP associations (no GlobalID) | N/A | REALITY TLS 1.3 accepted; Encryption N/A | Expected exact supported data path; observed PASS. exact datagrams, sizes 1/17/128 and 3/33/255 | selected `mux-alt-direct` 463/477; default 0/0 | client/server/probe 0; independent association end/survivor; target 143 | C1 / R2 | fresh 5E rerun; `/private/tmp/vless4f5e-live/A05-generic-mux-udp`; REQUIRED_SUPPORTED / PASS |
+| 5A/A06 | raw/TCP + REALITY; N/A (no VLESS Encryption); flow `empty`; command `Mux`; two XUDP associations with distinct GlobalIDs | N/A | REALITY TLS 1.3 accepted; Encryption N/A | Expected exact supported data path; observed PASS. exact variable datagrams and boundaries | selected `mux-alt-direct` 463/477; default 0/0 | client/server/probe 0; detach/grace/sweep expiry observed; target 143 | C1 / R2 | fresh 5E rerun; `/private/tmp/vless4f5e-live/A06-xudp`; REQUIRED_SUPPORTED / PASS |
+| 5A/A07 | raw/TCP + REALITY; N/A (no VLESS Encryption); flow `xtls-rprx-vision`; command `Mux`; Vision plus XUDP GlobalID children | N/A | REALITY TLS 1.3 accepted; Encryption N/A | Expected exact supported data path; observed PASS. Vision flow marker; exact XUDP datagrams and distinct IDs | selected `mux-alt-direct` 463/477; user positive; default 0/0 | client/server/probe 0; XUDP expiry and parent cleanup; targets 143 | C1 / R2 | fresh 5E rerun; `/private/tmp/vless4f5e-live/A07-vision-xudp`; REQUIRED_SUPPORTED / PASS |
+| 5A/A08 | raw/TCP + REALITY; N/A (no VLESS Encryption); flow `empty`; command `Mux`; one parent with concurrent TCP and Generic UDP children | N/A | REALITY TLS 1.3 accepted; Encryption N/A | Expected exact supported data path; observed PASS. distinct child IDs; exact TCP body and UDP datagram boundaries | selected `mux-alt-direct` 526/540; default 0/0 | client/server/probe 0; independent child end/survivor and parent cleanup; target 143 | C1 / R2 | fresh 5E rerun; `/private/tmp/vless4f5e-live/A08-mixed-mux`; REQUIRED_SUPPORTED / PASS |
+| 5B/B01-N | raw/TCP + REALITY; native; flow `empty`; command `Tcp`; encrypted ordinary TCP relay | N/A | fresh Encryption 1RTT; server completion marker; not resumed 0RTT | Expected exact supported data path; observed PASS. exact 65,536-byte bidirectional body; SHA-256 `0bca3b5b2577c1341e7c61a10d9b664333ab04ed8976c8b594a75353dc2fb0ef` | selected `matrix-freedom` and authenticated user positive; `matrix-blackhole` 0/0 | official client/server/probe 0; target 143; clean relay EOF | C1 / R2 | fresh 5E rerun; `/private/tmp/vless4f5e-live/B1-process-native`; REQUIRED_SUPPORTED / PASS |
+| 5B/B01-X | raw/TCP + REALITY; xorpub; flow `empty`; command `Tcp`; encrypted ordinary TCP relay | N/A | fresh Encryption 1RTT; server completion marker; not resumed 0RTT | Expected exact supported data path; observed PASS. exact 65,536-byte bidirectional body; SHA-256 `0bca3b5b2577c1341e7c61a10d9b664333ab04ed8976c8b594a75353dc2fb0ef` | selected `matrix-freedom` and authenticated user positive; `matrix-blackhole` 0/0 | official client/server/probe 0; target 143; clean relay EOF | C1 / R2 | fresh 5E rerun; `/private/tmp/vless4f5e-live/B1-process-xorpub`; REQUIRED_SUPPORTED / PASS |
+| 5B/B01-R | raw/TCP + REALITY; random; flow `empty`; command `Tcp`; encrypted ordinary TCP relay | N/A | fresh Encryption 1RTT; server completion marker; not resumed 0RTT | Expected exact supported data path; observed PASS. exact 65,536-byte bidirectional body; SHA-256 `0bca3b5b2577c1341e7c61a10d9b664333ab04ed8976c8b594a75353dc2fb0ef` | selected `matrix-freedom` and authenticated user positive; `matrix-blackhole` 0/0 | official client/server/probe 0; target 143; clean relay EOF | C1 / R2 | fresh 5E rerun; `/private/tmp/vless4f5e-live/B1-process-random`; REQUIRED_SUPPORTED / PASS |
+| 5B/B02-N | raw/TCP + REALITY; native; flow `xtls-rprx-vision`; command `Tcp`; encrypted Vision relay | N/A | fresh Encryption 1RTT; server completion marker; not resumed 0RTT | Expected exact supported data path; observed PASS. exact 65,536-byte body and response; SHA-256 `0bca3b5b2577c1341e7c61a10d9b664333ab04ed8976c8b594a75353dc2fb0ef` | selected Freedom and user positive; default Blackhole 0/0; Vision flow marker | client/server/probe 0; target 143; Vision relay complete | C1 / R2 | fresh 5E rerun; `/private/tmp/vless4f5e-live/B1-process-native`; REQUIRED_SUPPORTED / PASS |
+| 5B/B02-X | raw/TCP + REALITY; xorpub; flow `xtls-rprx-vision`; command `Tcp`; encrypted Vision relay | N/A | fresh Encryption 1RTT; server completion marker; not resumed 0RTT | Expected exact supported data path; observed PASS. exact 65,536-byte body and response; SHA-256 `0bca3b5b2577c1341e7c61a10d9b664333ab04ed8976c8b594a75353dc2fb0ef` | selected Freedom and user positive; default Blackhole 0/0; Vision flow marker | client/server/probe 0; target 143; Vision relay complete | C1 / R2 | fresh 5E rerun; `/private/tmp/vless4f5e-live/B1-process-xorpub`; REQUIRED_SUPPORTED / PASS |
+| 5B/B02-R | raw/TCP + REALITY; random; flow `xtls-rprx-vision`; command `Tcp`; encrypted Vision relay | N/A | fresh Encryption 1RTT; server completion marker; not resumed 0RTT | Expected exact supported data path; observed PASS. exact 65,536-byte body and response; SHA-256 `0bca3b5b2577c1341e7c61a10d9b664333ab04ed8976c8b594a75353dc2fb0ef` | selected Freedom and user positive; default Blackhole 0/0; Vision flow marker | client/server/probe 0; target 143; Vision relay complete | C1 / R2 | fresh 5E rerun; `/private/tmp/vless4f5e-live/B1-process-random`; REQUIRED_SUPPORTED / PASS |
+| 5B/B03-N | raw/TCP + REALITY; native; flow `empty`; command `Udp`; native VLESS UDP (not Mux) | N/A | fresh Encryption 1RTT; server completion marker; not resumed 0RTT | Expected exact supported data path; observed PASS. exact datagrams and boundaries 1/17/255 | selected Freedom and user positive; default Blackhole 0/0 | client/server/probe 0; target 143; association cancelled/released | C1 / R2 | fresh 5E rerun; `/private/tmp/vless4f5e-live/B1-process-native`; REQUIRED_SUPPORTED / PASS |
+| 5B/B03-X | raw/TCP + REALITY; xorpub; flow `empty`; command `Udp`; native VLESS UDP (not Mux) | N/A | fresh Encryption 1RTT; server completion marker; not resumed 0RTT | Expected exact supported data path; observed PASS. exact datagrams and boundaries 1/17/255 | selected Freedom and user positive; default Blackhole 0/0 | client/server/probe 0; target 143; association cancelled/released | C1 / R2 | fresh 5E rerun; `/private/tmp/vless4f5e-live/B1-process-xorpub`; REQUIRED_SUPPORTED / PASS |
+| 5B/B03-R | raw/TCP + REALITY; random; flow `empty`; command `Udp`; native VLESS UDP (not Mux) | N/A | fresh Encryption 1RTT; server completion marker; not resumed 0RTT | Expected exact supported data path; observed PASS. exact datagrams and boundaries 1/17/255 | selected Freedom and user positive; default Blackhole 0/0 | client/server/probe 0; target 143; association cancelled/released | C1 / R2 | fresh 5E rerun; `/private/tmp/vless4f5e-live/B1-process-random`; REQUIRED_SUPPORTED / PASS |
+| 5B/B04-N | raw/TCP + REALITY; native; flow `empty`; command `Mux`; two concurrent Mux TCP children | N/A | fresh Encryption 1RTT; server completion marker; not resumed 0RTT | Expected exact supported data path; observed PASS. exact child bodies and distinct child identities | selected Freedom/user positive; default 0/0 | client/server/probe 0; independent child lifecycle and parent cleanup; targets 143 | C1 / R2 | fresh 5E rerun; `/private/tmp/vless4f5e-live/B1-process-native`; REQUIRED_SUPPORTED / PASS |
+| 5B/B04-X | raw/TCP + REALITY; xorpub; flow `empty`; command `Mux`; two concurrent Mux TCP children | N/A | fresh Encryption 1RTT; server completion marker; not resumed 0RTT | Expected exact supported data path; observed PASS. exact child bodies and distinct child identities | selected Freedom/user positive; default 0/0 | client/server/probe 0; independent child lifecycle and parent cleanup; targets 143 | C1 / R2 | fresh 5E rerun; `/private/tmp/vless4f5e-live/B1-process-xorpub`; REQUIRED_SUPPORTED / PASS |
+| 5B/B04-R | raw/TCP + REALITY; random; flow `empty`; command `Mux`; two concurrent Mux TCP children | N/A | fresh Encryption 1RTT; server completion marker; not resumed 0RTT | Expected exact supported data path; observed PASS. exact child bodies and distinct child identities | selected Freedom/user positive; default 0/0 | client/server/probe 0; independent child lifecycle and parent cleanup; targets 143 | C1 / R2 | fresh 5E rerun; `/private/tmp/vless4f5e-live/B1-process-random`; REQUIRED_SUPPORTED / PASS |
+| 5B/B05-N | raw/TCP + REALITY; native; flow `empty`; command `Mux`; Generic Mux UDP; no GlobalID | N/A | fresh Encryption 1RTT; server completion marker; not resumed 0RTT | Expected exact supported data path; observed PASS. two isolated associations and exact variable datagrams | selected Freedom/user positive; default 0/0 | client/server/probe 0; independent end/survivor and parent cleanup | C1 / R2 | fresh 5E rerun; `/private/tmp/vless4f5e-live/B1-process-native`; REQUIRED_SUPPORTED / PASS |
+| 5B/B05-X | raw/TCP + REALITY; xorpub; flow `empty`; command `Mux`; Generic Mux UDP; no GlobalID | N/A | fresh Encryption 1RTT; server completion marker; not resumed 0RTT | Expected exact supported data path; observed PASS. two isolated associations and exact variable datagrams | selected Freedom/user positive; default 0/0 | client/server/probe 0; independent end/survivor and parent cleanup | C1 / R2 | fresh 5E rerun; `/private/tmp/vless4f5e-live/B1-process-xorpub`; REQUIRED_SUPPORTED / PASS |
+| 5B/B05-R | raw/TCP + REALITY; random; flow `empty`; command `Mux`; Generic Mux UDP; no GlobalID | N/A | fresh Encryption 1RTT; server completion marker; not resumed 0RTT | Expected exact supported data path; observed PASS. two isolated associations and exact variable datagrams | selected Freedom/user positive; default 0/0 | client/server/probe 0; independent end/survivor and parent cleanup | C1 / R2 | fresh 5E rerun; `/private/tmp/vless4f5e-live/B1-process-random`; REQUIRED_SUPPORTED / PASS |
+| 5B/B06-N | raw/TCP + REALITY; native; flow `empty`; command `Mux`; XUDP children with distinct GlobalIDs | N/A | fresh Encryption 1RTT; server completion marker; not resumed 0RTT | Expected exact supported data path; observed PASS. exact variable datagrams and boundaries | selected Freedom/user positive; default 0/0 | client/server/probe 0; detach/grace/sweep markers and cleanup | C1 / R2 | fresh 5E rerun; `/private/tmp/vless4f5e-live/B1-process-native`; REQUIRED_SUPPORTED / PASS |
+| 5B/B06-X | raw/TCP + REALITY; xorpub; flow `empty`; command `Mux`; XUDP children with distinct GlobalIDs | N/A | fresh Encryption 1RTT; server completion marker; not resumed 0RTT | Expected exact supported data path; observed PASS. exact variable datagrams and boundaries | selected Freedom/user positive; default 0/0 | client/server/probe 0; detach/grace/sweep markers and cleanup | C1 / R2 | fresh 5E rerun; `/private/tmp/vless4f5e-live/B1-process-xorpub`; REQUIRED_SUPPORTED / PASS |
+| 5B/B06-R | raw/TCP + REALITY; random; flow `empty`; command `Mux`; XUDP children with distinct GlobalIDs | N/A | fresh Encryption 1RTT; server completion marker; not resumed 0RTT | Expected exact supported data path; observed PASS. exact variable datagrams and boundaries | selected Freedom/user positive; default 0/0 | client/server/probe 0; detach/grace/sweep markers and cleanup | C1 / R2 | fresh 5E rerun; `/private/tmp/vless4f5e-live/B1-process-random`; REQUIRED_SUPPORTED / PASS |
+| 5B/B07-N | raw/TCP + REALITY; native; flow `xtls-rprx-vision`; command `Mux`; Vision plus XUDP children | N/A | fresh Encryption 1RTT; server completion marker; not resumed 0RTT | Expected exact supported data path; observed PASS. Vision flow and GlobalIDs; exact datagrams | selected Freedom/user positive; default 0/0 | client/server/probe 0; associations and parent clean | C1 / R2 | fresh 5E rerun; `/private/tmp/vless4f5e-live/B1-process-native`; REQUIRED_SUPPORTED / PASS |
+| 5B/B07-X | raw/TCP + REALITY; xorpub; flow `xtls-rprx-vision`; command `Mux`; Vision plus XUDP children | N/A | fresh Encryption 1RTT; server completion marker; not resumed 0RTT | Expected exact supported data path; observed PASS. Vision flow and GlobalIDs; exact datagrams | selected Freedom/user positive; default 0/0 | client/server/probe 0; associations and parent clean | C1 / R2 | fresh 5E rerun; `/private/tmp/vless4f5e-live/B1-process-xorpub`; REQUIRED_SUPPORTED / PASS |
+| 5B/B07-R | raw/TCP + REALITY; random; flow `xtls-rprx-vision`; command `Mux`; Vision plus XUDP children | N/A | fresh Encryption 1RTT; server completion marker; not resumed 0RTT | Expected exact supported data path; observed PASS. Vision flow and GlobalIDs; exact datagrams | selected Freedom/user positive; default 0/0 | client/server/probe 0; associations and parent clean | C1 / R2 | fresh 5E rerun; `/private/tmp/vless4f5e-live/B1-process-random`; REQUIRED_SUPPORTED / PASS |
+| 5B/B08-N | raw/TCP + REALITY; native; flow `empty`; command `Mux`; same-parent mixed TCP and Generic UDP children | N/A | fresh Encryption 1RTT; server completion marker; not resumed 0RTT | Expected exact supported data path; observed PASS. two TCP and two UDP children; exact TCP body and datagrams 1/17/128 and 3/33/255/26 | selected Freedom/user positive; default 0/0 | client/server/probe 0; child isolation/independent end and parent cleanup; targets 143 | C1 / R2 | fresh 5E rerun; `/private/tmp/vless4f5e-live/B08-native`; REQUIRED_SUPPORTED / PASS |
+| 5B/B08-X | raw/TCP + REALITY; xorpub; flow `empty`; command `Mux`; same-parent mixed TCP and Generic UDP children | N/A | fresh Encryption 1RTT; server completion marker; not resumed 0RTT | Expected exact supported data path; observed PASS. two TCP and two UDP children; exact TCP body and datagrams 1/17/128 and 3/33/255/26 | selected Freedom/user positive; default 0/0 | client/server/probe 0; child isolation/independent end and parent cleanup; targets 143 | C1 / R2 | fresh 5E rerun; `/private/tmp/vless4f5e-live/B08-xorpub`; REQUIRED_SUPPORTED / PASS |
+| 5B/B08-R | raw/TCP + REALITY; random; flow `empty`; command `Mux`; same-parent mixed TCP and Generic UDP children | N/A | fresh Encryption 1RTT; server completion marker; not resumed 0RTT | Expected exact supported data path; observed PASS. two TCP and two UDP children; exact TCP body and datagrams 1/17/128 and 3/33/255/26 | selected Freedom/user positive; default 0/0 | client/server/probe 0; child isolation/independent end and parent cleanup; targets 143 | C1 / R2 | fresh 5E rerun; `/private/tmp/vless4f5e-live/B08-random`; REQUIRED_SUPPORTED / PASS |
+| 5C/C01-N | raw/TCP + REALITY; native; flow `empty`; command `Tcp`; encrypted ordinary TCP relay | N/A | actual resumed Encryption 0RTT accepted by server on distinct new REALITY connection | Expected exact supported data path; observed PASS. exact 65,536-byte request/response; SHA-256 `0bca3b5b2577c1341e7c61a10d9b664333ab04ed8976c8b594a75353dc2fb0ef` | selected `matrix-freedom` and user counters positive; `matrix-blackhole` 0/0 | same official-client PID performed ticket 1RTT then new REALITY connection; conn_id 3 accepted resume; clean close | C1 / R2 | retained equivalent-artifact; `/private/tmp/vless4f5c-c01-native-r1`; REQUIRED_SUPPORTED / PASS |
+| 5C/C01-X | raw/TCP + REALITY; xorpub; flow `empty`; command `Tcp`; encrypted ordinary TCP relay | N/A | actual resumed Encryption 0RTT accepted by server on distinct new REALITY connection | Expected exact supported data path; observed PASS. exact 65,536-byte request/response; SHA-256 `0bca3b5b2577c1341e7c61a10d9b664333ab04ed8976c8b594a75353dc2fb0ef` | selected `matrix-freedom` and user counters positive; `matrix-blackhole` 0/0 | same official-client PID performed ticket 1RTT then new REALITY connection; conn_id 3 accepted resume; clean close | C1 / R2 | retained equivalent-artifact; `/private/tmp/vless4f5c-c01-xorpub-r1`; REQUIRED_SUPPORTED / PASS |
+| 5C/C01-R | raw/TCP + REALITY; random; flow `empty`; command `Tcp`; encrypted ordinary TCP relay | N/A | actual resumed Encryption 0RTT accepted by server on distinct new REALITY connection | Expected exact supported data path; observed PASS. exact 65,536-byte request/response; SHA-256 `0bca3b5b2577c1341e7c61a10d9b664333ab04ed8976c8b594a75353dc2fb0ef` | selected `matrix-freedom` and user counters positive; `matrix-blackhole` 0/0 | same official-client PID performed ticket 1RTT then new REALITY connection; conn_id 3 accepted resume; clean close | C1 / R2 | retained equivalent-artifact; `/private/tmp/vless4f5c-c01-random-fixed`; REQUIRED_SUPPORTED / PASS |
+| 5C/C02-N | raw/TCP + REALITY; native; flow `xtls-rprx-vision`; command `Tcp`; encrypted Vision relay | N/A | actual resumed Encryption 0RTT accepted by server on distinct new REALITY connection | Expected exact supported data path; observed PASS. exact 65,536-byte response; same deterministic TCP hash | selected Freedom/user positive; default 0/0 | same-process ticket then new accepted connection; server 0RTT accepted; clean close | C1 / R2 | retained equivalent-artifact; `/private/tmp/vless4f5c-c02-native`; REQUIRED_SUPPORTED / PASS |
+| 5C/C02-X | raw/TCP + REALITY; xorpub; flow `xtls-rprx-vision`; command `Tcp`; encrypted Vision relay | N/A | actual resumed Encryption 0RTT accepted by server on distinct new REALITY connection | Expected exact supported data path; observed PASS. exact 65,536-byte response; same deterministic TCP hash | selected Freedom/user positive; default 0/0 | same-process ticket then new accepted connection; server 0RTT accepted; clean close | C1 / R2 | retained equivalent-artifact; `/private/tmp/vless4f5c-c02-xorpub`; REQUIRED_SUPPORTED / PASS |
+| 5C/C02-R | raw/TCP + REALITY; random; flow `xtls-rprx-vision`; command `Tcp`; encrypted Vision relay | N/A | actual resumed Encryption 0RTT accepted by server on distinct new REALITY connection | Expected exact supported data path; observed PASS. exact 65,536-byte response; same deterministic TCP hash | selected Freedom/user positive; default 0/0 | same-process ticket then new accepted connection; server 0RTT accepted; clean close | C1 / R2 | retained equivalent-artifact; `/private/tmp/vless4f5c-c02-random`; REQUIRED_SUPPORTED / PASS |
+| 5C/C03-N | raw/TCP + REALITY; native; flow `empty`; command `Udp`; native VLESS UDP, no Mux | N/A | actual resumed Encryption 0RTT accepted by server on distinct new REALITY connection | Expected exact supported data path; observed PASS. four exact datagrams 1/17/255/1,024 bytes; representative IPv6 `[::1]` row also passed | selected Freedom/user positive; default 0/0 | same-process ticket then new connection; association released; client/server 0; target 143 | C1 / R2 | retained equivalent-artifact; `/private/tmp/vless4f5c-c03-native-rerun`; REQUIRED_SUPPORTED / PASS |
+| 5C/C03-X | raw/TCP + REALITY; xorpub; flow `empty`; command `Udp`; native VLESS UDP, no Mux | N/A | actual resumed Encryption 0RTT accepted by server on distinct new REALITY connection | Expected exact supported data path; observed PASS. four exact datagrams 1/17/255/1,024 bytes | selected Freedom/user positive; default 0/0 | same-process ticket then new connection; association released; client/server 0; target 143 | C1 / R2 | retained equivalent-artifact; `/private/tmp/vless4f5c-c03-xorpub`; REQUIRED_SUPPORTED / PASS |
+| 5C/C03-R | raw/TCP + REALITY; random; flow `empty`; command `Udp`; native VLESS UDP, no Mux | N/A | actual resumed Encryption 0RTT accepted by server on distinct new REALITY connection | Expected exact supported data path; observed PASS. four exact datagrams 1/17/255/1,024 bytes | selected Freedom/user positive; default 0/0 | same-process ticket then new connection; association released; client/server 0; target 143 | C1 / R2 | retained equivalent-artifact; `/private/tmp/vless4f5c-c03-random`; REQUIRED_SUPPORTED / PASS |
+| 5C/C04-N | raw/TCP + REALITY; native; flow `empty`; command `Mux`; two Mux TCP children | N/A | actual resumed Encryption 0RTT accepted by server on distinct new REALITY connection | Expected exact supported data path; observed PASS. two exact 65,536-byte child bodies; distinct child IDs | selected Freedom/user positive; default 0/0 | new resumed Mux parent; independent child completion and parent cleanup | C1 / R2 | retained equivalent-artifact; `/private/tmp/vless4f5c-c04-native-final`; REQUIRED_SUPPORTED / PASS |
+| 5C/C04-X | raw/TCP + REALITY; xorpub; flow `empty`; command `Mux`; two Mux TCP children | N/A | actual resumed Encryption 0RTT accepted by server on distinct new REALITY connection | Expected exact supported data path; observed PASS. two exact 65,536-byte child bodies; distinct child IDs | selected Freedom/user positive; default 0/0 | new resumed Mux parent; independent child completion and parent cleanup | C1 / R2 | retained equivalent-artifact; `/private/tmp/vless4f5c-c04-xorpub`; REQUIRED_SUPPORTED / PASS |
+| 5C/C04-R | raw/TCP + REALITY; random; flow `empty`; command `Mux`; two Mux TCP children | N/A | actual resumed Encryption 0RTT accepted by server on distinct new REALITY connection | Expected exact supported data path; observed PASS. two exact 65,536-byte child bodies; distinct child IDs | selected Freedom/user positive; default 0/0 | new resumed Mux parent; independent child completion and parent cleanup | C1 / R2 | retained equivalent-artifact; `/private/tmp/vless4f5c-c04-random`; REQUIRED_SUPPORTED / PASS |
+| 5C/C05-N | raw/TCP + REALITY; native; flow `empty`; command `Mux`; Generic UDP associations; no GlobalID | N/A | actual resumed Encryption 0RTT accepted by server on distinct new REALITY connection | Expected exact supported data path; observed PASS. four exact datagrams per child, 1/17/255/1,024 bytes | selected Freedom/user positive; default 0/0 | new resumed Mux parent; independent association cleanup | C1 / R2 | retained equivalent-artifact; `/private/tmp/vless4f5c-c05-native`; REQUIRED_SUPPORTED / PASS |
+| 5C/C05-X | raw/TCP + REALITY; xorpub; flow `empty`; command `Mux`; Generic UDP associations; no GlobalID | N/A | actual resumed Encryption 0RTT accepted by server on distinct new REALITY connection | Expected exact supported data path; observed PASS. four exact datagrams per child, 1/17/255/1,024 bytes | selected Freedom/user positive; default 0/0 | new resumed Mux parent; independent association cleanup | C1 / R2 | retained equivalent-artifact; `/private/tmp/vless4f5c-c05-xorpub`; REQUIRED_SUPPORTED / PASS |
+| 5C/C05-R | raw/TCP + REALITY; random; flow `empty`; command `Mux`; Generic UDP associations; no GlobalID | N/A | actual resumed Encryption 0RTT accepted by server on distinct new REALITY connection | Expected exact supported data path; observed PASS. four exact datagrams per child, 1/17/255/1,024 bytes | selected Freedom/user positive; default 0/0 | new resumed Mux parent; independent association cleanup | C1 / R2 | retained equivalent-artifact; `/private/tmp/vless4f5c-c05-random`; REQUIRED_SUPPORTED / PASS |
+| 5C/C06-N | raw/TCP + REALITY; native; flow `empty`; command `Mux`; XUDP GlobalID children | N/A | actual resumed Encryption 0RTT accepted by server on distinct new REALITY connection | Expected exact supported data path; observed PASS. four exact datagrams per resumed association | selected Freedom/user positive; default 0/0 | new resumed parent; all detached associations expired after grace+sweep | C1 / R2 | retained equivalent-artifact; `/private/tmp/vless4f5c-c06-native-rerun`; REQUIRED_SUPPORTED / PASS |
+| 5C/C06-X | raw/TCP + REALITY; xorpub; flow `empty`; command `Mux`; XUDP GlobalID children | N/A | actual resumed Encryption 0RTT accepted by server on distinct new REALITY connection | Expected exact supported data path; observed PASS. four exact datagrams per resumed association | selected Freedom/user positive; default 0/0 | new resumed parent; all detached associations expired after grace+sweep | C1 / R2 | retained equivalent-artifact; `/private/tmp/vless4f5c-c06-xorpub`; REQUIRED_SUPPORTED / PASS |
+| 5C/C06-R | raw/TCP + REALITY; random; flow `empty`; command `Mux`; XUDP GlobalID children | N/A | actual resumed Encryption 0RTT accepted by server on distinct new REALITY connection | Expected exact supported data path; observed PASS. four exact datagrams per resumed association | selected Freedom/user positive; default 0/0 | new resumed parent; all detached associations expired after grace+sweep | C1 / R2 | retained equivalent-artifact; `/private/tmp/vless4f5c-c06-random`; REQUIRED_SUPPORTED / PASS |
+| 5C/C07-N | raw/TCP + REALITY; native; flow `xtls-rprx-vision`; command `Mux`; Vision plus XUDP GlobalID children | N/A | actual resumed Encryption 0RTT accepted by server on distinct new REALITY connection | Expected exact supported data path; observed PASS. four exact datagrams per resumed association | selected Freedom/user positive; default 0/0 | new resumed parent; Vision preserved; association expiry observed | C1 / R2 | retained equivalent-artifact; `/private/tmp/vless4f5c-c07-native`; REQUIRED_SUPPORTED / PASS |
+| 5C/C07-X | raw/TCP + REALITY; xorpub; flow `xtls-rprx-vision`; command `Mux`; Vision plus XUDP GlobalID children | N/A | actual resumed Encryption 0RTT accepted by server on distinct new REALITY connection | Expected exact supported data path; observed PASS. four exact datagrams per resumed association | selected Freedom/user positive; default 0/0 | new resumed parent; Vision preserved; association expiry observed | C1 / R2 | retained equivalent-artifact; `/private/tmp/vless4f5c-c07-xorpub-rerun`; REQUIRED_SUPPORTED / PASS |
+| 5C/C07-R | raw/TCP + REALITY; random; flow `xtls-rprx-vision`; command `Mux`; Vision plus XUDP GlobalID children | N/A | actual resumed Encryption 0RTT accepted by server on distinct new REALITY connection | Expected exact supported data path; observed PASS. four exact datagrams per resumed association | selected Freedom/user positive; default 0/0 | new resumed parent; Vision preserved; association expiry observed | C1 / R2 | retained equivalent-artifact; `/private/tmp/vless4f5c-c07-random`; REQUIRED_SUPPORTED / PASS |
+| 5C/C08-N | raw/TCP + REALITY; native; flow `empty`; command `Mux`; same-parent TCP and Generic UDP children | N/A | actual resumed Encryption 0RTT accepted by server on distinct new REALITY connection | Expected exact supported data path; observed PASS. exact TCP body and four exact UDP datagrams per association; no GlobalID on UDP | selected Freedom/user positive; default 0/0 | new resumed parent; independent TCP/UDP child cleanup | C1 / R2 | retained equivalent-artifact; `/private/tmp/vless4f5c-c08-native`; REQUIRED_SUPPORTED / PASS |
+| 5C/C08-X | raw/TCP + REALITY; xorpub; flow `empty`; command `Mux`; same-parent TCP and Generic UDP children | N/A | actual resumed Encryption 0RTT accepted by server on distinct new REALITY connection | Expected exact supported data path; observed PASS. exact TCP body and four exact UDP datagrams per association; no GlobalID on UDP | selected Freedom/user positive; default 0/0 | new resumed parent; independent TCP/UDP child cleanup | C1 / R2 | retained equivalent-artifact; `/private/tmp/vless4f5c-c08-xorpub`; REQUIRED_SUPPORTED / PASS |
+| 5C/C08-R | raw/TCP + REALITY; random; flow `empty`; command `Mux`; same-parent TCP and Generic UDP children | N/A | actual resumed Encryption 0RTT accepted by server on distinct new REALITY connection | Expected exact supported data path; observed PASS. exact TCP body and four exact UDP datagrams per association; no GlobalID on UDP | selected Freedom/user positive; default 0/0 | new resumed parent; independent TCP/UDP child cleanup | C1 / R2 | retained equivalent-artifact; `/private/tmp/vless4f5c-c08-random`; REQUIRED_SUPPORTED / PASS |
+| 5D/D01-O | HTTP/2 over REALITY; N/A (no VLESS Encryption); flow `empty`; command `Tcp`; ordinary routed TCP relay | requested `stream-one` / observed `stream-one` | REALITY TLS 1.3 accepted; Encryption none (N/A) | Expected exact supported data path; observed PASS. exact 40-byte request/response | selected `mux-alt-direct` 40/40; default `mux-default-block` 0/0; active inbound/user and OnlineMap lifecycle captured | client/server/probe 0; logical EOF; GET source captured; official client/server/probe 0; target SIGTERM 143 | C1 / R2 | retained equivalent-artifact; `/private/tmp/vless4f5d-xhttp-ordinary-stream-one-r3`; REQUIRED_SUPPORTED / PASS |
+| 5D/D01-S | HTTP/2 over REALITY; N/A (no VLESS Encryption); flow `empty`; command `Tcp`; ordinary routed TCP relay | requested `stream-up` / observed `stream-up` | REALITY TLS 1.3 accepted; Encryption none (N/A) | Expected exact supported data path; observed PASS. exact 40-byte request/response | selected `mux-alt-direct` 40/40; default `mux-default-block` 0/0; active inbound/user and OnlineMap lifecycle captured | client/server/probe 0; logical EOF; GET source captured; official client/server/probe 0; target SIGTERM 143 | C1 / R2 | retained equivalent-artifact; `/private/tmp/vless4f5d-xhttp-ordinary-stream-up-r3`; REQUIRED_SUPPORTED / PASS |
+| 5D/D01-P | HTTP/2 over REALITY; N/A (no VLESS Encryption); flow `empty`; command `Tcp`; ordinary routed TCP relay | requested `packet-up` / observed `packet-up` | REALITY TLS 1.3 accepted; Encryption none (N/A) | Expected exact supported data path; observed PASS. exact 40-byte request/response | selected `mux-alt-direct` 40/40; default `mux-default-block` 0/0; active inbound/user and OnlineMap lifecycle captured | client/server/probe 0; logical EOF; GET source captured; official client/server/probe 0; target SIGTERM 143 | C1 / R2 | retained equivalent-artifact; `/private/tmp/vless4f5d-xhttp-ordinary-packet-up-r3`; REQUIRED_SUPPORTED / PASS |
+| 5D/D02-O | HTTP/2 over REALITY; N/A (no VLESS Encryption); flow `empty`; command `Udp`; Native UDP, no Mux | requested `stream-one` / observed `stream-one` | REALITY TLS 1.3 accepted; Encryption none (N/A) | Expected exact supported data path; observed PASS. exact variable datagrams and boundaries | selected Freedom 463/477; default Blackhole 0/0 | relay/session/socket cleanup; packet-up waits bounded GET close; official client/server/probe 0; target SIGTERM 143 | C1 / R2 | retained equivalent-artifact; `/private/tmp/vless4f5d-xhttp-combinations-rerun/stream-one-plain-native-udp`; REQUIRED_SUPPORTED / PASS |
+| 5D/D02-S | HTTP/2 over REALITY; N/A (no VLESS Encryption); flow `empty`; command `Udp`; Native UDP, no Mux | requested `stream-up` / observed `stream-up` | REALITY TLS 1.3 accepted; Encryption none (N/A) | Expected exact supported data path; observed PASS. exact variable datagrams and boundaries | selected Freedom 463/477; default Blackhole 0/0 | relay/session/socket cleanup; packet-up waits bounded GET close; official client/server/probe 0; target SIGTERM 143 | C1 / R2 | retained equivalent-artifact; `/private/tmp/vless4f5d-xhttp-combinations-r2/stream-up-plain-native-udp`; REQUIRED_SUPPORTED / PASS |
+| 5D/D02-P | HTTP/2 over REALITY; N/A (no VLESS Encryption); flow `empty`; command `Udp`; Native UDP, no Mux | requested `packet-up` / observed `packet-up` | REALITY TLS 1.3 accepted; Encryption none (N/A) | Expected exact supported data path; observed PASS. exact variable datagrams and boundaries | selected Freedom 463/477; default Blackhole 0/0 | relay/session/socket cleanup; packet-up waits bounded GET close; official client/server/probe 0; target SIGTERM 143 | C1 / R2 | retained equivalent-artifact; `/private/tmp/vless4f5d-xhttp-combinations-r3/packet-up-native-udp`; REQUIRED_SUPPORTED / PASS |
+| 5D/D03-O | HTTP/2 over REALITY; N/A (no VLESS Encryption); flow `empty`; command `Mux`; two concurrent TCP children | requested `stream-one` / observed `stream-one` | REALITY TLS 1.3 accepted; Encryption none (N/A) | Expected exact supported data path; observed PASS. exact child bodies and distinct IDs | selected Freedom 63/63; default 0/0 | child EOF/survivor; stream reset recorded as client_disconnect after child verification; official client/server/probe 0; target SIGTERM 143 | C1 / R2 | retained equivalent-artifact; `/private/tmp/vless4f5d-xhttp-combinations-rerun/stream-one-plain-tcp`; REQUIRED_SUPPORTED / PASS |
+| 5D/D03-S | HTTP/2 over REALITY; N/A (no VLESS Encryption); flow `empty`; command `Mux`; two concurrent TCP children | requested `stream-up` / observed `stream-up` | REALITY TLS 1.3 accepted; Encryption none (N/A) | Expected exact supported data path; observed PASS. exact child bodies and distinct IDs | selected Freedom 63/63; default 0/0 | child EOF/survivor; stream reset recorded as client_disconnect after child verification; official client/server/probe 0; target SIGTERM 143 | C1 / R2 | retained equivalent-artifact; `/private/tmp/vless4f5d-xhttp-combinations-rerun/stream-up-plain-tcp`; REQUIRED_SUPPORTED / PASS |
+| 5D/D03-P | HTTP/2 over REALITY; N/A (no VLESS Encryption); flow `empty`; command `Mux`; two concurrent TCP children | requested `packet-up` / observed `packet-up` | REALITY TLS 1.3 accepted; Encryption none (N/A) | Expected exact supported data path; observed PASS. exact child bodies and distinct IDs | selected Freedom 63/63; default 0/0 | child EOF/survivor; stream reset recorded as client_disconnect after child verification; official client/server/probe 0; target SIGTERM 143 | C1 / R2 | retained equivalent-artifact; `/private/tmp/vless4f5d-xhttp-combinations-r2/packet-up-plain-tcp`; REQUIRED_SUPPORTED / PASS |
+| 5D/D04-O | HTTP/2 over REALITY; N/A (no VLESS Encryption); flow `empty`; command `Mux`; two Generic Mux UDP associations, no GlobalID | requested `stream-one` / observed `stream-one` | REALITY TLS 1.3 accepted; Encryption none (N/A) | Expected exact supported data path; observed PASS. exact variable datagrams and boundaries | selected Freedom 463/477; default 0/0 | independent association end/survivor and parent cleanup; official client/server/probe 0; target SIGTERM 143 | C1 / R2 | retained equivalent-artifact; `/private/tmp/vless4f5d-xhttp-combinations-rerun/stream-one-plain-generic-udp`; REQUIRED_SUPPORTED / PASS |
+| 5D/D04-S | HTTP/2 over REALITY; N/A (no VLESS Encryption); flow `empty`; command `Mux`; two Generic Mux UDP associations, no GlobalID | requested `stream-up` / observed `stream-up` | REALITY TLS 1.3 accepted; Encryption none (N/A) | Expected exact supported data path; observed PASS. exact variable datagrams and boundaries | selected Freedom 463/477; default 0/0 | independent association end/survivor and parent cleanup; official client/server/probe 0; target SIGTERM 143 | C1 / R2 | retained equivalent-artifact; `/private/tmp/vless4f5d-xhttp-combinations-rerun/stream-up-plain-generic-udp`; REQUIRED_SUPPORTED / PASS |
+| 5D/D04-P | HTTP/2 over REALITY; N/A (no VLESS Encryption); flow `empty`; command `Mux`; two Generic Mux UDP associations, no GlobalID | requested `packet-up` / observed `packet-up` | REALITY TLS 1.3 accepted; Encryption none (N/A) | Expected exact supported data path; observed PASS. exact variable datagrams and boundaries | selected Freedom 463/477; default 0/0 | independent association end/survivor and parent cleanup; official client/server/probe 0; target SIGTERM 143 | C1 / R2 | retained equivalent-artifact; `/private/tmp/vless4f5d-xhttp-combinations-r2/packet-up-plain-generic-udp`; REQUIRED_SUPPORTED / PASS |
+| 5D/D05-O | HTTP/2 over REALITY; N/A (no VLESS Encryption); flow `empty`; command `Mux`; XUDP GlobalID child associations | requested `stream-one` / observed `stream-one` | REALITY TLS 1.3 accepted; Encryption none (N/A) | Expected exact supported data path; observed PASS. exact variable datagrams; distinct GlobalIDs | selected Freedom 463/477; default 0/0 | detach/grace/sweep observed; packet-up 60s expiry and sweep; official client/server/probe 0; target SIGTERM 143 | C1 / R2 | retained equivalent-artifact; `/private/tmp/vless4f5d-xhttp-combinations-rerun/stream-one-plain-xudp`; REQUIRED_SUPPORTED / PASS |
+| 5D/D05-S | HTTP/2 over REALITY; N/A (no VLESS Encryption); flow `empty`; command `Mux`; XUDP GlobalID child associations | requested `stream-up` / observed `stream-up` | REALITY TLS 1.3 accepted; Encryption none (N/A) | Expected exact supported data path; observed PASS. exact variable datagrams; distinct GlobalIDs | selected Freedom 463/477; default 0/0 | detach/grace/sweep observed; packet-up 60s expiry and sweep; official client/server/probe 0; target SIGTERM 143 | C1 / R2 | retained equivalent-artifact; `/private/tmp/vless4f5d-xhttp-combinations-rerun/stream-up-plain-xudp`; REQUIRED_SUPPORTED / PASS |
+| 5D/D05-P | HTTP/2 over REALITY; N/A (no VLESS Encryption); flow `empty`; command `Mux`; XUDP GlobalID child associations | requested `packet-up` / observed `packet-up` | REALITY TLS 1.3 accepted; Encryption none (N/A) | Expected exact supported data path; observed PASS. exact variable datagrams; distinct GlobalIDs | selected Freedom 463/477; default 0/0 | detach/grace/sweep observed; packet-up 60s expiry and sweep; official client/server/probe 0; target SIGTERM 143 | C1 / R2 | retained equivalent-artifact; `/private/tmp/vless4f5d-xhttp-combinations-r2/packet-up-plain-xudp`; REQUIRED_SUPPORTED / PASS |
+| 5D/D06-O | HTTP/2 over REALITY; N/A (no VLESS Encryption); flow `empty`; command `Mux`; same-parent TCP and Generic UDP children | requested `stream-one` / observed `stream-one` | REALITY TLS 1.3 accepted; Encryption none (N/A) | Expected exact supported data path; observed PASS. exact TCP and UDP payloads/boundaries | selected Freedom 526/540; default 0/0 | distinct child IDs; independent end/survivor and parent cleanup; official client/server/probe 0; target SIGTERM 143 | C1 / R2 | retained equivalent-artifact; `/private/tmp/vless4f5d-xhttp-combinations-rerun/stream-one-mixed-sessions`; REQUIRED_SUPPORTED / PASS |
+| 5D/D06-S | HTTP/2 over REALITY; N/A (no VLESS Encryption); flow `empty`; command `Mux`; same-parent TCP and Generic UDP children | requested `stream-up` / observed `stream-up` | REALITY TLS 1.3 accepted; Encryption none (N/A) | Expected exact supported data path; observed PASS. exact TCP and UDP payloads/boundaries | selected Freedom 526/540; default 0/0 | distinct child IDs; independent end/survivor and parent cleanup; official client/server/probe 0; target SIGTERM 143 | C1 / R2 | retained equivalent-artifact; `/private/tmp/vless4f5d-xhttp-combinations-rerun/stream-up-mixed-sessions`; REQUIRED_SUPPORTED / PASS |
+| 5D/D06-P | HTTP/2 over REALITY; N/A (no VLESS Encryption); flow `empty`; command `Mux`; same-parent TCP and Generic UDP children | requested `packet-up` / observed `packet-up` | REALITY TLS 1.3 accepted; Encryption none (N/A) | Expected exact supported data path; observed PASS. exact TCP and UDP payloads/boundaries | selected Freedom 526/540; default 0/0 | distinct child IDs; independent end/survivor and parent cleanup; official client/server/probe 0; target SIGTERM 143 | C1 / R2 | retained equivalent-artifact; `/private/tmp/vless4f5d-xhttp-combinations-r2/packet-up-mixed-sessions`; REQUIRED_SUPPORTED / PASS |
+
+Observed principal totals: **74 rows; 74 PASS; 0 FAIL; 0 NOT_RUN**. Fresh
+5E reruns: **32/32** (5A 8/8; 5B 24/24). Retained equivalent-artifact
+evidence: **42/42** (5C actual resumed 0RTT 24/24; 5D XHTTP 18/18). The
+retained 5C evidence requires the original accepted 1RTT ticket creation and a
+server-confirmed resume on a distinct REALITY connection in the same pinned
+client process. The 5C and 5D artifact directories above are historical
+locations recorded by their accepted ledgers; these stages were not rerun and
+their prior external temporary logs are not represented as newly inspected
+5E artifacts. Their retention basis is the exact R2 binary digest plus the
+consistent case-level accepted ledgers, not a claim that those temporary
+directories were recreated.
+
+### 5. Historical evidence and additional case inventories
+
+**5A final-release rerun (fresh 5E evidence).** All eight original positive
+paths above passed on R2 using C1. The probes kept exact payload, routing,
+accounting, and lifecycle assertions. All eight original negatives passed
+with their original evidence class: N01 invalid short ID, N02 invalid SNI,
+N03 ordinary non-REALITY TLS reaches configured fallback, N04 wrong UUID after
+REALITY acceptance closes without fallback, N05/N06 both flow mismatch
+directions close without fallback, N07 official-client Vision Mux TCP child
+rejection, and N08 deterministic malformed VLESS on an accepted REALITY stream
+with no fallback. N01–N07 result artifacts are under
+`/private/tmp/vless4f5e-live/A-N01-short-id` through `A-N07-vision-mux-tcp`;
+named process status reruns for N01–N06 are in the matching `*-status/runner.log`
+directories;
+N08 is `cargo test --lib reality_accepted_malformed_vless_request_fails_without_fallback_dest`.
+N03 is local OpenSSL evidence, not official-client evidence. N07 is live
+official-client plus deterministic validation; Vision Native UDP rejection
+remains deterministic because the stock SOCKS client maps that attempted path
+to Generic Mux UDP. Result: **8/8 required negatives PASS**.
+
+5A additional local IPv6 results all passed on R2: Native UDP exact 1/17/255
+byte datagrams at `/private/tmp/vless4f5e-live/A-v6-native-udp-final`; Generic
+Mux UDP at `A-v6-generic-udp`; XUDP at `A-v6-xudp`. Each used `::1`, exact
+boundaries, selected-route counters, and cleanup.
+
+Preliminary 5E attempts remain preserved and are not counted as passes: the
+first A01 ordinary-TCP runs stopped at a Mux-completion assertion that did not
+apply to raw TCP; early A03 native-UDP runs transferred data but the raw runner
+incorrectly required an XHTTP bridge marker. Those artifacts remain under
+`A01-plain-tcp`, `A01-plain-tcp-r2`, `A03-native-udp`, and
+`A03-native-udp-r2`. The dedicated A01/A03 5A probes and final accepted-path
+cleanup assertions passed in the `*-final` artifacts above. These were harness
+assertion failures, not product failures.
+
+**5B final-release rerun (fresh 5E evidence).** All 24 original case identities
+B01-N through B08-R passed using separate official-client processes/configs
+and the server's fresh `VLESS encryption 1-RTT handshake complete` marker. No
+row relies on resumed 0RTT. Native-mode base cases and the optional historical
+100 sequential Vision stress completed; xorpub/random runs skipped that
+optional stress only. B01–B07 are in the mode-specific artifacts
+`/private/tmp/vless4f5e-live/B1-process-native`, `B1-process-xorpub`, and `B1-process-random`;
+B08 mixed cases are in `B08-native`, `B08-xorpub`, and `B08-random`. A second
+status-captured run repeated B01–B07 (21 rows, all PASS) in these separate
+work directories so named wait records are preserved; the rerun is not counted
+as additional principal case identities.
+
+All nine historical Encryption negatives retain their original class: E01
+wrong NFS/key is live and passed on R2 at
+`/private/tmp/vless4f5e-live/B-neg-live-native-status/runner.log`; E02–E09 are deterministic
+malformed/truncated handshake, record authentication, UUID, flow, Vision UDP,
+configuration, and Vision Mux TCP-child rejection evidence. The focused
+Encryption suite passed 204 tests on final source. Result: **9/9 required
+negatives PASS**. Native-mode encrypted local IPv6 Native UDP, Generic Mux UDP,
+and XUDP all passed at `/private/tmp/vless4f5e-live/B-ipv6-native-status` (status-captured repeat).
+
+**5C retained actual-resume evidence.** The 24 original C01-N…C08-R identities
+were checked against the existing case table; all are unique and classified
+`REQUIRED_SUPPORTED`. The accepted ledger records same-process ticket creation
+and actual 0RTT acceptance on a new REALITY connection (`conn_id 3`, distinct
+from initial `conn_id 2`), exact payload/data path, selected `matrix-freedom`,
+user counters, default blackhole 0/0, and lifecycle. Exact R2 digest equality
+means the old 5C rows already used the final executable. The final random-mode
+exact-frame regression and complete focused Encryption suite were rerun. No
+24-row live repetition was needed or performed.
+
+**5D retained XHTTP evidence.** The 18 original D01-O…D06-P identities remain
+unique and refer to successful case artifacts in the 5D ledger. Requested and
+observed HTTP/2 mode, command, exact payload/data path, selected outbound,
+accounting/source evidence, and lifecycle are recorded row-by-row above and in
+the 5D execution tables. D07–D17 (mode auto/separate-download, Freedom timeout,
+logical accounting/source, dynamic raw/TCP, dynamic REALITY, dynamic XHTTP,
+dynamic routing, and Stats/Handler/Routing/Observatory API) remain accepted
+without rerun because the API and transport production behavior and final
+executable digest did not change. The external API result remains **11/11
+PASS** using the identified executable per the existing ledger; it does not
+claim a real RemnaNode deployment.
+
+Additional accepted evidence remains outside the 74 principal positives:
+D07–D10 mode behavior; D11–D12 timeout, logical accounting, source and
+OnlineMap; D13–D16 dynamic runtime and HandlerService integration; D17 external
+API 11/11; local IPv6 XHTTP Native UDP; deterministic packet-up/H1, empty
+OptionData, split-leg source, XUDP and accepted-path cases. They are not added
+to or double-counted in the principal total. The 16 ignored tests in the full
+workspace run are explicitly 11 external API tests (run separately above) and
+five performance benchmarks.
+
+### 6. Deterministic, conditional, and unsupported boundaries
+
+- `DETERMINISTIC_ONLY`: Vision Generic Mux UDP; Generic Mux UDP
+  present-empty OptionData; HTTP/1.1 packet-up chunked upload; distinct
+  split-leg XHTTP source selection; malformed and accepted-path no-fallback
+  coverage not otherwise live; replay, cache, parser and lifecycle fixtures.
+  These are not official-client live claims.
+- `CONDITIONAL_ENVIRONMENT`: external UDP/443 remains NOT_RUN under the
+  previously documented network restriction. It is not a product failure, and
+  no environment block is claimed for any mandatory local row. IPv6 loopback
+  was available and its required 5A/5B local cases passed.
+- `PERFORMANCE_ONLY`: kernel splice remains a performance scope; five ignored
+  benchmark tests are not compatibility coverage.
+- `UNSUPPORTED` / explicit rejection remains: startup JSON plain VLESS;
+  REALITY TLS resumption; Vision or VLESS Encryption over XHTTP; plaintext or
+  TLS-only XHTTP; HTTP/3 XHTTP server; XHTTP packet-down and XMUX; REALITY over
+  gRPC/WebSocket; Vision Native UDP and Vision Mux TCP child. XHTTP XMUX is not
+  VLESS Mux. No absent official-client case is used to deny implemented code.
+- API/configuration fixtures do not establish a new live RemnaNode deployment.
+  XUDP reassociation is distinct from Encryption resumption.
+
+No 5E result weakens the shared RuntimeRouter, selected outbound dispatch,
+authenticated context, Mux DNS routing priority, single route decision,
+Freedom policy, independent inbound/user/outbound stats, active-session and
+OnlineMap lifecycle, StatsService reset/persistence, native UDP datagram
+boundaries, Bytes ownership, independent Mux children, generation-safe session
+ownership, XUDP GlobalID isolation/detach/reassociation/expiry, REALITY
+accepted-path no-fallback, XHTTP bounded buffering, GET-selected source,
+stream-up response-sender release, packet-up bounded GET lifecycle, or dynamic
+runtime inherited policy. No production correction was needed in 5E.
+
+### 7. Unified 5E resource-cleanup ledger
+
+| Stage-owned resource | Identity/source | Observed termination or release |
+| --- | --- | --- |
+| Official Xray clients | C1; named client PIDs and wait records in per-case `execution.log` and captured `runner.log` files | All positive-run official clients waited with status 0; expected negative probes recorded their asserted failure then client shutdown completed |
+| Rust servers | R2; named server PIDs in per-case `execution.log` and captured `runner.log` files | Every named server wait completed with status 0; accepted-path and relay cleanup markers were checked before stop |
+| Probe processes | Per-case Python probe logs in `/private/tmp/vless4f5e-live/` | Successful probes exit 0; intentionally rejected N07 probe has expected nonzero result and matched server rejection marker |
+| Local HTTP/REALITY/UDP targets | PID and signal records in case execution logs | Intentional SIGTERM targets waited with status 143; N03 local OpenSSL TLS handshake exited 0; no unrelated process was targeted |
+| TCP/UDP listeners and target sockets | Unique loopback ports extracted from generated case configs and logs | 77 identified stage-owned port numbers; 154 TCP/UDP bind/rebind checks passed after cleanup |
+| Recorded process identities | 157 named PID/signal/wait records across the preserved 5E execution logs | PID-scoped `lsof` text-image inspection found 0 remaining stage executable images |
+| Mux/XUDP/session lifecycle | Per-case probe and server logs | Independent child EOF/survivor assertions passed; XUDP detach/grace/sweep expiry markers passed; no association/session remained in a running process |
+
+The exact stage-owned port and process inventories are persisted at
+`/private/tmp/vless4f5e-live/cleanup-port-inventory.tsv` (host, port, TCP/UDP
+rebind result, artifact roots) and
+`/private/tmp/vless4f5e-live/cleanup-process-inventory.tsv` (artifact root,
+process label, PID, signal, wait status). The port inventory has 77 unique
+ports; the process inventory has 157 unique PIDs: 112 TERM/wait 0 and 45
+intentional TERM/wait 143. The default sandbox denied local binds with `EPERM`;
+the same checks were then run with approved local socket/process access,
+restricted to ports and PIDs from 5E artifacts. No host-wide process scan or
+unrelated-process termination was used. Historical 5C/5D cleanup remains as
+recorded in their accepted ledgers; no 5C/5D processes were started during 5E.
+
+### 8. Final validation gates and counts
+
+- Passed: `cargo fmt --all -- --check`; `cargo check --workspace --all-targets`;
+  `cargo clippy --workspace --all-targets -- -D warnings`; `cargo build --release`;
+  `cargo test --lib vless::encryption` (204 passed); and
+  `cargo test --lib zero_rtt_random_download_uses_frame_level_xor_after_prewrite`
+  (1 passed).
+- Passed: Python smoke acceptance (`python3 -m unittest discover -s
+  scripts/live_smoke -p 'test_*.py' -v`, 6/6); Python compilation for
+  acceptance/test/probe files; `bash -n` for both changed shell runners; and
+  `git diff --check`.
+- The required `bash scripts/check-project-consistency.sh` passed with approved
+  local networking; its one successful full workspace run emitted 42 suite
+  summaries: **2,196 passed, 0 failed, 16 ignored**. The first sandboxed attempt
+  failed 218 tests at local socket binds with EPERM; its log is retained at
+  `/private/tmp/vless4f5e-consistency.log` and is not the accepted run. The
+  successful output is `/private/tmp/vless4f5e-consistency-approved.log`. The
+  16 ignored tests are 11 external API cases plus five performance benchmarks;
+  external API cases were separately accepted 11/11 against unchanged R2.
+- No test inventory total is inferred from filtered overlapping suites. The
+  5B historical aggregate remains intentionally unspecified.
+
+### 9. Final decision
+
+5E acceptance criteria are met: repository provenance is reconciled; the
+pinned client and final release are identified; the final-release 5A/5B positive
+and negative reruns pass; all 74 principal rows are accounted for; 5C/5D are
+retained only on exact R2 digest equivalence; random-mode resumed 0RTT framing
+regression passes; focused and full repository gates pass; resource cleanup is
+observed; unsupported and conditional boundaries remain explicit; and no
+material evidence conflict remains. Therefore VLESS-4F.5E and VLESS-4F.5 are
+READY. VLESS-4F.6 is NEXT and can begin after this closure; overall VLESS-4F
+remains NOT_READY until that distinct stage.
+
+### 10. Changed files and end state
+
+5E changed only these repository files:
+
+- `scripts/live_mux_smoke/mux-probe.py`
+- `scripts/live_mux_smoke/run-live-mux-smoke.sh`
+- `scripts/live_reality_smoke/run-live-smoke.sh`
+- `README.md`
+- `docs/compatibility-status.md`
+- `docs/development/vless-4f-closure.md`
+- `docs/xhttp-compat-notes.md`
+- `docs/vless-encryption-0rtt.md`
+- `docs/mux-cool-compat-notes.md`
+
+The first three are harness/probe changes for the original 5A row semantics,
+the 5A negative flow definition, and process/result evidence. No production or
+test source changed. Final HEAD remains the published `ed4eeff478c21e6290cde9b3ebf48da2ab669c72`, branch `experiment`, with `origin/experiment` at the same commit and divergence `0 0`. The worktree contains the listed uncommitted 5E changes only. No commit or push was made.

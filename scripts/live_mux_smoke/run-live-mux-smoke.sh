@@ -21,6 +21,7 @@ SMOKE_TRANSPORT="${SMOKE_TRANSPORT:-raw}"
 SMOKE_XHTTP_MODE="${SMOKE_XHTTP_MODE:-stream-one}"
 SMOKE_CAPTURE_ACTIVE_STATS="${SMOKE_CAPTURE_ACTIVE_STATS:-0}"
 SMOKE_CAPTURE_SOURCE_IP="${SMOKE_CAPTURE_SOURCE_IP:-}"
+SMOKE_VLESS_FLOW="${SMOKE_VLESS_FLOW:-empty}"
 
 cleanup() {
   smoke_stop_process "${SMOKE_PROBE_PID}" "Mux probe"
@@ -59,6 +60,10 @@ case "${SMOKE_XHTTP_MODE}" in
   stream-one|stream-up|packet-up) ;;
   *) echo "error: unsupported SMOKE_XHTTP_MODE=${SMOKE_XHTTP_MODE}" >&2; exit 2 ;;
 esac
+case "${SMOKE_VLESS_FLOW}" in
+  empty|vision) ;;
+  *) echo "error: unsupported SMOKE_VLESS_FLOW=${SMOKE_VLESS_FLOW}" >&2; exit 2 ;;
+esac
 
 RUST_SHA="$(smoke_binary_sha256 "${SMOKE_RUST_XRAY_BIN}")"
 XRAY_SHA="$(smoke_binary_sha256 "${SMOKE_XRAY_BIN}")"
@@ -82,6 +87,7 @@ write_configs() {
     SMOKE_TRANSPORT="${SMOKE_TRANSPORT}" \
     SMOKE_XHTTP_MODE="${SMOKE_XHTTP_MODE}" \
     SMOKE_CAPTURE_ACTIVE_STATS="${SMOKE_CAPTURE_ACTIVE_STATS}" \
+    SMOKE_VLESS_FLOW="${SMOKE_VLESS_FLOW}" \
     SMOKE_SERVER_HOST="${SMOKE_SERVER_HOST:-127.0.0.1}" \
     REPO_ROOT="${REPO_ROOT}" \
     SMOKE_REALITY_DEST="${SMOKE_REALITY_DEST:-}" \
@@ -96,14 +102,17 @@ import os
 from pathlib import Path
 
 mode = os.environ["SMOKE_CASE_MODE"]
+flow = os.environ.get("SMOKE_VLESS_FLOW", "empty")
 repo = Path(os.environ["REPO_ROOT"])
 if mode == "plain":
     server = json.loads((repo / "scripts/live_reality_smoke/rust-xray-server.raw.fixture.json").read_text())
     client = json.loads((repo / "scripts/live_reality_smoke/xray-client-smoke.fixture.json").read_text())
-    server["inbounds"][0]["settings"]["clients"][0]["flow"] = ""
+    server["inbounds"][0]["settings"]["clients"][0]["flow"] = (
+        "xtls-rprx-vision" if flow == "vision" else ""
+    )
     server["inbounds"][0]["streamSettings"]["realitySettings"]["dest"] = os.environ["SMOKE_REALITY_DEST"]
     user = client["outbounds"][0]["settings"]["vnext"][0]["users"][0]
-    user["flow"] = ""
+    user["flow"] = "xtls-rprx-vision" if flow == "vision" else ""
 else:
     server = json.loads((repo / "scripts/live_vless_encryption_smoke/rust-xray-server.encryption.fixture.json").read_text())
     client = json.loads((repo / "scripts/live_vless_encryption_smoke/xray-client-encryption.fixture.json").read_text())
@@ -440,7 +449,7 @@ run_case() {
   smoke_wait_port "${SMOKE_SERVER_HOST}" "${SMOKE_SERVER_PORT}" "rust-xray ${label}" 40
   smoke_wait_port 127.0.0.1 "${SMOKE_API_PORT}" "rust-xray StatsService ${label}" 40
 
-  if [[ "${probe}" == "udp" || "${probe}" == "mixed" || "${probe}" == "native-udp" || "${probe}" == "native-udp-ipv6" ]]; then
+  if [[ "${probe}" == "udp" || "${probe}" == "mixed" || "${probe}" == "native-udp" || "${probe}" == "native-udp-5a" || "${probe}" == "native-udp-ipv6" || "${probe}" == "native-udp-ipv6-5a" ]]; then
     XRAY_CONE_DISABLED=true "${SMOKE_XRAY_BIN}" run -config "${SMOKE_WORK_DIR}/client-${label}.json" \
       >"${client_log}" 2>&1 &
   else
@@ -518,13 +527,20 @@ run_case() {
     fi
   fi
 
-  if [[ "${probe}" == "native-udp" || "${probe}" == "native-udp-ipv6" ]]; then
+  if [[ "${probe}" == "native-udp" || "${probe}" == "native-udp-5a" || "${probe}" == "native-udp-ipv6" || "${probe}" == "native-udp-ipv6-5a" ]]; then
     if ! grep -Fq 'command=Udp' "${server_log}" \
       || grep -Fq 'command=Mux' "${server_log}"; then
       echo "native UDP command evidence mismatch (${label})" >&2
       stop_case_processes
       return 1
     fi
+  fi
+
+  if [[ "${SMOKE_VLESS_FLOW}" == "vision" ]] &&
+    ! grep -Fq 'flow="xtls-rprx-vision"' "${server_log}"; then
+    echo "Vision flow marker missing (${label})" >&2
+    stop_case_processes
+    return 1
   fi
 
   if [[ -n "${correlation_kind}" ]]; then
@@ -568,11 +584,11 @@ run_case() {
 
   smoke_stop_process "${SMOKE_CLIENT_PID}" "official Xray client"
   SMOKE_CLIENT_PID=""
-  if [[ "${probe}" == "native-udp" || "${probe}" == "native-udp-ipv6" ]]; then
+  if [[ "${probe}" == "native-udp" || "${probe}" == "native-udp-5a" || "${probe}" == "native-udp-ipv6" || "${probe}" == "native-udp-ipv6-5a" ]]; then
     local udp_bridges_completed
     local udp_cleanup_attempts=50
     local expected_udp_sessions=2
-    if [[ "${probe}" == "native-udp-ipv6" ]]; then
+    if [[ "${probe}" == "native-udp-5a" || "${probe}" == "native-udp-ipv6" || "${probe}" == "native-udp-ipv6-5a" ]]; then
       expected_udp_sessions=1
     fi
     # packet-up keeps the download GET alive until its bounded receive timeout
@@ -581,16 +597,29 @@ run_case() {
     if [[ "${SMOKE_TRANSPORT}" == "xhttp" && "${SMOKE_XHTTP_MODE}" == "packet-up" ]]; then
       udp_cleanup_attempts=400
     fi
-    if [[ "${SMOKE_XHTTP_MODE}" == "stream-one" ]]; then
-      udp_bridges_completed="$(wait_for_log_count "${server_log}" "xhttp bridge completed" "${expected_udp_sessions}" "${udp_cleanup_attempts}" && echo 1 || echo 0)"
+    if [[ "${SMOKE_TRANSPORT}" == "xhttp" ]]; then
+      if [[ "${SMOKE_XHTTP_MODE}" == "stream-one" ]]; then
+        udp_bridges_completed="$(wait_for_log_count "${server_log}" "xhttp bridge completed" "${expected_udp_sessions}" "${udp_cleanup_attempts}" && echo 1 || echo 0)"
+      else
+        udp_bridges_completed="$(wait_for_log_count "${server_log}" "xhttp packet-up bridge completed" "${expected_udp_sessions}" "${udp_cleanup_attempts}" && echo 1 || echo 0)"
+      fi
     else
-      udp_bridges_completed="$(wait_for_log_count "${server_log}" "xhttp packet-up bridge completed" "${expected_udp_sessions}" "${udp_cleanup_attempts}" && echo 1 || echo 0)"
+      udp_bridges_completed=1
     fi
     if ! wait_for_log_count "${server_log}" "VLESS UDP relay completed" "${expected_udp_sessions}" "${udp_cleanup_attempts}" \
       || [[ "${udp_bridges_completed}" != "1" ]]; then
       smoke_stop_process "${SMOKE_SERVER_PID}" "rust-xray server"
       SMOKE_SERVER_PID=""
       echo "native UDP relay/bridge cleanup marker missing (${label})" >&2
+      return 1
+    fi
+  elif [[ "${SMOKE_TRANSPORT}" == "raw" \
+    && ( "${probe}" == "single-tcp" || "${probe}" == "single-tcp-5a" ) ]]; then
+    if ! wait_for_log "${server_log}" "VLESS TCP relay completed" \
+      || ! wait_for_log "${server_log}" "REALITY accepted path complete"; then
+      smoke_stop_process "${SMOKE_SERVER_PID}" "rust-xray server"
+      SMOKE_SERVER_PID=""
+      echo "ordinary TCP relay did not log accepted-path cleanup (${label})" >&2
       return 1
     fi
   elif ! wait_for_log "${server_log}" "mux session completed"; then
@@ -648,12 +677,65 @@ run_xudp_cases() {
   run_case encrypted-xudp encrypted xudp xudp xudp 2
 }
 
+run_vision_mux_tcp_negative() {
+  local label="vision-mux-tcp-negative"
+  local server_log="${SMOKE_WORK_DIR}/server-${label}.log"
+  local client_log="${SMOKE_WORK_DIR}/client-${label}.log"
+  local probe_log="${SMOKE_WORK_DIR}/probe-${label}.log"
+  local probe_exit=0
+
+  SMOKE_SERVER_PORT="$(smoke_pick_ephemeral_port)"
+  SMOKE_SOCKS_PORT="$(smoke_pick_ephemeral_port)"
+  SMOKE_API_PORT="$(smoke_pick_ephemeral_port)"
+  SMOKE_SERVER_HOST="127.0.0.1"
+  export SMOKE_SERVER_PORT SMOKE_SOCKS_PORT SMOKE_API_PORT SMOKE_SERVER_HOST
+  write_configs "${label}" plain ""
+
+  RUST_LOG="rust_xray=debug,tower=warn,hyper=warn,h2=warn,rustls=warn" \
+    "${SMOKE_RUST_XRAY_BIN}" "${SMOKE_WORK_DIR}/server-${label}.json" \
+    >"${server_log}" 2>&1 &
+  SMOKE_SERVER_PID=$!
+  smoke_wait_port "${SMOKE_SERVER_HOST}" "${SMOKE_SERVER_PORT}" "rust-xray ${label}" 40
+  smoke_wait_port 127.0.0.1 "${SMOKE_API_PORT}" "rust-xray StatsService ${label}" 40
+  "${SMOKE_XRAY_BIN}" run -config "${SMOKE_WORK_DIR}/client-${label}.json" \
+    >"${client_log}" 2>&1 &
+  SMOKE_CLIENT_PID=$!
+  smoke_wait_port 127.0.0.1 "${SMOKE_SOCKS_PORT}" "Xray SOCKS ${label}" 40
+
+  if python3 "${SCRIPT_DIR}/mux-probe.py" tcp "${SMOKE_SOCKS_PORT}" \
+    >"${probe_log}" 2>&1; then
+    echo "Vision Mux TCP unexpectedly completed the TCP probes" >&2
+    stop_case_processes
+    return 1
+  else
+    probe_exit=$?
+  fi
+  cat "${probe_log}"
+  if [[ "${probe_exit}" -eq 0 ]] \
+    || ! grep -Fq 'flow="xtls-rprx-vision"' "${server_log}" \
+    || ! grep -Fq 'vision mux accepts only udp child substreams' "${server_log}" \
+    || grep -Eq 'fallback relay started|VLESS TCP relay started' "${server_log}"; then
+    echo "Vision Mux TCP rejection boundary did not match (${label})" >&2
+    tail -n 60 "${server_log}" >&2 || true
+    stop_case_processes
+    return 1
+  fi
+  smoke_stop_process "${SMOKE_CLIENT_PID}" "official Xray client"
+  SMOKE_CLIENT_PID=""
+  smoke_stop_process "${SMOKE_SERVER_PID}" "rust-xray server"
+  SMOKE_SERVER_PID=""
+  echo "PASS ${label}: official-client Mux TCP child rejected after accepted REALITY; no VLESS relay or fallback"
+}
+
 case "${SMOKE_ONLY_CASE:-all}" in
   plain-tcp)
     run_case plain-tcp plain tcp "" tcp 2
     ;;
   plain-single-tcp)
     run_case plain-single-tcp plain single-tcp single-tcp "" 0
+    ;;
+  plain-single-tcp-5a)
+    run_case plain-single-tcp-5a plain single-tcp-5a single-tcp "" 0
     ;;
   plain-generic-udp)
     run_case plain-generic-udp plain udp "" udp 2
@@ -663,6 +745,12 @@ case "${SMOKE_ONLY_CASE:-all}" in
     ;;
   plain-native-udp-ipv6)
     run_case plain-native-udp-ipv6 plain native-udp-ipv6 native "" 0
+    ;;
+  plain-native-udp-5a)
+    run_case plain-native-udp-5a plain native-udp-5a native "" 0
+    ;;
+  plain-native-udp-ipv6-5a)
+    run_case plain-native-udp-ipv6-5a plain native-udp-ipv6-5a native "" 0
     ;;
   mixed-sessions)
     run_case mixed-sessions plain mixed "" mixed 2
@@ -695,6 +783,13 @@ case "${SMOKE_ONLY_CASE:-all}" in
     fi
     run_case "encrypted-${SMOKE_ENC_APPEARANCE_MODE}-xudp" encrypted xudp xudp xudp 2
     ;;
+  vision-mux-tcp-negative)
+    if [[ "${SMOKE_VLESS_FLOW}" != "vision" ]]; then
+      echo "error: vision-mux-tcp-negative requires SMOKE_VLESS_FLOW=vision" >&2
+      exit 2
+    fi
+    run_vision_mux_tcp_negative
+    ;;
   encrypted-all)
     if [[ -z "${SMOKE_ENC_APPEARANCE_MODE}" ]]; then
       echo "error: encrypted-all requires SMOKE_ENC_APPEARANCE_MODE" >&2
@@ -723,7 +818,7 @@ case "${SMOKE_ONLY_CASE:-all}" in
     run_xudp_cases
     ;;
   *)
-    echo "error: unknown SMOKE_ONLY_CASE=${SMOKE_ONLY_CASE}; expected plain-single-tcp, plain-tcp, plain-generic-udp, plain-native-udp, plain-native-udp-ipv6, mixed-sessions, encrypted-mixed-sessions, encrypted-tcp, encrypted-generic-udp, encrypted-xudp, encrypted-all, plain-xudp, xudp, or all" >&2
+    echo "error: unknown SMOKE_ONLY_CASE=${SMOKE_ONLY_CASE}; expected plain-single-tcp, plain-single-tcp-5a, plain-tcp, plain-generic-udp, plain-native-udp, plain-native-udp-ipv6, plain-native-udp-5a, plain-native-udp-ipv6-5a, mixed-sessions, encrypted-mixed-sessions, encrypted-tcp, encrypted-generic-udp, encrypted-xudp, encrypted-all, plain-xudp, vision-mux-tcp-negative, xudp, or all" >&2
     exit 2
     ;;
 esac

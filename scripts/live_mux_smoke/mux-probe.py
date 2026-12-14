@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import socket
 import struct
 import sys
@@ -276,12 +277,42 @@ def run_single_tcp(proxy_port: int) -> None:
         target.finish()
 
 
+def run_single_tcp_5a(proxy_port: int) -> None:
+    target = TcpTarget(read_timeout=40)
+    client: socket.socket | None = None
+    payload = bytes((index * 73 + 19) % 256 for index in range(65536))
+    try:
+        client = socks_connect(proxy_port, target.port)
+        client.settimeout(45)
+        client.sendall(payload)
+        if recv_exact(client, len(payload)) != payload:
+            raise RuntimeError("plain TCP exact 65,536-byte payload mismatch")
+        if not target.accepted.wait(5):
+            raise RuntimeError("ordinary TCP target was not accepted")
+        wait_for_runtime_observation()
+        client.close()
+        client = None
+        if not target.closed.wait(5):
+            raise RuntimeError("ordinary TCP target did not observe logical EOF")
+        print(
+            "PASS ordinary_tcp_5a payload_bytes=65536 "
+            f"payload_sha256={hashlib.sha256(payload).hexdigest()} "
+            "payload_integrity=exact logical_eof=1 selected_route_observation=1 cleanup=1"
+        )
+        print(f"TCP target port: {target.port}")
+    finally:
+        if client is not None:
+            client.close()
+        target.finish()
+
+
 def run_udp(
     proxy_port: int,
     barrier: threading.Barrier | None = None,
     packet_encoding: str = "generic",
 ) -> None:
-    targets = [UdpTarget(b"A:"), UdpTarget(b"B:")]
+    udp_host = os.environ.get("MUX_PROBE_UDP_HOST", "127.0.0.1")
+    targets = [UdpTarget(b"A:", udp_host), UdpTarget(b"B:", udp_host)]
     associations: list[SocksUdpAssociation | None] = []
     empty_supported: bool | None = None
     try:
@@ -304,7 +335,7 @@ def run_udp(
                 if round_barrier is not None:
                     round_barrier.wait(timeout=10)
                 expected = (b"A:" if index == 0 else b"B:") + payload
-                if assoc.exchange(target.port, payload) != expected:
+                if assoc.exchange(target.port, payload, udp_host) != expected:
                     raise RuntimeError(
                         f"UDP association {index} datagram boundary or payload mismatch"
                     )
@@ -331,7 +362,9 @@ def run_udp(
             for index in range(2):
                 exchange_group(index)
         try:
-            empty_result = associations[0].exchange(targets[0].port, b"")  # type: ignore[union-attr]
+            empty_result = associations[0].exchange(  # type: ignore[union-attr]
+                targets[0].port, b"", udp_host
+            )
             empty_supported = empty_result == b"A:"
             if not empty_supported:
                 raise RuntimeError("empty UDP datagram response had unexpected payload")
@@ -341,7 +374,9 @@ def run_udp(
         associations[0].close()
         associations[0] = None
         survivor = b"association-B-remains-live"
-        if associations[1].exchange(targets[1].port, survivor) != b"B:" + survivor:
+        if associations[1].exchange(  # type: ignore[union-attr]
+            targets[1].port, survivor, udp_host
+        ) != b"B:" + survivor:
             raise RuntimeError("surviving UDP association lost isolation or payload integrity")
         associations[1].close()
         associations[1] = None
@@ -384,6 +419,49 @@ def run_native_udp_ipv6(proxy_port: int) -> None:
         target.finish()
 
 
+def run_native_udp(proxy_port: int) -> None:
+    udp_host = os.environ.get("MUX_PROBE_UDP_HOST", "127.0.0.1")
+    target = UdpTarget(b"Native:", udp_host)
+    association: SocksUdpAssociation | None = None
+    payloads = [b"n", bytes(range(17)), bytes(range(255))]
+    try:
+        association = SocksUdpAssociation(proxy_port)
+        for payload in payloads:
+            if association.exchange(target.port, payload, udp_host) != b"Native:" + payload:
+                raise RuntimeError("Native UDP payload or datagram boundary mismatch")
+        association.close()
+        association = None
+        print(
+            f"PASS native_udp target={udp_host} datagrams=3 lengths=1,17,255 "
+            "payload_integrity=exact boundaries=exact cleanup=1"
+        )
+        print(f"Native UDP target port: {target.port}; received lengths: {target.lengths}")
+    finally:
+        if association is not None:
+            association.close()
+        target.finish()
+
+
+def run_native_udp_ipv6_5a(proxy_port: int) -> None:
+    target = UdpTarget(b"IPv6:", "::1")
+    association: SocksUdpAssociation | None = None
+    payloads = [b"v", bytes(range(17)), bytes(range(255))]
+    try:
+        association = SocksUdpAssociation(proxy_port)
+        for payload in payloads:
+            if association.exchange(target.port, payload, "::1") != b"IPv6:" + payload:
+                raise RuntimeError("IPv6 Native UDP payload or datagram boundary mismatch")
+        print(
+            "PASS native_udp_ipv6_5a target=::1 datagrams=3 lengths=1,17,255 "
+            "payload_integrity=exact boundaries=exact cleanup=1"
+        )
+        print(f"IPv6 UDP target port: {target.port}; received lengths: {target.lengths}")
+    finally:
+        if association is not None:
+            association.close()
+        target.finish()
+
+
 def _capture_error(errors: list[BaseException], action) -> None:
     try:
         action()
@@ -416,7 +494,7 @@ def run_mixed(proxy_port: int) -> None:
 
 def main() -> int:
     if len(sys.argv) not in (3, 4):
-        print("usage: mux-probe.py tcp|single-tcp|udp|xudp|native-udp|native-udp-ipv6|mixed SOCKS_PORT", file=sys.stderr)
+        print("usage: mux-probe.py tcp|single-tcp|single-tcp-5a|udp|xudp|native-udp|native-udp-ipv6|mixed SOCKS_PORT", file=sys.stderr)
         return 2
     mode = sys.argv[1]
     proxy_port = int(sys.argv[2])
@@ -424,12 +502,18 @@ def main() -> int:
         run_tcp(proxy_port)
     elif mode == "single-tcp":
         run_single_tcp(proxy_port)
+    elif mode == "single-tcp-5a":
+        run_single_tcp_5a(proxy_port)
     elif mode in ("udp", "xudp"):
         run_udp(proxy_port, packet_encoding=mode)
     elif mode == "native-udp":
         run_udp(proxy_port, packet_encoding="native")
+    elif mode == "native-udp-5a":
+        run_native_udp(proxy_port)
     elif mode == "native-udp-ipv6":
         run_native_udp_ipv6(proxy_port)
+    elif mode == "native-udp-ipv6-5a":
+        run_native_udp_ipv6_5a(proxy_port)
     elif mode == "mixed":
         run_mixed(proxy_port)
     else:

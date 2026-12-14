@@ -5,6 +5,16 @@ behavior against pinned Xray-core 26.9.9 at
 `52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120`. It does not document or claim
 VLESS outbound encryption.
 
+## VLESS-4F.5E artifact reconciliation
+
+The final 5E release SHA-256 is
+`e152f2f3ef23850d562e5435fd5fecc43d840a496f554ecdf067941414722929`, exactly
+matching the accepted 5C/5D executable. The 24 actual-resume rows remain
+retained evidence on that artifact. The random-mode frame-level XOR regression
+`zero_rtt_random_download_uses_frame_level_xor_after_prewrite` and the focused
+204-test Encryption suite passed again during 5E. This does not convert a fresh
+1RTT retry into resumed evidence or change the supported scope.
+
 ## Handshake and traffic semantics
 
 A successful 1RTT inbound handshake derives NFS/PFS/UnitedKey material, creates

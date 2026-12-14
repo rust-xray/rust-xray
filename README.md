@@ -13,9 +13,11 @@ Developers should begin with the [developer guide](docs/development/README.md).
 The forward VLESS inbound is substantially implemented: TCP, `xtls-rprx-vision`,
 native UDP, Mux TCP (including parallel children), generic Mux UDP, XUDP, dynamic
 users, and inbound VLESS Encryption all run through the shared transport and
-routing boundary. The bounded VLESS-4F.4 integration closure is READY for this
-documented scope. The 4F.5 interoperability matrix and 4F.6 multi-run smoke
-closure remain pending; this does not establish full Xray-core parity.
+routing boundary. VLESS-4F.5 is READY for the recorded interoperability scope:
+plain VLESS and fresh Encryption 1RTT were rerun on the identified final
+release, while resumed 0RTT and XHTTP rows were retained after exact release
+digest equivalence was verified. VLESS-4F.6 remains next; VLESS-4F overall is
+not closed. This does not establish full Xray-core parity.
 
 Supported core behavior includes:
 

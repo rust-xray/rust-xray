@@ -4,6 +4,14 @@ This records the current Mux.Cool inbound implementation in `src/mux/`, checked
 against Xray-core wire semantics. It is a scoped inbound status document, not a
 claim of complete Mux.Cool or Xray-core parity.
 
+VLESS-4F.5E reran the plain Mux TCP, Generic Mux UDP, XUDP, Vision+XUDP, and
+same-parent mixed TCP/Generic UDP rows on final release
+`e152f2f3ef23850d562e5435fd5fecc43d840a496f554ecdf067941414722929`. Fresh
+Encryption 1RTT reruns cover the same applicable data paths across native,
+xorpub, and random; accepted resumed 0RTT rows remain retained on that exact
+artifact. Vision Generic UDP and empty OptionData retain their deterministic
+evidence classes.
+
 | Wire item | rust-xray behavior |
 | --------- | ------------------ |
 | Frame metadata | Reads bounded metadata and optional data payload |
@@ -49,9 +57,10 @@ Vision native UDP is rejected. A Vision Mux parent accepts UDP child
 substreams, including Generic UDP and XUDP, and rejects TCP children during
 child dispatch. Generic UDP under Vision is deterministic-only here; the 5B
 fresh 1RTT live matrix covers Vision+XUDP. VLESS Encryption is transparent to
-the Mux dispatcher: 1RTT is live-covered and 0RTT transport combinations have
-deterministic coverage. Vision `COMMAND_DIRECT` is blocked under VLESS Encryption,
-so encrypted traffic cannot bypass CommonConn.
+the Mux dispatcher: 1RTT and actual resumed 0RTT transport combinations have
+official-client live coverage in their recorded matrices. Vision
+`COMMAND_DIRECT` is blocked under VLESS Encryption, so encrypted traffic
+cannot bypass CommonConn.
 
 ## Evidence
 
