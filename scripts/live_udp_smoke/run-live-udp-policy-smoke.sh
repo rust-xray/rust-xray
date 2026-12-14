@@ -161,9 +161,9 @@ run_udp_case() {
       >"${SMOKE_WORK_DIR}/${name}-probe.log" 2>&1; then
     cp "${SMOKE_SERVER_LOG}" "${SMOKE_WORK_DIR}/${name}-server.log"
     cp "${SMOKE_CLIENT_LOG}" "${SMOKE_WORK_DIR}/${name}-client.log"
-    if [[ "${mux}" == "0" ]] && ! grep -Fq 'command=Udp' "${SMOKE_SERVER_LOG}"; then
+    if [[ "${mux}" == "0" ]] && ! smoke_log_contains_in "${SMOKE_SERVER_LOG}" 'command=Udp'; then
       fail "${name}" "echo and timeout succeeded but command=Udp is absent"
-    elif [[ "${mux}" == "1" ]] && ! grep -Fq 'command=Mux' "${SMOKE_SERVER_LOG}"; then
+    elif [[ "${mux}" == "1" ]] && ! smoke_log_contains_in "${SMOKE_SERVER_LOG}" 'command=Mux'; then
       fail "${name}" "echo and timeout succeeded but command=Mux is absent"
     elif ! assert_server_udp_socket_released "${name}"; then
       fail "${name}" "server retained UDP socket after the policy timeout"
@@ -190,7 +190,7 @@ run_tcp_case() {
       >"${SMOKE_WORK_DIR}/${name}-probe.log" 2>&1; then
     cp "${SMOKE_SERVER_LOG}" "${SMOKE_WORK_DIR}/${name}-server.log"
     cp "${SMOKE_CLIENT_LOG}" "${SMOKE_WORK_DIR}/${name}-client.log"
-    if ! grep -Fq 'command=Tcp' "${SMOKE_SERVER_LOG}"; then
+    if ! smoke_log_contains_in "${SMOKE_SERVER_LOG}" 'command=Tcp'; then
       fail "${name}" "SOCKS TCP probe passed but command=Tcp is absent"
     elif [[ -n "${flow}" ]] && ! grep -Fq 'vision enabled for vless tcp' "${SMOKE_SERVER_LOG}"; then
       fail "${name}" "Vision probe passed but the Vision runtime marker is absent"

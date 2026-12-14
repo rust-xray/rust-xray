@@ -1,6 +1,6 @@
 # VLESS-4F Forward VLESS Closure Record
 
-## Latest closure status — VLESS-4F.5E (2026-12-14)
+## Latest closure status — VLESS-4F.6 (2026-12-14)
 
 - VLESS-4F.0 through VLESS-4F.2: **READY**.
 - VLESS-4F.3A, VLESS-4F.3B, VLESS-4F.3C.1–3, VLESS-4F.3C overall, and
@@ -41,8 +41,12 @@
 - VLESS-4F.5A through 5E and VLESS-4F.5 overall: **READY** for the recorded
   supported scope. 5A/5B were rerun on the final release; 5C/5D evidence was
   retained after exact release-artifact equivalence was verified.
-- VLESS-4F.6: **NEXT**. VLESS-4F overall remains **NOT_READY** until that
-  separate stage is complete.
+- VLESS-4F.6: **READY** after three consecutive complete canonical smoke runs
+  on one final release, pinned official Xray 26.9.9 client, and frozen v11
+  harness manifest.
+- VLESS-4F overall: **READY within the documented supported forward scope**.
+  This does not claim full Xray-core parity or production readiness.
+- VLESS-5 Reverse hardening: **NEXT**; it was not started in this stage.
 
 ## Status
 
@@ -57,9 +61,9 @@
   section below.
 - VLESS-4F.4E and VLESS-4F.4 overall: **READY**, scoped as recorded in 4E
   below.
-- VLESS-4F.5A, 5B, 5C, 5D, 5E, and VLESS-4F.5 overall: **READY** for their
-  recorded supported scope. VLESS-4F.6 is next; overall VLESS-4F remains
-  **NOT_READY** until 4F.6 is complete.
+- VLESS-4F.5A, 5B, 5C, 5D, 5E, VLESS-4F.5 overall, and VLESS-4F.6: **READY**
+  for their recorded supported scope. VLESS-4F overall is READY within the
+  documented supported forward scope. VLESS-5 Reverse hardening is next.
 
 ## Historical VLESS-4F.0/4F.1 repository state
 
@@ -5366,3 +5370,237 @@ remains NOT_READY until that distinct stage.
 The first three are harness/probe changes for the original 5A row semantics,
 the 5A negative flow definition, and process/result evidence. No production or
 test source changed. Final HEAD remains the published `ed4eeff478c21e6290cde9b3ebf48da2ab669c72`, branch `experiment`, with `origin/experiment` at the same commit and divergence `0 0`. The worktree contains the listed uncommitted 5E changes only. No commit or push was made.
+
+## VLESS-4F.6 — Final Canonical Closure
+
+**Decision: READY.** Three complete canonical runs passed consecutively on
+published source HEAD `9473d05b36122cabd120c81361d8d2c77a6268b7`, the same
+production release, the same official Xray client, and frozen harness manifest
+v11. VLESS-4F.5 remains READY. VLESS-4F overall is READY within the documented
+supported forward scope. VLESS-5 Reverse hardening is NEXT and was not started.
+This closure does not claim complete Xray-core parity or production readiness.
+
+### Baseline and release provenance
+
+- Branch: `experiment`; `origin/experiment` was refreshed before the stage.
+  Published HEAD and local HEAD are both
+  `9473d05b36122cabd120c81361d8d2c77a6268b7`; divergence is `0 0`.
+- The worktree contains uncommitted smoke-harness and documentation changes
+  listed in the final acceptance report. The SHA-256 of
+  `git diff --binary HEAD -- src tests` is the empty-diff value
+  `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`.
+  There are no production Rust or Rust test-source changes.
+- Production release: `target/release/rust-xray`, SHA-256
+  `e152f2f3ef23850d562e5435fd5fecc43d840a496f554ecdf067941414722929`.
+  Build profile is release, default Cargo features, target
+  `aarch64-apple-darwin`, Rust/Cargo 1.97.1. `Cargo.lock` SHA-256 is
+  `5e0894cbd1e755cf06105c7b8f986912197ec881391eb97e271c168b05185dcb`.
+- Official client: unmodified Xray 26.9.9, commit
+  `52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120`, Mach-O arm64 executable at
+  `/private/tmp/vless4e-upstream/official-client/xray`, SHA-256
+  `7616e4d8d5b8bedaee14ebe167954e24f35ccea58cdb941600e2ff76509fc31c`.
+  Its exact release archive SHA-256 is
+  `b7cf765d60ccc703853d4218c49a1eacc5bca764543b9540bdeaf45c951afc7d`.
+- REALITY reference remains pinned to
+  `8cdf7bf9c7f09cb9814bf08c3eb877f68b85fba8`. No upstream pin changed and the
+  installed Xray 26.3.27 was not used.
+
+### Frozen canonical contract
+
+The existing canonical entrypoint and invocation are
+`bash scripts/live_smoke/run-live-smoke.sh all`. Each counted run used a clean
+environment, `SMOKE_SKIP_BUILD=1`, `SMOKE_TIMEOUT=900`, retained artifacts,
+the explicit release and official client paths, and no retry. Ambient proxy,
+smoke, UDP, XHTTP, and Rust Xray overrides were removed. The same six suites
+were mandatory in each run, in this order: `reality`, `udp`,
+`vless-encryption`, `vless-encryption-0rtt`,
+`vless-encryption-0rtt-random`, and `xhttp`.
+
+The frozen manifest is
+`/Users/iphizic/code/rust-xray-artifacts/vless-4f6/preflight/frozen-manifest-v11.json`,
+SHA-256 `4aa41faf2c546757f6abfde0dec0e165f17e4090c8f5280f742a572c6aae4fad`.
+Its 75-entry file list is
+`/Users/iphizic/code/rust-xray-artifacts/vless-4f6/preflight/frozen-files-v11.sha256`,
+SHA-256 `f6efe349295902eb70b2642978b0969612fb5be570e010c2698302c7a7ded4a2`.
+The execution wrapper SHA-256 is
+`87ed07fdb122c0597e96bd1a8777794fc8e5c12d29de4772363b0f352d64133c`; the
+canonical runner is `8251f554e4e69547ec73c0f68dd564880ea738371870e676c0e0179931b34255`,
+the per-run validator is
+`bde05f7ecfae8684d80806b5d4a0e56312e3e2a4f4b9734e84a4359ecce89ac6`, and the
+cleanup auditor is
+`16bae4dc7e49701dc1309f34eb7ebe66440d8e9234efc3f5da8d8973d2e67c8c`.
+The frozen file manifest also identifies every child runner, helper, fixture
+template, acceptance module, test, and the final release/client artifacts.
+
+The complete contract, required assertions, suite inventory, result categories,
+timeouts, retry policy, conditional environment policy, and artifact paths are
+recorded in `docs/development/live-smoke.md` and the machine-readable manifest.
+REALITY requires 36 passing phases, zero failures or skips, and its expected
+fallback/accepted-path negatives. UDP requires ten local scenarios, including
+IPv4/IPv6 payload checks, route and stats evidence. Encryption requires eight
+live rows and 100/100 Vision requests. Both 0RTT suites require a fresh 1RTT
+connection followed by a distinct server-confirmed resumed connection and
+exact 65,536-byte bodies. XHTTP requires six supported modes, both client
+inbounds, request/bridge markers, exact payload comparison, logical session
+closure, and the expected packet-down rejection.
+
+Coverage boundary: this canonical smoke executes plain VLESS, accepted REALITY
+forwarding, pre-auth fallback and accepted-path close checks, Vision, Native
+UDP, Mux TCP, Generic Mux UDP, XUDP, Encryption 1RTT, native and random actual
+resumed 0RTT, six XHTTP modes, exact payloads, selected routing/accounting, and
+runtime cleanup. It does not rerun the accepted 74-row interoperability matrix
+or claim live mixed-Mux child isolation, every XUDP reassociation trigger, every
+XHTTP source-selection cross-product, or historical accepted-path no-fallback
+rows in every run. Those remain supported by the accepted 5E ledger and
+deterministic coverage as documented. Vision Generic Mux UDP and present-empty
+OptionData remain deterministic-only. External UDP/443 remains conditional and
+not mandatory.
+
+### Preflight and non-counted attempts
+
+All pre-counted diagnostics and rejected attempts are retained under the
+artifact root; none is silently converted into a pass.
+
+- `canonical-diagnostic-frozen-1` stopped before the runner because the
+  wrapper read the frozen file-list digest at the wrong JSON level.
+- `canonical-diagnostic-frozen-2` ran but was rejected: forcing
+  `SMOKE_RUST_LOG=info` hid required debug markers.
+- `canonical-diagnostic-frozen-3` ran but was rejected: ANSI sequences split
+  structured log fields and hid required UDP, XHTTP, and 0RTT markers.
+- `canonical-diagnostic-frozen-4` ran but was rejected: a `grep -q` early exit
+  interacted with `pipefail` and caused a false marker failure.
+- `canonical-diagnostic-frozen-5` passed all suites, validator, cleanup, and
+  secret scan under its then-frozen diagnostic contract; it was not counted.
+- A wrapper attempt collided with the already-existing empty `CANONICAL-1/`
+  root. It exited before invoking the runner and is recorded as
+  `HARNESS_FAILURE_PRE_START`.
+- The v9 counted `CANONICAL-1/attempt-01` ran all six suites and the independent
+  validator passed, but the cleanup auditor incorrectly classified an
+  unrelated Firefox UDP socket at `192.168.30.220:49321` (PID 1049) as a stage
+  leak. Its counted status remains **REJECTED**, and it broke that sequence.
+  The preserved resource-only follow-up confirms 149/149 waited stage PIDs
+  absent, 288 candidate ports audited, zero stage-owned current/new sockets,
+  and passing applicable bind checks. This follow-up does not change run
+  acceptance.
+- Non-counted `canonical-diagnostic-frozen-6` passed under v10. Before counting,
+  the pre-start transition was tightened to recognize a different ephemeral
+  socket from the same previously inventoried external PID and command. V10
+  was superseded before counted runs.
+- Non-counted `canonical-diagnostic-frozen-7` passed under v11 in 548.042
+  seconds: runner, validator, cleanup audit, pre-start check, identity check,
+  frozen-manifest recheck, and secret scan all exited 0. This was the final
+  pre-counted diagnostic.
+
+### Three consecutive counted runs
+
+The existing `acceptance.aggregate_sequence` implementation accepted three
+ordered complete run records with matching release, client, and manifest
+identities. Each run also has its own detailed `run-validation.json`, suite
+summary, cleanup inventory, exact process wait statuses, secret scan, and
+artifact checksum manifest.
+
+| Run | Start UTC | End UTC | Duration | Suite/validator/cleanup/pre-start/provenance checks | Artifact directory | Artifact checksum SHA-256 |
+| --- | --- | --- | ---: | --- | --- | --- |
+| CANONICAL-1 | 2026-12-14T20:01:47.817615Z | 2026-12-14T20:10:54.234005Z | 546.438 s | READY; all seven wrapper checks exit 0 | `/Users/iphizic/code/rust-xray-artifacts/vless-4f6/CANONICAL-1/attempt-02/` | `a95e8d6218a0c2d9dd13e1da8e2d534802e541180b0df5ad566838ddb020bf19` |
+| CANONICAL-2 | 2026-12-14T20:11:15.222459Z | 2026-12-14T20:20:25.205193Z | 549.993 s | READY; all seven wrapper checks exit 0 | `/Users/iphizic/code/rust-xray-artifacts/vless-4f6/CANONICAL-2/attempt-02/` | `186d68b507a80838768fb2769f5aee47a4e32f020b73a5de535fe8b74cca9028` |
+| CANONICAL-3 | 2026-12-14T20:20:44.488166Z | 2026-12-14T20:29:54.035830Z | 549.545 s | READY; all seven wrapper checks exit 0 | `/Users/iphizic/code/rust-xray-artifacts/vless-4f6/CANONICAL-3/attempt-02/` | `dabe0c6eb20f04ff60c9938541b4a6906243b5ec6b0cf399939cf5f3d6aebf72` |
+
+All three used release SHA-256
+`e152f2f3ef23850d562e5435fd5fecc43d840a496f554ecdf067941414722929`, official
+client SHA-256
+`7616e4d8d5b8bedaee14ebe167954e24f35ccea58cdb941600e2ff76509fc31c`, and frozen
+manifest SHA-256
+`4aa41faf2c546757f6abfde0dec0e165f17e4090c8f5280f742a572c6aae4fad`.
+There was no failed or intervening canonical attempt between these three
+accepted runs.
+
+### Per-suite results and observed assertions
+
+| Mandatory suite | CANONICAL-1 | CANONICAL-2 | CANONICAL-3 | Observed per-run assertions |
+| --- | --- | --- | --- | --- |
+| `reality` | PASS | PASS | PASS | 36 phases; 0 fail, 0 environment skips, 0 unsupported skips; 29 curl checks passed; 5 declared conditionals |
+| `udp` | PASS | PASS | PASS | 10/10 mandatory local scenarios; exact IPv4 and IPv6 datagrams; selected routing and StatsService checks |
+| `vless-encryption` | PASS | PASS | PASS | 8/8 live rows; 100/100 sequential Vision requests; exact payload and outbound/user counters |
+| `vless-encryption-0rtt` | PASS | PASS | PASS | distinct connection IDs 2→3; server-confirmed resume; exact 65,536-byte payloads |
+| `vless-encryption-0rtt-random` | PASS | PASS | PASS | distinct connection IDs 2→3; server-confirmed resume; exact 65,536-byte payloads; frame-level XOR correction retained |
+| `xhttp` | PASS | PASS | PASS | 6 supported modes; 12 exact payload comparisons; 4 packet-up request completions; 2 logical session closes |
+
+For all three runs, both 0RTT modes recorded initial and resumed payload SHA-256
+`0bca3b5b2577c1341e7c61a10d9b664333ab04ed8976c8b594a75353dc2fb0ef`, with
+65,536 bytes verified from saved bodies and server logs. XHTTP verified the
+same deterministic 65,536-byte body in default, auto, stream-one, packet-up,
+stream-up, and separate-download auto modes through SOCKS and HTTP inbounds.
+The selected route, authenticated-user counters, outbound counters, session
+cleanup, and exact payloads are present in each run's detailed validation
+record.
+
+Expected negatives passed in every run: bad short-ID fallback; bad SNI
+fallback; wrong UUID close after REALITY acceptance; both flow-mismatch closes
+after acceptance; Vision Mux TCP-child rejection; and XHTTP packet-down rejected
+as unsupported by the pinned client parser. These are asserted outcomes, not
+successful forwarding rows.
+
+Conditional results were stable and recorded in all runs: external QUIC/UDP443
+was `BLOCKED BY EXTERNAL NETWORK` and not mandatory; Vision plus native UDP was
+`NOT REACHABLE FROM CURRENT CLIENT`; XUDP cross-parent reattach was
+`NEEDS ADDITIONAL LIVE VERIFICATION`. None became a mandatory suite skip or
+pass.
+
+### Resource cleanup per counted run
+
+| Run | Named waits | Wait-status counts | Waited PIDs absent | Candidate ports | TCP rebind | UDP rebind | IPv6 UDP rebind | Stage-owned sockets left |
+| --- | ---: | --- | ---: | ---: | --- | --- | --- | ---: |
+| CANONICAL-1 | 149 | 131×0, 17×143 intentional TERM, 1×23 expected packet-down rejection | 149/149 | 287 | 287 PASS | 287 PASS | 1 PASS, 286 N/A | 0 |
+| CANONICAL-2 | 149 | 131×0, 17×143 intentional TERM, 1×23 expected packet-down rejection | 149/149 | 289 | 289 PASS | 289 PASS | 1 PASS, 288 N/A | 0 |
+| CANONICAL-3 | 149 | 131×0, 17×143 intentional TERM, 1×23 expected packet-down rejection | 149/149 | 288 | 288 PASS | 288 PASS | 1 PASS, 287 N/A | 0 |
+
+Each run independently recorded one unrelated UDP socket owned by the same
+pre-existing Firefox PID 1049 (`*:54560`, `*:53740`, and `*:55364` respectively).
+The auditor recorded these under `unrelated_socket_activity`; none was counted
+as a stage-owned listener or terminated. The prior v9 false positive is thereby
+preserved as a rejected attempt while later ownership inventories correctly
+separate unrelated activity. Per-run `process-wait-inventory.tsv`,
+`port-inventory.tsv`, `external-socket-inventory.tsv`, and
+`cleanup-audit.json` contain all individual PID and port identities. XHTTP
+logical session close markers and local fixture TERM/wait/rebind evidence were
+checked before acceptance.
+
+### Durable evidence and final validation
+
+Durable evidence root:
+`/Users/iphizic/code/rust-xray-artifacts/vless-4f6/`, outside the repository
+and temporary storage. It contains separate preflight, rejected attempts,
+CANONICAL-1/2/3 attempt directories, frozen manifests, complete run logs,
+per-suite reports, machine-readable validators, sanitized server/client logs,
+process and port inventories, and SHA-256 checksum lists. Generated credentials,
+client/server JSON configurations, and private key files were removed. Each
+counted artifact bundle contains 262 checksummed files and has a verified
+`artifact-checksum.sha256` sidecar.
+
+The unified machine-readable sequence record and human acceptance report are
+stored in `final-acceptance/unified-sequence-summary.json` and
+`final-acceptance/unified-sequence-report.md` below that durable root. The JSON
+contains three distinct accepted run records and is accepted by the existing
+`acceptance.aggregate_sequence` validator. Their SHA-256 values are
+`03b8af5d28dd4a7c35bfc772648a2f9ca31de455f7d6868939046878ccd7dfc6` and
+`0638a6dc57b20262d70065ec5a1c110c31d4c5c031e2d443b1073085385fe17b`.
+The final-acceptance checksum manifest SHA-256 and sidecar both equal
+`d7fe644200abb522407619708778424a7673d67d66a103a0330192f6848769f2`.
+
+Final checks passed: `cargo fmt --all -- --check`;
+`cargo check --workspace --all-targets`;
+`cargo clippy --workspace --all-targets -- -D warnings`;
+`cargo build --release`; focused test
+`cargo test --lib zero_rtt_random_download_uses_frame_level_xor_after_prewrite`;
+22 Python smoke-acceptance tests; Python compilation for 28 scripts; `bash -n`
+for shell scripts; XHTTP documentation consistency checks; and `git diff
+--check`. The final post-build executable hash was rechecked against all three
+run identities. No production or Rust test source changed, so the accepted 5E
+full-workspace result of **2,196 passed, 0 failed, 16 ignored** remains
+applicable; the complete workspace was not rerun during 4F.6. The 16 ignored
+tests remain 11 external API tests plus five performance benchmarks, with the
+external API's separate accepted 11/11 evidence retained from 5E.
+
+VLESS-4F.6 is READY. VLESS-4F.5 remains READY. VLESS-4F overall is READY only
+within the documented supported forward scope. Unsupported and deferred
+boundaries remain unchanged, and VLESS-5 Reverse hardening is next.

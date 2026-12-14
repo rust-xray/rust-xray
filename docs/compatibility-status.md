@@ -1,7 +1,7 @@
 # Compatibility status
 
 **Branch:** `experiment`<br>
-**VLESS-4F.5E source baseline:** `ed4eeff478c21e6290cde9b3ebf48da2ab669c72`<br>
+**VLESS-4F.6 published source baseline:** `9473d05b36122cabd120c81361d8d2c77a6268b7`<br>
 **Xray-core reference:** [XTLS/Xray-core](https://github.com/XTLS/Xray-core)
 `main` at `52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120` (v26.9.9)<br>
 **REALITY reference:** [XTLS/REALITY](https://github.com/XTLS/REALITY)
@@ -46,7 +46,11 @@ appearance/path candidates with a distinct new accepted REALITY connection
 and server-confirmed Encryption 0RTT. The 5E closure reran all eight plain
 VLESS rows and all 24 fresh Encryption 1RTT rows on one final release, then
 retained 5C/5D evidence only after exact release digest equivalence. VLESS-4F.6
-is next; overall VLESS-4F remains NOT_READY until that stage is complete.
+is READY after three consecutive complete canonical smoke runs on the same
+final release, pinned official Xray 26.9.9 client, and frozen harness manifest.
+VLESS-4F overall is READY within the documented supported forward scope;
+VLESS-5 Reverse hardening is next. This scoped status does not establish full
+Xray-core parity or production readiness.
 
 See [VLESS-4F.4E](development/vless-4f-closure.md#vless-4f4e--integration-final-closure)
 for the final supported integration evidence, current release provenance, and
@@ -277,7 +281,7 @@ is absent from the raw/REALITY transport.
 
 | Harness | Coverage category | Current documented result |
 | ------- | ----------------- | ------------------------- |
-| `make live-smoke` | Canonical serial live runner | Builds one fresh release binary, then runs REALITY, UDP, VLESS Encryption (1RTT/0RTT), and XHTTP with per-suite cleanup and a unified summary |
+| `make live-smoke` | Canonical serial live runner | VLESS-4F.6 accepted three consecutive complete runs on release SHA-256 `e152f2f3…14722929`, pinned Xray 26.9.9, and one frozen manifest; detailed evidence is in the 4F closure ledger |
 | `scripts/live_udp_smoke/run-live-udp-smoke.sh` | LIVE PASS | Native UDP, generic Mux UDP, XUDP, routing; Vision-native-UDP rejection |
 | `scripts/live_vless_encryption_smoke/run-live-vless-encryption-smoke.sh` | LIVE PASS | Encrypted 1RTT TCP, Vision, Mux, XUDP, UDP and modes |
 | `scripts/live_vless_encryption_smoke/run-live-vless-encryption-0rtt-smoke.sh` | LIVE PASS | All 24 candidate rows: native, xorpub, and random resumed TCP, Vision, Native UDP, Mux TCP, Generic Mux UDP, XUDP, Vision+XUDP, and mixed Mux |

@@ -221,6 +221,14 @@ policy rather than silently defaulting.
 - Invalid-user accepted-path close: `/private/tmp/vless4d2-upstream/xhttp-invalid-user-final/report.json`.
 - Native UDP, Mux, XUDP over XHTTP: `/private/tmp/vless4d2-upstream/xhttp-combinations-final/report.json`.
 
+The VLESS-4F.6 canonical closure repeated the six supported HTTP/2 modes in
+three consecutive runs with exact request/response comparisons through both
+client inbounds and server-side request/bridge markers. Packet-down remained
+the expected pinned-client unsupported case in every run. See the [4F closure
+ledger](development/vless-4f-closure.md#vless-4f6--final-canonical-closure)
+for release, harness, and artifact identities. This repeatability evidence does
+not expand the supported XHTTP matrix.
+
 The XHTTP status remains experimental and limited to the rows above. Packet-down,
 XHTTP XMUX, Vision over XHTTP, VLESS Encryption over XHTTP, standalone
 plaintext/TLS-only XHTTP, HTTP/3 XHTTP, REALITY over gRPC/WebSocket, and full

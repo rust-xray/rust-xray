@@ -46,6 +46,7 @@ SMOKE_PHASE_PASS=0
 SMOKE_PHASE_FAIL=0
 SMOKE_PHASE_SKIP_ENV=0
 SMOKE_PHASE_SKIP_UNSUPPORTED=0
+SMOKE_PHASE_CONDITIONAL=0
 
 export NO_COLOR=1
 export RUST_LOG_STYLE=never
@@ -80,6 +81,12 @@ fail_phase() {
   SMOKE_PHASE_FAIL=$((SMOKE_PHASE_FAIL + 1))
   SMOKE_FAILED=1
   echo "== FAIL: ${1}" >&2
+}
+
+conditional_phase() {
+  SMOKE_PHASE_NAMES+=("CONDITIONAL ${1}")
+  SMOKE_PHASE_CONDITIONAL=$((SMOKE_PHASE_CONDITIONAL + 1))
+  echo "== CONDITIONAL: ${1}"
 }
 
 skip_phase() {
@@ -127,10 +134,10 @@ run_phase() {
 
 cleanup() {
   smoke_stop_stack
-  smoke_stop_process "${SMOKE_REALITY_TARGET_PID:-}"
-  smoke_stop_process "${SMOKE_FALLBACK_TCP_PID:-}"
-  smoke_stop_process "${SMOKE_CIPHER_TLS_PID:-}"
-  smoke_stop_process "${SMOKE_LOCAL_DNS_PID:-}"
+  smoke_stop_process "${SMOKE_REALITY_TARGET_PID:-}" "local REALITY camouflage target"
+  smoke_stop_process "${SMOKE_FALLBACK_TCP_PID:-}" "fallback TCP fixture"
+  smoke_stop_process "${SMOKE_CIPHER_TLS_PID:-}" "cipher TLS fixture"
+  smoke_stop_process "${SMOKE_LOCAL_DNS_PID:-}" "local DNS fixture"
   SMOKE_FALLBACK_TCP_PID=""
   SMOKE_CIPHER_TLS_PID=""
   SMOKE_LOCAL_DNS_PID=""
@@ -157,7 +164,7 @@ build_rust_xray() {
 }
 
 start_local_dns_server() {
-  smoke_stop_process "${SMOKE_LOCAL_DNS_PID:-}"
+  smoke_stop_process "${SMOKE_LOCAL_DNS_PID:-}" "local DNS fixture"
   SMOKE_LOCAL_DNS_PID=""
   local udp_services="${REPO_ROOT}/scripts/live_udp_smoke/local-udp-services.py"
   if [[ ! -f "${udp_services}" ]]; then
@@ -246,23 +253,27 @@ run_unsupported_vless_phase() {
   shift 5
   local patterns=("$@")
   local decrypt_before
+  local result=0
 
   smoke_stop_stack
   decrypt_before="$(smoke_decrypt_failure_count)"
   smoke_start_stack "${server_config}" "${client_config_path}"
   if [[ "${probe_mode}" == "curl-tcp" ]]; then
     curl -sS -o /dev/null -m 10 \
+      --noproxy "" \
       -x "socks5h://127.0.0.1:${SMOKE_SOCKS_PORT}" \
       "${SMOKE_QUICK_URL}" >>"${SMOKE_WORK_DIR}/unsupported-${name}.log" 2>&1 || true
   elif [[ "${probe_mode}" == "mux-cool" ]]; then
     # Xray opens the mux carrier only after at least one proxied TCP request.
     curl -sS -o /dev/null -m 10 \
+      --noproxy "" \
       -x "socks5h://127.0.0.1:${SMOKE_SOCKS_PORT}" \
       "${SMOKE_QUICK_URL}" >>"${SMOKE_WORK_DIR}/unsupported-${name}.log" 2>&1 || true
     python3 "${SCRIPT_DIR}/vless-negative-probe.py" "${probe_mode}" "${SMOKE_SOCKS_PORT}" \
       >>"${SMOKE_WORK_DIR}/unsupported-${name}.log" 2>&1 || true
   elif [[ "${probe_mode}" == "mux-udp" ]]; then
     curl -sS -o /dev/null -m 10 \
+      --noproxy "" \
       -x "socks5h://127.0.0.1:${SMOKE_SOCKS_PORT}" \
       "${SMOKE_QUICK_URL}" >>"${SMOKE_WORK_DIR}/unsupported-${name}.log" 2>&1 || true
     python3 "${SCRIPT_DIR}/vless-negative-probe.py" mux-udp "${SMOKE_SOCKS_PORT}" "1.1.1.1" 54 \
@@ -273,64 +284,24 @@ run_unsupported_vless_phase() {
   fi
   sleep 0.5
   SMOKE_CLIENT_CONFIG_FOR_REGRESSION="${regression_client}"
-  smoke_expect_unsupported_vless_probe "${name}" "${decrypt_before}" "${patterns[@]}"
+  smoke_expect_unsupported_vless_probe "${name}" "${decrypt_before}" "${patterns[@]}" || result=$?
   unset SMOKE_CLIENT_CONFIG_FOR_REGRESSION
   unset SMOKE_REGRESSION_SERVER_CONFIG
+  return "${result}"
 }
 
-phase_unsupported_udp_dns() {
-  local client
-  client="$(negative_client_config udp-dns "" 0 "")"
-  run_unsupported_vless_phase \
-    "udp-dns-unsupported" \
-    "${SERVER_EMPTY}" \
-    "${client}" \
-    "udp-dns" \
-    "${client}" \
-    "UDP unsupported" \
-    "unsupported vless command"
-}
-
-phase_unsupported_udp_quic() {
-  local client
-  client="$(negative_client_config udp-quic "" 0 "")"
-  run_unsupported_vless_phase \
-    "udp-quic-unsupported" \
-    "${SERVER_EMPTY}" \
-    "${client}" \
-    "udp-quic" \
-    "${client}" \
-    "UDP unsupported" \
-    "unsupported vless command"
-}
-
-phase_unsupported_udp_vision() {
+phase_unsupported_vision_mux_tcp() {
   local client regression_client
-  client="$(negative_client_config udp-vision "xtls-rprx-vision" 0 "")"
-  regression_client="$(client_config udp-vision-regression "xtls-rprx-vision")"
+  client="$(negative_client_config vision-mux-tcp "xtls-rprx-vision" 1 "")"
+  regression_client="$(client_config vision-mux-tcp-regression "xtls-rprx-vision")"
   SMOKE_REGRESSION_SERVER_CONFIG="${SERVER_VISION}"
   run_unsupported_vless_phase \
-    "udp-vision-unsupported" \
+    "vision-mux-tcp-unsupported" \
     "${SERVER_VISION}" \
     "${client}" \
-    "udp-dns" \
+    "mux-cool" \
     "${regression_client}" \
-    "doesn't support UDP" \
-    "UDP unsupported"
-}
-
-phase_unsupported_mux_non_dns_udp() {
-  local client regression_client
-  client="$(negative_client_config mux-non-dns "xtls-rprx-vision" 1 "")"
-  regression_client="$(client_config mux-non-dns-regression "xtls-rprx-vision")"
-  SMOKE_REGRESSION_SERVER_CONFIG="${SERVER_VISION}"
-  run_unsupported_vless_phase \
-    "mux-non-dns-udp-unsupported" \
-    "${SERVER_VISION}" \
-    "${client}" \
-    "mux-udp" \
-    "${regression_client}" \
-    "mux session started"
+    "vision mux accepts only udp child substreams"
 }
 
 phase_happ_reality_vision_mux_udp_dns() {
@@ -338,9 +309,9 @@ phase_happ_reality_vision_mux_udp_dns() {
   client="$(happ_mux_vision_client_config)"
   smoke_stop_stack
   if ! start_local_dns_server; then
-    skip_env_phase "happ reality vision mux udp dns (local DNS unavailable)"
-    skip_env_phase "vless mux udp dns local fixture"
-    return 3
+    fail_phase "happ reality vision mux udp dns (local DNS fixture unavailable)"
+    fail_phase "vless mux udp dns local fixture"
+    return 1
   fi
   saved_rust_log="${SMOKE_RUST_LOG}"
   SMOKE_RUST_LOG="rust_xray=debug,tower=warn,hyper=warn,h2=warn,rustls=warn"
@@ -366,30 +337,13 @@ phase_happ_reality_vision_mux_udp_dns() {
   pass_phase "vless mux udp dns 127.0.0.1:${SMOKE_LOCAL_DNS_PORT}"
 }
 
-phase_unsupported_mux() {
-  phase_unsupported_mux_non_dns_udp
-}
-
-phase_unsupported_xudp() {
-  local client
-  client="$(negative_client_config xudp "" 0 "xudp")"
-  run_unsupported_vless_phase \
-    "xudp-unsupported" \
-    "${SERVER_EMPTY}" \
-    "${client}" \
-    "udp-dns" \
-    "${client}" \
-    "XUDP unsupported" \
-    "UDP unsupported" \
-    "unsupported vless command"
-}
-
 run_unsupported_vless_phases() {
-  run_phase "UDP DNS unsupported via SOCKS + TCP regression" phase_unsupported_udp_dns
-  run_phase "UDP 443 / QUIC unsupported + TCP regression" phase_unsupported_udp_quic
-  run_phase "UDP + Vision unsupported + TCP regression" phase_unsupported_udp_vision
-  run_phase "Mux non-DNS UDP unsupported + TCP regression" phase_unsupported_mux
-  run_phase "XUDP unsupported + TCP regression" phase_unsupported_xudp
+  run_phase "Vision Mux TCP child rejected + TCP regression" phase_unsupported_vision_mux_tcp
+  conditional_phase "native UDP DNS is supported; exact local IPv4/IPv6 forwarding is mandatory in the UDP suite"
+  conditional_phase "external QUIC/UDP443 is CONDITIONAL_ENVIRONMENT and is not required by canonical smoke"
+  conditional_phase "the pinned Xray SOCKS client does not emit a native UDP command with Vision; 5A N07 flow validation evidence remains authoritative"
+  conditional_phase "Vision Generic Mux UDP remains deterministic-only; no live interoperability claim is made"
+  conditional_phase "the pinned client did not emit the direct XUDP metadata form in the former negative probe; actual XUDP Mux paths are covered by mandatory UDP and Encryption suites"
 }
 
 phase_regression_empty_flow() {
@@ -491,7 +445,7 @@ phase_vision_parallel_50() {
   smoke_start_stack "${SERVER_VISION}" "${client}"
   tmp="$(mktemp)"
   seq 1 50 | xargs -P 50 -I{} bash -c \
-    "curl -sS -o /dev/null -w '%{http_code}\n' -x socks5h://127.0.0.1:${SMOKE_SOCKS_PORT} -m 60 '${SMOKE_QUICK_URL}' || echo fail" \
+    "curl --noproxy '' -sS -o /dev/null -w '%{http_code}\n' -x socks5h://127.0.0.1:${SMOKE_SOCKS_PORT} -m 60 '${SMOKE_QUICK_URL}' || echo fail" \
     >"${tmp}"
   while IFS= read -r line; do
     if [[ "${line}" =~ ^2 ]]; then
@@ -680,7 +634,7 @@ phase_tls_modes() {
 }
 
 start_fallback_tcp_servers() {
-  smoke_stop_process "${SMOKE_FALLBACK_TCP_PID:-}"
+  smoke_stop_process "${SMOKE_FALLBACK_TCP_PID:-}" "fallback TCP fixture"
   smoke_free_ports 19501 19502 19503 19504 19505 19506 19507
   mkdir -p "${SMOKE_FALLBACK_HIT_DIR}"
   rm -f "${SMOKE_FALLBACK_HIT_DIR}/"*
@@ -853,12 +807,12 @@ run_fallback_phases() {
   run_phase "fallback by ALPN h2 curl" phase_fallback_by_alpn_h2_curl
   run_phase "fallback xver=1 PROXY v1" phase_fallback_xver_proxy_v1
   run_phase "fallback xver=2 PROXY v2" phase_fallback_xver_proxy_v2
-  smoke_stop_process "${SMOKE_FALLBACK_TCP_PID:-}"
+  smoke_stop_process "${SMOKE_FALLBACK_TCP_PID:-}" "fallback TCP fixture"
   SMOKE_FALLBACK_TCP_PID=""
 }
 
 start_cipher_tls_servers() {
-  smoke_stop_process "${SMOKE_CIPHER_TLS_PID:-}"
+  smoke_stop_process "${SMOKE_CIPHER_TLS_PID:-}" "cipher TLS fixture"
   : >"${SMOKE_CIPHER_TLS_LOG}"
   SMOKE_CIPHER_WORK_DIR="${SMOKE_WORK_DIR}/cipher-tls" \
     python3 "${SCRIPT_DIR}/cipher-tls-servers.py" >>"${SMOKE_CIPHER_TLS_LOG}" 2>&1 &
@@ -991,7 +945,7 @@ run_cipher_phases() {
   run_cipher_suite_phase "cipher force AES256" aes256 "${SERVER_CIPHER_AES256}" "0x1302" "TLS_AES_256_GCM_SHA384" 19602
   run_cipher_suite_phase "cipher force CHACHA20" chacha "${SERVER_CIPHER_CHACHA}" "0x1303" "TLS_CHACHA20_POLY1305_SHA256" 19603
 
-  smoke_stop_process "${SMOKE_CIPHER_TLS_PID:-}"
+  smoke_stop_process "${SMOKE_CIPHER_TLS_PID:-}" "cipher TLS fixture"
   SMOKE_CIPHER_TLS_PID=""
 }
 

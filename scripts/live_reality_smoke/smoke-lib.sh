@@ -2,6 +2,19 @@
 # Shared helpers for live REALITY smoke scripts.
 
 SMOKE_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SMOKE_LOG_HELPER="${SMOKE_LIB_DIR}/../live_smoke/log_helpers.py"
+
+smoke_plain_log() {
+  python3 "${SMOKE_LOG_HELPER}" plain "$1"
+}
+
+smoke_log_contains_in() {
+  python3 "${SMOKE_LOG_HELPER}" contains "$1" "$2"
+}
+
+smoke_log_matches_in() {
+  python3 "${SMOKE_LOG_HELPER}" matches "$1" "$2"
+}
 
 smoke_portable_timeout() {
   local duration="$1"
@@ -176,7 +189,7 @@ PY
 smoke_start_reality_target() {
   local mode="${1:-minimal}"
   local target_port cert_path key_path args
-  smoke_stop_process "${SMOKE_REALITY_TARGET_PID:-}"
+  smoke_stop_process "${SMOKE_REALITY_TARGET_PID:-}" "local REALITY camouflage target"
   SMOKE_REALITY_TARGET_PID=""
   target_port="$(smoke_pick_ephemeral_port)"
   args=(--port "${target_port}" --mode "${mode}")
@@ -242,9 +255,13 @@ smoke_free_ports() {
 
 smoke_stop_process() {
   local pid="${1:-}"
-  local label="${2:-owned process}"
+  local label="${2:-}"
   if [[ -z "${pid}" ]]; then
     return 0
+  fi
+  if [[ -z "${label}" ]]; then
+    label="$(ps -p "${pid}" -o comm= 2>/dev/null | sed 's/^[[:space:]]*//')"
+    label="${label:-owned process}"
   fi
 
   local stop_signal="none"
@@ -557,6 +574,7 @@ smoke_expect_unsupported_vless_probe() {
 smoke_curl_socks() {
   local output_path="${SMOKE_CURL_OUTPUT_PATH:-/dev/null}"
   curl -sS -o "${output_path}" -w '%{http_code}' \
+    --noproxy "" \
     -x "socks5h://127.0.0.1:${SMOKE_SOCKS_PORT}" \
     "$@"
 }
@@ -602,7 +620,7 @@ smoke_expect_curl_fail() {
 
 smoke_log_contains() {
   local pattern="$1"
-  grep -Fq "${pattern}" "${SMOKE_SERVER_LOG}"
+  smoke_log_contains_in "${SMOKE_SERVER_LOG}" "${pattern}"
 }
 
 smoke_log_line_count() {
@@ -621,13 +639,13 @@ smoke_log_contains_since() {
   if [[ ! -f "${log_path}" ]]; then
     return 1
   fi
-  tail -n +"$((start_line + 1))" "${log_path}" | grep -Fq "${pattern}"
+  python3 "${SMOKE_LOG_HELPER}" contains-since "${log_path}" "${start_line}" "${pattern}"
 }
 
 smoke_extract_server_negotiated_cipher() {
   local log_path="$1"
   local line suite_name suite_id
-  line="$(grep -F 'REALITY TLS 1.3 server state created' "${log_path}" | tail -1 || true)"
+  line="$(smoke_plain_log "${log_path}" | grep -F 'REALITY TLS 1.3 server state created' | tail -1 || true)"
   if [[ -z "${line}" ]]; then
     echo "missing"
     return 0
@@ -683,7 +701,7 @@ smoke_extract_dest_negotiated_cipher() {
     return 0
   fi
   line="$(
-    tail -n +"$((start_line + 1))" "${log_path}" |
+    smoke_plain_log "${log_path}" | tail -n +"$((start_line + 1))" |
       grep -F "negotiated_cipher port=${dest_port} " |
       tail -1 || true
   )"
@@ -705,7 +723,7 @@ smoke_extract_dest_negotiated_cipher() {
 
 smoke_count_log() {
   local pattern="$1"
-  grep -Fc "${pattern}" "${SMOKE_SERVER_LOG}" || true
+  smoke_plain_log "${SMOKE_SERVER_LOG}" | grep -Fc "${pattern}" || true
 }
 
 smoke_write_report() {
@@ -717,8 +735,8 @@ smoke_write_report() {
   relay_completed="$(smoke_count_log 'VLESS TCP relay completed')"
   vision_direct="$(smoke_count_log 'vision direct command received')"
   decrypt_failed="$(
-    grep -Ec 'AES-(128|256)-GCM decrypt failed|ChaCha20-Poly1305 decrypt failed|TLS application-stream record decrypt failed' \
-      "${SMOKE_SERVER_LOG}" || true
+    smoke_plain_log "${SMOKE_SERVER_LOG}" |
+      grep -Ec 'AES-(128|256)-GCM decrypt failed|ChaCha20-Poly1305 decrypt failed|TLS application-stream record decrypt failed' || true
   )"
   local mux_query mux_completed mux_forbidden_substream mux_forbidden_packet
   mux_query="$(smoke_count_log 'mux udp dns received')"
@@ -781,6 +799,7 @@ smoke_write_report() {
     echo "phase_fail: ${SMOKE_PHASE_FAIL:-0}"
     echo "phase_skip_environment: ${SMOKE_PHASE_SKIP_ENV:-0}"
     echo "phase_skip_unsupported: ${SMOKE_PHASE_SKIP_UNSUPPORTED:-0}"
+    echo "phase_conditional: ${SMOKE_PHASE_CONDITIONAL:-0}"
     echo
     echo "[mldsa65 summary]"
     echo "mldsa65_checks_passed: ${SMOKE_MLDSA65_PASSED:-0}"

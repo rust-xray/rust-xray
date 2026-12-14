@@ -37,11 +37,11 @@ CLIENT_PID=""
 SMOKE_REALITY_TARGET_PID=""
 
 cleanup() {
-  smoke_stop_process "${CLIENT_PID}"
-  smoke_stop_process "${SERVER_PID}"
-  smoke_stop_process "${HTTP_PID}"
-  smoke_stop_process "${UDP_SERVICES_PID}"
-  smoke_stop_process "${SMOKE_REALITY_TARGET_PID}"
+  smoke_stop_process "${CLIENT_PID}" "official Xray client"
+  smoke_stop_process "${SERVER_PID}" "rust-xray server"
+  smoke_stop_process "${HTTP_PID}" "local HTTP fixture"
+  smoke_stop_process "${UDP_SERVICES_PID}" "local UDP services fixture"
+  smoke_stop_process "${SMOKE_REALITY_TARGET_PID}" "local REALITY camouflage target"
 }
 trap cleanup EXIT
 
@@ -281,6 +281,7 @@ if [[ "${SMOKE_ENC_0RTT_COMMAND}" == "mux-tcp" || "${SMOKE_ENC_0RTT_COMMAND}" ==
   CURL2_EXIT=0
 else
   HTTP1="$(curl -sS -o "${SMOKE_WORK_DIR}/curl1.body" -w '%{http_code}' \
+    --noproxy "" \
     -x "socks5h://127.0.0.1:${SMOKE_SOCKS_PORT}" -m 30 "${TARGET}")" || CURL1_EXIT=$?
   echo "curl1 exit_status=${CURL1_EXIT} http=${HTTP1}"
 fi
@@ -319,6 +320,7 @@ elif [[ "${SMOKE_ENC_0RTT_COMMAND}" == "native-udp" ]]; then
   fi
 else
   HTTP2="$(curl -sS -o "${SMOKE_WORK_DIR}/curl2.body" -w '%{http_code}' \
+    --noproxy "" \
     -x "socks5h://127.0.0.1:${SMOKE_SOCKS_PORT}" -m 30 "${TARGET}")" || CURL2_EXIT=$?
   echo "curl2 exit_status=${CURL2_EXIT} http=${HTTP2}"
 fi
@@ -445,6 +447,7 @@ import sys
 from pathlib import Path
 
 log = Path(sys.argv[1]).read_text()
+log = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", log)
 flow = sys.argv[2]
 command = sys.argv[3]
 ids = re.findall(r"REALITY accepted path started conn_id=(\d+)", log)

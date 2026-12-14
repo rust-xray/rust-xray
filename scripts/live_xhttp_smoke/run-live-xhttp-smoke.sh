@@ -41,6 +41,9 @@ CURL_CHECKS_FAILED=0
 XHTTP_REQUEST_RECEIVED=0
 XHTTP_BRIDGE_STARTED=0
 XHTTP_BRIDGE_COMPLETED=0
+XHTTP_BRIDGE_FAILURE_LOG_LINES=0
+XHTTP_PACKET_UP_REQUEST_COMPLETED=0
+XHTTP_PACKET_UP_SESSION_CLOSED=0
 XHTTP_UNSUPPORTED_MODE=0
 HTTP_VERSIONS=()
 SUPPORTED_PASS=0
@@ -69,6 +72,22 @@ collect_download_recon_from_log() {
       [[ -n "${line}" ]] && DOWNLOAD_RECON_LINES+=("${line}")
     done <<<"${lines}"
   fi
+}
+
+wait_for_packet_up_session_closure() {
+  local server_log="$1"
+  local attempt=0
+  local closed=0
+  while (( attempt < 50 )); do
+    closed="$(count_log 'xhttp session closed session_id=.*reason="bridge_completed"' "${server_log}")"
+    if (( closed >= 2 )); then
+      return 0
+    fi
+    sleep 0.1
+    attempt=$((attempt + 1))
+  done
+  echo "error: packet-up sessions closed=${closed}; expected 2 client sessions" >&2
+  return 1
 }
 
 require_command() {
@@ -339,7 +358,7 @@ PY
 count_log() {
   local pattern="$1"
   local file="$2"
-  grep -Ec "${pattern}" "${file}" 2>/dev/null || true
+  python3 "${SMOKE_LOG_HELPER}" count "${file}" "${pattern}" 2>/dev/null || true
 }
 
 detect_http_version() {
@@ -505,11 +524,13 @@ run_mode_impl() {
       client_start=PASS
       set +e
       http_code="$(curl -sS -o "${curl_socks_body}" -w '%{http_code}' -m 30 \
+        --noproxy "" \
         -x "socks5h://127.0.0.1:${XHTTP_SOCKS_PORT}" \
         "${request_args[@]}" \
         "${XHTTP_TARGET_URL}" 2>"${curl_socks_log}")"
       curl_exit=$?
       http_http_code="$(curl -sS -o "${curl_http_body}" -w '%{http_code}' -m 30 \
+        --noproxy "" \
         -x "http://127.0.0.1:${XHTTP_HTTP_PORT}" \
         "${request_args[@]}" \
         "${XHTTP_TARGET_URL}" 2>"${curl_http_log}")"
@@ -537,18 +558,30 @@ run_mode_impl() {
     fi
   fi
 
-  sleep 0.2
+  if [[ "${mode_key}" == "packet_up" ]]; then
+    wait_for_packet_up_session_closure "${server_log}" || true
+  else
+    sleep 0.2
+  fi
   stop_stack
+  python3 "${SMOKE_LOG_HELPER}" normalize "${server_log}"
+  python3 "${SMOKE_LOG_HELPER}" normalize "${client_log}"
 
-  local received bridge_started bridge_completed unsupported_mode
+  local received bridge_started bridge_completed bridge_failure_log_lines packet_up_request_completed packet_up_session_closed unsupported_mode
   received="$(count_log 'xhttp request received' "${server_log}")"
   bridge_started="$(count_log 'xhttp (bridge|packet-up bridge) started' "${server_log}")"
   bridge_completed="$(count_log 'rust_xray::transport::xhttp::bridge: .*xhttp (bridge|packet-up bridge) completed' "${server_log}")"
+  bridge_failure_log_lines="$(count_log 'xhttp (packet-up )?bridge failed' "${server_log}")"
+  packet_up_request_completed="$(count_log 'rust_xray::transport::xhttp::packet_up: xhttp packet-up request completed' "${server_log}")"
+  packet_up_session_closed="$(count_log 'xhttp session closed session_id=.*reason="bridge_completed"' "${server_log}")"
   unsupported_mode="$(count_log 'xhttp mode unsupported' "${server_log}")"
 
   XHTTP_REQUEST_RECEIVED=$((XHTTP_REQUEST_RECEIVED + received))
   XHTTP_BRIDGE_STARTED=$((XHTTP_BRIDGE_STARTED + bridge_started))
   XHTTP_BRIDGE_COMPLETED=$((XHTTP_BRIDGE_COMPLETED + bridge_completed))
+  XHTTP_BRIDGE_FAILURE_LOG_LINES=$((XHTTP_BRIDGE_FAILURE_LOG_LINES + bridge_failure_log_lines))
+  XHTTP_PACKET_UP_REQUEST_COMPLETED=$((XHTTP_PACKET_UP_REQUEST_COMPLETED + packet_up_request_completed))
+  XHTTP_PACKET_UP_SESSION_CLOSED=$((XHTTP_PACKET_UP_SESSION_CLOSED + packet_up_session_closed))
   XHTTP_UNSUPPORTED_MODE=$((XHTTP_UNSUPPORTED_MODE + unsupported_mode))
 
   local observed_version
@@ -560,6 +593,24 @@ run_mode_impl() {
   local classification
   classification="$(classify_failure "${server_log}" "${client_log}" "${curl_exit}" "${http_code}" "${timed_out}")"
 
+  local forwarding_observed=0
+  local bridge_failure_outcomes="PASS"
+  if grep -E 'xhttp (packet-up )?bridge failed' "${server_log}" 2>/dev/null \
+    | grep -Ev 'reason="write_timeout"|error=REALITY accepted stage Vless failed: freedom connection idle timeout' \
+    >/dev/null; then
+    bridge_failure_outcomes="FAIL"
+  fi
+  if [[ "${mode_key}" == "packet_up" ]]; then
+    if [[ "${received}" -ge 6 && "${bridge_started}" -ge 2 \
+      && "${packet_up_request_completed}" -ge 4 && "${packet_up_session_closed}" -ge 2 \
+      && "${bridge_failure_outcomes}" == "PASS" ]]; then
+      forwarding_observed=1
+    fi
+  elif [[ "${received}" -ge 2 && "${bridge_started}" -ge 2 && "${bridge_completed}" -ge 1 ]]; then
+    if [[ "${bridge_failure_outcomes}" == "PASS" ]]; then
+      forwarding_observed=1
+    fi
+  fi
   local outcome=FAIL
   if [[ "${classification}" == "unsupported_mode" ]]; then
     outcome=UNSUPPORTED
@@ -573,12 +624,14 @@ run_mode_impl() {
     && "${curl_http_exit}" == "0" && "${http_http_code}" == "200" \
     && "${curl_socks_payload_match}" != "FAIL" \
     && "${curl_http_payload_match}" != "FAIL" \
+    && "${forwarding_observed}" == "1" \
     && "${server_start}" == "PASS" && "${client_start}" == "PASS" ]]; then
     outcome=PASS
     CURL_CHECKS_PASSED=$((CURL_CHECKS_PASSED + 2))
   elif [[ "${curl_exit}" == "0" && "${http_code}" == "200" \
     && "${curl_socks_payload_match}" != "FAIL" \
     && "${curl_http_payload_match}" != "FAIL" \
+    && "${forwarding_observed}" == "1" \
     && "${server_start}" == "PASS" && "${client_start}" == "PASS" ]]; then
     outcome=PASS
     CURL_CHECKS_PASSED=$((CURL_CHECKS_PASSED + 1))
@@ -586,6 +639,9 @@ run_mode_impl() {
   elif [[ "${server_start}" != "PASS" || "${client_start}" == "SKIP" ]]; then
     :
   else
+    if [[ "${forwarding_observed}" != "1" ]]; then
+      classification="server_bridge_not_observed"
+    fi
     CURL_CHECKS_FAILED=$((CURL_CHECKS_FAILED + 2))
   fi
 
@@ -625,6 +681,10 @@ run_mode_impl() {
     echo "xhttp_request_received: ${received}"
     echo "xhttp_bridge_started: ${bridge_started}"
     echo "xhttp_bridge_completed: ${bridge_completed}"
+    echo "xhttp_bridge_failure_log_lines: ${bridge_failure_log_lines}"
+    echo "post_payload_close_outcomes: ${bridge_failure_outcomes}"
+    echo "packet_up_request_completed: ${packet_up_request_completed}"
+    echo "packet_up_sessions_closed: ${packet_up_session_closed}"
     echo "xhttp_unsupported_mode: ${unsupported_mode}"
     if [[ "${mode_key}" == "packet_up" ]]; then
       echo "packet_up_observed_request_shapes:"
@@ -787,6 +847,9 @@ write_summary() {
     echo "xhttp_request_received: ${XHTTP_REQUEST_RECEIVED}"
     echo "xhttp_bridge_started: ${XHTTP_BRIDGE_STARTED}"
     echo "xhttp_bridge_completed: ${XHTTP_BRIDGE_COMPLETED}"
+    echo "packet_up_request_completed: ${XHTTP_PACKET_UP_REQUEST_COMPLETED}"
+    echo "packet_up_sessions_closed: ${XHTTP_PACKET_UP_SESSION_CLOSED}"
+    echo "xhttp_bridge_failure_log_lines: ${XHTTP_BRIDGE_FAILURE_LOG_LINES}"
     echo "xhttp_unsupported_mode: ${XHTTP_UNSUPPORTED_MODE}"
     echo "h1_chunked_upload_unit_smoke: ${H1_CHUNKED_UNIT_SMOKE}"
     echo "official_xray_h1_origin_interop: NOT_VERIFIED"
@@ -816,6 +879,7 @@ write_summary() {
     echo "- reality_failure"
     echo "- http_path_mismatch"
     echo "- unsupported_mode"
+    echo "- server_bridge_not_observed"
     echo "- vless_auth_failure"
     echo "- bridge_failure"
     echo "- curl_failure"

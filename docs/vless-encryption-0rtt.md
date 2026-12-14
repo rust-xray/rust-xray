@@ -15,6 +15,16 @@ retained evidence on that artifact. The random-mode frame-level XOR regression
 204-test Encryption suite passed again during 5E. This does not convert a fresh
 1RTT retry into resumed evidence or change the supported scope.
 
+## VLESS-4F.6 canonical repeatability
+
+The final canonical closure ran both native-mode and random-mode actual
+resumed 0RTT smoke cases in each of three consecutive accepted runs. Every
+case required a distinct initial 1RTT and resumed connection, the server's
+resume marker, and identical 65,536-byte initial/resumed payloads. The random
+case preserved the frame-level XOR behavior described above. These repeated
+smoke cases complement, and do not replace or expand, the accepted 24-row
+resumed-interoperability matrix in the [4F closure ledger](development/vless-4f-closure.md#vless-4f6--final-canonical-closure).
+
 ## Handshake and traffic semantics
 
 A successful 1RTT inbound handshake derives NFS/PFS/UnitedKey material, creates

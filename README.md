@@ -16,8 +16,11 @@ users, and inbound VLESS Encryption all run through the shared transport and
 routing boundary. VLESS-4F.5 is READY for the recorded interoperability scope:
 plain VLESS and fresh Encryption 1RTT were rerun on the identified final
 release, while resumed 0RTT and XHTTP rows were retained after exact release
-digest equivalence was verified. VLESS-4F.6 remains next; VLESS-4F overall is
-not closed. This does not establish full Xray-core parity.
+digest equivalence was verified. VLESS-4F.6 is READY after three consecutive
+canonical smoke runs on the same release, pinned official Xray client, and
+frozen harness manifest. VLESS-4F overall is READY within the documented
+supported forward scope; VLESS-5 Reverse hardening is next and was not started.
+This does not establish full Xray-core parity or production readiness.
 
 Supported core behavior includes:
 

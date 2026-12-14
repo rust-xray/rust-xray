@@ -46,10 +46,10 @@ matrix_row() {
 
 cleanup() {
   smoke_stop_stack
-  smoke_stop_process "${HTTP_PID}"
-  smoke_stop_process "${UDP_SERVICES_PID}"
-  smoke_stop_process "${SMOKE_IPV6_UDP_PID}"
-  smoke_stop_process "${SMOKE_REALITY_TARGET_PID:-}"
+  smoke_stop_process "${HTTP_PID}" "local HTTP fixture"
+  smoke_stop_process "${UDP_SERVICES_PID}" "local UDP services fixture"
+  smoke_stop_process "${SMOKE_IPV6_UDP_PID}" "IPv6 UDP target"
+  smoke_stop_process "${SMOKE_REALITY_TARGET_PID:-}" "local REALITY camouflage target"
   SMOKE_REALITY_TARGET_PID=""
   SMOKE_IPV6_UDP_PID=""
 }
@@ -228,7 +228,7 @@ PY
 server_log_contains() {
   local log_file="$1"
   local pattern="$2"
-  grep -Eq "${pattern}" "${log_file}"
+  smoke_log_matches_in "${log_file}" "${pattern}"
 }
 
 wait_for_server_log() {
@@ -274,6 +274,7 @@ run_encrypted_case() {
   local http_code
   local curl_exit=0
   http_code="$(curl -sS -o "${SMOKE_WORK_DIR}/curl-${label}.body" -w '%{http_code}' \
+    --noproxy "" \
     -x "socks5h://127.0.0.1:${SMOKE_SOCKS_PORT}" -m 30 "${target_url}")" || curl_exit=$?
   local route_stats_ok=0
   if assert_encryption_route_stats "${label}" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["inbounds"][0]["settings"]["clients"][0]["email"])' "${server_config}")"; then
@@ -338,6 +339,7 @@ run_encrypted_mux_tcp_case() {
   local http_code
   local curl_exit=0
   http_code="$(curl -sS -o "${SMOKE_WORK_DIR}/curl-${label}.body" -w '%{http_code}' \
+    --noproxy "" \
     -x "socks5h://127.0.0.1:${SMOKE_SOCKS_PORT}" -m 30 \
     "http://127.0.0.1:${SMOKE_LOCAL_HTTP_PORT}${SMOKE_ENC_HTTP_PATH}")" || curl_exit=$?
   local route_stats_ok=0
@@ -703,6 +705,7 @@ PY
   SMOKE_CLIENT_PID="${client_pid}"
   smoke_wait_port 127.0.0.1 "${SMOKE_SOCKS_PORT}" "wrong-key official Xray client" 40
   curl -sS -o "${SMOKE_WORK_DIR}/${label}.body" -w '%{http_code}' \
+    --noproxy "" \
     -x "socks5h://127.0.0.1:${SMOKE_SOCKS_PORT}" -m 5 \
     "http://127.0.0.1:${SMOKE_LOCAL_HTTP_PORT}${SMOKE_ENC_HTTP_PATH}" \
     >"${SMOKE_WORK_DIR}/${label}.curl-status" 2>"${SMOKE_WORK_DIR}/${label}.curl-log" || request_status=$?
@@ -910,6 +913,7 @@ run_encrypted_vision_sequential() {
   for i in $(seq 1 "${SMOKE_VISION_SEQ_COUNT}"); do
     local http_code
     http_code="$(curl -sS -o "${response_body}" -w '%{http_code}' \
+      --noproxy "" \
       -x "socks5h://127.0.0.1:${SMOKE_SOCKS_PORT}" -m 30 "${target_url}" || echo 000)"
     if [[ "${http_code}" == "200" ]]; then
       pass=$((pass + 1))

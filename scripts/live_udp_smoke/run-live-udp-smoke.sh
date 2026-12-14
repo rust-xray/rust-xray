@@ -21,6 +21,8 @@ UDP_MULTI_PORT="${UDP_MULTI_PORT:-37002}"
 UDP_DNS_PORT="${UDP_DNS_PORT:-37053}"
 UDP_STUN_PORT="${UDP_STUN_PORT:-37047}"
 UDP_BLOCK_PORT="${UDP_BLOCK_PORT:-37999}"
+UDP_API_PORT="${UDP_API_PORT:-10186}"
+export UDP_API_PORT
 UDP_IPV6_ECHO_PORT="${UDP_IPV6_ECHO_PORT:-}"
 
 SMOKE_SERVER_LOG="${SMOKE_WORK_DIR}/server.log"
@@ -139,7 +141,7 @@ server["routing"] = {
 }
 server["api"] = {
     "tag": "api",
-    "listen": "127.0.0.1:10186",
+    "listen": "127.0.0.1:" + os.environ["UDP_API_PORT"],
     "services": ["ReflectionService", "RoutingService", "StatsService"],
 }
 server["stats"] = {}
@@ -151,23 +153,43 @@ Path(os.environ["SMOKE_OUTPUT"]).write_text(json.dumps(server, indent=2) + "\n")
 PY
 }
 
+write_routing_server_config() {
+  local output="$1"
+  SMOKE_TEMPLATE="${SERVER_ROUTING}" \
+    SMOKE_OUTPUT="${output}" \
+    UDP_BLOCK_PORT="${UDP_BLOCK_PORT}" \
+    UDP_API_PORT="${UDP_API_PORT}" \
+    python3 - <<'PY'
+import json
+import os
+from pathlib import Path
+
+server = json.loads(Path(os.environ["SMOKE_TEMPLATE"]).read_text())
+server["api"]["listen"] = "127.0.0.1:" + os.environ["UDP_API_PORT"]
+for rule in server.get("routing", {}).get("rules", []):
+    if rule.get("network") == "udp" and rule.get("outboundTag") == "block":
+        rule["port"] = os.environ["UDP_BLOCK_PORT"]
+Path(os.environ["SMOKE_OUTPUT"]).write_text(json.dumps(server, indent=2) + "\n")
+PY
+}
+
 count_log() {
   local pattern="$1"
-  grep -Ec "${pattern}" "${SMOKE_SERVER_LOG}" 2>/dev/null || true
+  smoke_plain_log "${SMOKE_SERVER_LOG}" | grep -Ec "${pattern}" 2>/dev/null || true
 }
 
 extract_xudp_evidence() {
   local global_ids mux_ids assoc_active dispatch
   local attempt=0
   while (( attempt < 50 )); do
-    if grep -Fq 'xudp association active' "${SMOKE_SERVER_LOG}"; then
+    if smoke_log_contains_in "${SMOKE_SERVER_LOG}" 'xudp association active'; then
       break
     fi
     sleep 0.1
     attempt=$((attempt + 1))
   done
-  global_ids="$(grep -Eo 'global_id=\[[0-9a-f ,]+\]' "${SMOKE_SERVER_LOG}" | sort -u | wc -l | tr -d ' ')"
-  mux_ids="$(grep -Eo 'mux_id=[0-9]+' "${SMOKE_SERVER_LOG}" | sort -u | wc -l | tr -d ' ')"
+  global_ids="$(smoke_plain_log "${SMOKE_SERVER_LOG}" | grep -Eo 'global_id=\[[0-9a-f ,]+\]' | sort -u | wc -l | tr -d ' ')"
+  mux_ids="$(smoke_plain_log "${SMOKE_SERVER_LOG}" | grep -Eo 'mux_id=[0-9]+' | sort -u | wc -l | tr -d ' ')"
   assoc_active="$(count_log 'xudp association active')"
   dispatch="$(count_log 'publish_route|pick_route|routed to blackhole outbound|generic mux udp session active')"
   echo "global_ids=${global_ids} mux_ids=${mux_ids} assoc_active=${assoc_active} dispatch_hits=${dispatch}"
@@ -209,11 +231,11 @@ PY
 
 cleanup() {
   smoke_stop_stack
-  smoke_stop_process "${SMOKE_IPV6_UDP_PID:-}"
+  smoke_stop_process "${SMOKE_IPV6_UDP_PID:-}" "IPv6 UDP target"
   SMOKE_IPV6_UDP_PID=""
-  smoke_stop_process "${SMOKE_UDP_SERVICES_PID:-}"
+  smoke_stop_process "${SMOKE_UDP_SERVICES_PID:-}" "local UDP services fixture"
   SMOKE_UDP_SERVICES_PID=""
-  smoke_stop_process "${SMOKE_REALITY_TARGET_PID:-}"
+  smoke_stop_process "${SMOKE_REALITY_TARGET_PID:-}" "local REALITY camouflage target"
   SMOKE_REALITY_TARGET_PID=""
 }
 trap cleanup EXIT
@@ -265,6 +287,7 @@ warm_stack() {
     *) smoke_start_client "${client_config}" ;;
   esac
   curl -sS -o /dev/null -m 30 \
+    --noproxy "" \
     -x "socks5h://127.0.0.1:${SMOKE_SOCKS_PORT}" \
     "${SMOKE_QUICK_URL}" >>"${SMOKE_WORK_DIR}/warmup.log" 2>&1 || true
   sleep 1
@@ -299,6 +322,7 @@ matrix_native_udp_raw() {
   SMOKE_TEMPLATE="${SERVER_EMPTY}" \
     SMOKE_OUTPUT="${server}" \
     UDP_ECHO_PORT="${UDP_ECHO_PORT}" \
+    UDP_API_PORT="${UDP_API_PORT}" \
     python3 - <<'PY'
 import json
 import os
@@ -319,7 +343,7 @@ server["routing"] = {
     }],
 }
 server["api"] = {
-    "tag": "api", "listen": "127.0.0.1:10186",
+    "tag": "api", "listen": "127.0.0.1:" + os.environ["UDP_API_PORT"],
     "services": ["StatsService", "ReflectionService"],
 }
 server["stats"] = {}
@@ -332,20 +356,20 @@ PY
   write_client_config "${client}" "" 0
   if run_case "native-udp-raw" "${server}" "${client}" \
       python3 "${SCRIPT_DIR}/udp-probes.py" echo "${SMOKE_SOCKS_PORT}" "127.0.0.1" "${UDP_ECHO_PORT}" 3 && \
-    grep -Fq 'command=Udp' "${SMOKE_SERVER_LOG}" && \
-    grep -Fq 'VLESS UDP route selected' "${SMOKE_SERVER_LOG}" && \
+    smoke_log_contains_in "${SMOKE_SERVER_LOG}" 'command=Udp' && \
+    smoke_log_contains_in "${SMOKE_SERVER_LOG}" 'VLESS UDP route selected' && \
     grpcurl -plaintext -d '{"name":"outbound>>>native-alt>>>traffic>>>uplink"}' \
-      "127.0.0.1:10186" xray.app.stats.command.StatsService/GetStats >"${selected_up_file}" && \
+      "127.0.0.1:${UDP_API_PORT}" xray.app.stats.command.StatsService/GetStats >"${selected_up_file}" && \
     grpcurl -plaintext -d '{"name":"outbound>>>native-alt>>>traffic>>>downlink"}' \
-      "127.0.0.1:10186" xray.app.stats.command.StatsService/GetStats >"${selected_down_file}" && \
+      "127.0.0.1:${UDP_API_PORT}" xray.app.stats.command.StatsService/GetStats >"${selected_down_file}" && \
     grpcurl -plaintext -d '{"name":"outbound>>>native-default-block>>>traffic>>>uplink"}' \
-      "127.0.0.1:10186" xray.app.stats.command.StatsService/GetStats >"${default_up_file}" && \
+      "127.0.0.1:${UDP_API_PORT}" xray.app.stats.command.StatsService/GetStats >"${default_up_file}" && \
     grpcurl -plaintext -d '{"name":"outbound>>>native-default-block>>>traffic>>>downlink"}' \
-      "127.0.0.1:10186" xray.app.stats.command.StatsService/GetStats >"${default_down_file}" && \
+      "127.0.0.1:${UDP_API_PORT}" xray.app.stats.command.StatsService/GetStats >"${default_down_file}" && \
     grpcurl -plaintext -d '{"name":"user>>>fixture@example.test>>>traffic>>>uplink"}' \
-      "127.0.0.1:10186" xray.app.stats.command.StatsService/GetStats >"${user_up_file}" && \
+      "127.0.0.1:${UDP_API_PORT}" xray.app.stats.command.StatsService/GetStats >"${user_up_file}" && \
     grpcurl -plaintext -d '{"name":"user>>>fixture@example.test>>>traffic>>>downlink"}' \
-      "127.0.0.1:10186" xray.app.stats.command.StatsService/GetStats >"${user_down_file}" && \
+      "127.0.0.1:${UDP_API_PORT}" xray.app.stats.command.StatsService/GetStats >"${user_down_file}" && \
     python3 - "${selected_up_file}" "${selected_down_file}" "${default_up_file}" \
       "${default_down_file}" "${user_up_file}" "${user_down_file}" >"${stats_summary}" <<'PY'
 import json
@@ -392,15 +416,15 @@ matrix_generic_mux_dns() {
     selected_up_file="${SMOKE_WORK_DIR}/mux-dns-selected-uplink.json"
     selected_down_file="${SMOKE_WORK_DIR}/mux-dns-selected-downlink.json"
     default_up_file="${SMOKE_WORK_DIR}/mux-dns-default-uplink.json"
-    if grpcurl -plaintext -d "${test_route_request}" "127.0.0.1:10186" \
+    if grpcurl -plaintext -d "${test_route_request}" "127.0.0.1:${UDP_API_PORT}" \
       xray.app.router.command.RoutingService/TestRoute >"${test_route_file}" && \
       grep -Fq '"OutboundTag": "mux-dns-alt"' "${test_route_file}" && \
       grpcurl -plaintext -d '{"name":"outbound>>>mux-dns-alt>>>traffic>>>uplink"}' \
-        "127.0.0.1:10186" xray.app.stats.command.StatsService/GetStats >"${selected_up_file}" && \
+    "127.0.0.1:${UDP_API_PORT}" xray.app.stats.command.StatsService/GetStats >"${selected_up_file}" && \
       grpcurl -plaintext -d '{"name":"outbound>>>mux-dns-alt>>>traffic>>>downlink"}' \
-        "127.0.0.1:10186" xray.app.stats.command.StatsService/GetStats >"${selected_down_file}" && \
+      "127.0.0.1:${UDP_API_PORT}" xray.app.stats.command.StatsService/GetStats >"${selected_down_file}" && \
       grpcurl -plaintext -d '{"name":"outbound>>>mux-dns-default-block>>>traffic>>>uplink"}' \
-        "127.0.0.1:10186" xray.app.stats.command.StatsService/GetStats >"${default_up_file}"; then
+        "127.0.0.1:${UDP_API_PORT}" xray.app.stats.command.StatsService/GetStats >"${default_up_file}"; then
       selected_up="$(python3 -c 'import json,sys; print(int(json.load(open(sys.argv[1])).get("stat",{}).get("value",0)) )' "${selected_up_file}")"
       selected_down="$(python3 -c 'import json,sys; print(int(json.load(open(sys.argv[1])).get("stat",{}).get("value",0)) )' "${selected_down_file}")"
       default_up="$(python3 -c 'import json,sys; print(int(json.load(open(sys.argv[1])).get("stat",{}).get("value",0)) )' "${default_up_file}")"
@@ -499,7 +523,7 @@ server["routing"] = {
     }],
 }
 server["api"] = {
-    "tag": "api", "listen": "127.0.0.1:10186",
+    "tag": "api", "listen": "127.0.0.1:" + os.environ["UDP_API_PORT"],
     "services": ["StatsService", "ReflectionService"],
 }
 server["stats"] = {}
@@ -520,17 +544,17 @@ PY
     local user_up_file="${SMOKE_WORK_DIR}/xudp-vision-user-up.json"
     local user_down_file="${SMOKE_WORK_DIR}/xudp-vision-user-down.json"
     if grpcurl -plaintext -d '{"name":"outbound>>>vision-xudp-alt>>>traffic>>>uplink"}' \
-      "127.0.0.1:10186" xray.app.stats.command.StatsService/GetStats >"${selected_up_file}" && \
+      "127.0.0.1:${UDP_API_PORT}" xray.app.stats.command.StatsService/GetStats >"${selected_up_file}" && \
       grpcurl -plaintext -d '{"name":"outbound>>>vision-xudp-alt>>>traffic>>>downlink"}' \
-        "127.0.0.1:10186" xray.app.stats.command.StatsService/GetStats >"${selected_down_file}" && \
+      "127.0.0.1:${UDP_API_PORT}" xray.app.stats.command.StatsService/GetStats >"${selected_down_file}" && \
       grpcurl -plaintext -d '{"name":"outbound>>>vision-xudp-default-block>>>traffic>>>uplink"}' \
-        "127.0.0.1:10186" xray.app.stats.command.StatsService/GetStats >"${default_up_file}" && \
+      "127.0.0.1:${UDP_API_PORT}" xray.app.stats.command.StatsService/GetStats >"${default_up_file}" && \
       grpcurl -plaintext -d '{"name":"outbound>>>vision-xudp-default-block>>>traffic>>>downlink"}' \
-        "127.0.0.1:10186" xray.app.stats.command.StatsService/GetStats >"${default_down_file}" && \
+        "127.0.0.1:${UDP_API_PORT}" xray.app.stats.command.StatsService/GetStats >"${default_down_file}" && \
       grpcurl -plaintext -d '{"name":"user>>>fixture@example.test>>>traffic>>>uplink"}' \
-        "127.0.0.1:10186" xray.app.stats.command.StatsService/GetStats >"${user_up_file}" && \
+        "127.0.0.1:${UDP_API_PORT}" xray.app.stats.command.StatsService/GetStats >"${user_up_file}" && \
       grpcurl -plaintext -d '{"name":"user>>>fixture@example.test>>>traffic>>>downlink"}' \
-        "127.0.0.1:10186" xray.app.stats.command.StatsService/GetStats >"${user_down_file}" && \
+        "127.0.0.1:${UDP_API_PORT}" xray.app.stats.command.StatsService/GetStats >"${user_down_file}" && \
       python3 - "${selected_up_file}" "${selected_down_file}" "${default_up_file}" \
         "${default_down_file}" "${user_up_file}" "${user_down_file}" <<'PY'
 import json
@@ -564,15 +588,15 @@ matrix_vision_negative_native_udp() {
   python3 "${REPO_ROOT}/scripts/live_reality_smoke/vless-negative-probe.py" udp-dns "${SMOKE_SOCKS_PORT}" \
     "127.0.0.1" "${UDP_DNS_PORT}" >>"${SMOKE_WORK_DIR}/vision-native-udp.log" 2>&1 || true
   sleep 0.5
-  if grep -Fq "doesn't support UDP" "${SMOKE_CLIENT_LOG}" || \
-     grep -Fq "doesn't support UDP" "${SMOKE_SERVER_LOG}" || \
-     grep -Fq "UDP unsupported" "${SMOKE_SERVER_LOG}" || \
-     grep -Fq "vision mux accepts only udp" "${SMOKE_SERVER_LOG}"; then
+  if smoke_log_contains_in "${SMOKE_CLIENT_LOG}" "doesn't support UDP" || \
+     smoke_log_contains_in "${SMOKE_SERVER_LOG}" "doesn't support UDP" || \
+     smoke_log_contains_in "${SMOKE_SERVER_LOG}" "UDP unsupported" || \
+     smoke_log_contains_in "${SMOKE_SERVER_LOG}" "vision mux accepts only udp"; then
     record_row "PASS" "Vision + native UDP rejected" "REALITY+Vision" "command=UDP" \
       "negative as expected" "client/server rejection logged"
-  elif grep -Fq "command=Mux" "${SMOKE_SERVER_LOG}" && \
-       { grep -Fq "generic mux udp session opened" "${SMOKE_SERVER_LOG}" || \
-         grep -Fq "mux xudp substream opened" "${SMOKE_SERVER_LOG}"; }; then
+  elif smoke_log_contains_in "${SMOKE_SERVER_LOG}" "command=Mux" && \
+       { smoke_log_contains_in "${SMOKE_SERVER_LOG}" "generic mux udp session opened" || \
+         smoke_log_contains_in "${SMOKE_SERVER_LOG}" "mux xudp substream opened"; }; then
     record_row "NOT REACHABLE FROM CURRENT CLIENT" "Vision + native UDP rejected" "REALITY+Vision" "command=UDP" \
       "Pinned Xray 26.9.9 routes SOCKS UDP via Mux instead of native command=Udp" \
       "see vision-native-udp.log"
@@ -589,8 +613,8 @@ matrix_vision_negative_mux_tcp() {
   python3 "${REPO_ROOT}/scripts/live_reality_smoke/vless-negative-probe.py" mux-cool "${SMOKE_SOCKS_PORT}" \
     >>"${SMOKE_WORK_DIR}/vision-mux-tcp.log" 2>&1 || true
   sleep 0.5
-  if grep -Fq "vision mux accepts only udp child substreams" "${SMOKE_SERVER_LOG}" || \
-     grep -Fq "vision mux accepts only udp" "${SMOKE_SERVER_LOG}"; then
+  if smoke_log_contains_in "${SMOKE_SERVER_LOG}" "vision mux accepts only udp child substreams" || \
+     smoke_log_contains_in "${SMOKE_SERVER_LOG}" "vision mux accepts only udp"; then
     record_row "PASS" "Vision + Mux TCP rejected" "REALITY+Vision+Mux" "v1.mux.cool TCP child" \
       "negative as expected" "server rejection logged"
   else
@@ -606,8 +630,8 @@ matrix_empty_flow_mux_tcp_accept() {
   python3 "${REPO_ROOT}/scripts/live_reality_smoke/vless-negative-probe.py" mux-cool "${SMOKE_SOCKS_PORT}" \
     >>"${SMOKE_WORK_DIR}/empty-mux-tcp.log" 2>&1 || true
   sleep 0.5
-  if grep -Fq "mux session started" "${SMOKE_SERVER_LOG}" && \
-     ! grep -Fq "vision mux tcp substream rejected" "${SMOKE_SERVER_LOG}"; then
+  if smoke_log_contains_in "${SMOKE_SERVER_LOG}" "mux session started" && \
+     ! smoke_log_contains_in "${SMOKE_SERVER_LOG}" "vision mux tcp substream rejected"; then
     record_row "PASS" "flow='' + Mux TCP accepted" "raw/REALITY+Mux" "v1.mux.cool" \
       "baseline still accepted" "mux session started"
   else
@@ -674,8 +698,10 @@ matrix_quic() {
 
 matrix_blackhole() {
   local client="${SMOKE_WORK_DIR}/client-xudp-blackhole.json"
+  local server="${SMOKE_WORK_DIR}/server-xudp-blackhole.json"
   write_client_config_with_encoding "${client}" "" 1 "xudp"
-  warm_stack "${SERVER_ROUTING}" "${client}"
+  write_routing_server_config "${server}"
+  warm_stack "${server}" "${client}"
   python3 "${SCRIPT_DIR}/udp-probes.py" prime-mux "${SMOKE_SOCKS_PORT}" \
     >>"${SMOKE_WORK_DIR}/blackhole-prime.log" 2>&1 || true
   if python3 "${SCRIPT_DIR}/udp-probes.py" blackhole "${SMOKE_SOCKS_PORT}" "127.0.0.1" "${UDP_BLOCK_PORT}" \
@@ -705,8 +731,8 @@ PY
     local bind_status=$?
     set -e
     if [[ "${bind_status}" -ne 0 || -z "${UDP_IPV6_ECHO_PORT}" ]]; then
-      record_row "NOT TESTED — ENVIRONMENT" "IPv6 Native UDP / Generic Mux UDP / XUDP" "raw/REALITY" "::1" \
-        "local IPv6 UDP bind unavailable" "$(cat "${bind_log}")"
+      record_row "FAIL" "IPv6 Native UDP / Generic Mux UDP / XUDP" "raw/REALITY" "::1" \
+        "canonical IPv6 loopback coverage is mandatory" "$(cat "${bind_log}")"
       return 0
     fi
   fi
@@ -754,9 +780,9 @@ PY
   warm_stack "${SERVER_EMPTY}" "${client}"
   if python3 "${SCRIPT_DIR}/udp-probes.py" echo "${SMOKE_SOCKS_PORT}" "[::1]" "${UDP_IPV6_ECHO_PORT}" 3 \
       >>"${SMOKE_WORK_DIR}/native-udp-ipv6.log" 2>&1 && \
-      grep -Fq 'command=Udp' "${SMOKE_SERVER_LOG}" && \
-      grep -Fq 'VLESS UDP route selected' "${SMOKE_SERVER_LOG}" && \
-      grep -Fq "target=[::1]:${UDP_IPV6_ECHO_PORT}" "${SMOKE_SERVER_LOG}"; then
+      smoke_log_contains_in "${SMOKE_SERVER_LOG}" 'command=Udp' && \
+      smoke_log_contains_in "${SMOKE_SERVER_LOG}" 'VLESS UDP route selected' && \
+      smoke_log_contains_in "${SMOKE_SERVER_LOG}" "target=[::1]:${UDP_IPV6_ECHO_PORT}"; then
     record_row "PASS" "Native UDP IPv6" "raw/REALITY" "[::1]:${UDP_IPV6_ECHO_PORT}" \
       "three exact variable-size datagrams" "command=Udp; IPv6 target; VLESS UDP route selected"
   else
@@ -771,9 +797,9 @@ PY
   warm_stack "${SERVER_EMPTY}" "${client}"
   if python3 "${SCRIPT_DIR}/udp-probes.py" echo "${SMOKE_SOCKS_PORT}" "[::1]" "${UDP_IPV6_ECHO_PORT}" 3 \
       >>"${SMOKE_WORK_DIR}/generic-mux-udp-ipv6.log" 2>&1 && \
-      grep -Fq 'generic mux udp session opened' "${SMOKE_SERVER_LOG}" && \
-      grep -Fq "target=[::1]:${UDP_IPV6_ECHO_PORT}" "${SMOKE_SERVER_LOG}" && \
-      ! grep -Eq 'mux xudp substream opened|xudp association active' "${SMOKE_SERVER_LOG}"; then
+      smoke_log_contains_in "${SMOKE_SERVER_LOG}" 'generic mux udp session opened' && \
+      smoke_log_contains_in "${SMOKE_SERVER_LOG}" "target=[::1]:${UDP_IPV6_ECHO_PORT}" && \
+      ! smoke_log_matches_in "${SMOKE_SERVER_LOG}" 'mux xudp substream opened|xudp association active'; then
     record_row "PASS" "Generic Mux UDP IPv6" "raw/REALITY+Mux" "[::1]:${UDP_IPV6_ECHO_PORT}" \
       "three exact variable-size datagrams" "generic association; no XUDP GlobalID"
   else
@@ -788,8 +814,8 @@ PY
   warm_stack "${SERVER_EMPTY}" "${client}"
   if python3 "${SCRIPT_DIR}/udp-probes.py" echo "${SMOKE_SOCKS_PORT}" "[::1]" "${UDP_IPV6_ECHO_PORT}" 3 \
       >>"${SMOKE_WORK_DIR}/xudp-ipv6.log" 2>&1 && \
-      grep -Fq 'xudp association active' "${SMOKE_SERVER_LOG}" && \
-      grep -Fq "target=[::1]:${UDP_IPV6_ECHO_PORT}" "${SMOKE_SERVER_LOG}"; then
+      smoke_log_contains_in "${SMOKE_SERVER_LOG}" 'xudp association active' && \
+      smoke_log_contains_in "${SMOKE_SERVER_LOG}" "target=[::1]:${UDP_IPV6_ECHO_PORT}"; then
     record_row "PASS" "XUDP IPv6" "raw/REALITY+Mux+XUDP" "[::1]:${UDP_IPV6_ECHO_PORT}" \
       "three exact variable-size datagrams" "XUDP GlobalID path; IPv6 target"
   else
@@ -798,7 +824,7 @@ PY
   fi
   cp "${SMOKE_SERVER_LOG}" "${SMOKE_WORK_DIR}/server-xudp-ipv6.log"
   cp "${SMOKE_CLIENT_LOG}" "${SMOKE_WORK_DIR}/client-xudp-ipv6.log"
-  smoke_stop_process "${SMOKE_IPV6_UDP_PID}"
+  smoke_stop_process "${SMOKE_IPV6_UDP_PID}" "IPv6 UDP target"
   SMOKE_IPV6_UDP_PID=""
 }
 
@@ -810,24 +836,26 @@ matrix_xudp_reattach() {
 
 matrix_api_regression() {
   if ! command -v grpcurl >/dev/null 2>&1; then
-    record_row "NOT TESTED — ENVIRONMENT" "StatsService regression" "API" "127.0.0.1:10186" \
-      "grpcurl missing" "skipped"
+    record_row "FAIL" "StatsService regression" "API" "127.0.0.1:${UDP_API_PORT}" \
+      "canonical StatsService coverage is mandatory" "grpcurl missing"
     return 0
   fi
   local client="${SMOKE_WORK_DIR}/client-api-xudp.json"
+  local server="${SMOKE_WORK_DIR}/server-api-xudp.json"
   write_client_config_with_encoding "${client}" "" 1 "xudp"
-  warm_stack "${SERVER_ROUTING}" "${client}"
+  write_routing_server_config "${server}"
+  warm_stack "${server}" "${client}"
   python3 "${SCRIPT_DIR}/udp-probes.py" prime-mux "${SMOKE_SOCKS_PORT}" \
     >>"${SMOKE_WORK_DIR}/api-prime.log" 2>&1 || true
   python3 "${SCRIPT_DIR}/udp-probes.py" echo "${SMOKE_SOCKS_PORT}" "127.0.0.1" "${UDP_ECHO_PORT}" 1 \
     >>"${SMOKE_WORK_DIR}/api-traffic.log" 2>&1 || true
-  if grpcurl -plaintext "127.0.0.1:10186" list >/dev/null 2>&1 && \
-     grpcurl -plaintext -d '{}' "127.0.0.1:10186" xray.app.stats.command.StatsService/GetSysStats \
+  if grpcurl -plaintext "127.0.0.1:${UDP_API_PORT}" list >/dev/null 2>&1 && \
+     grpcurl -plaintext -d '{}' "127.0.0.1:${UDP_API_PORT}" xray.app.stats.command.StatsService/GetSysStats \
        >/dev/null 2>&1; then
-    record_row "PASS" "StatsService regression" "API during XUDP traffic" "127.0.0.1:10186" \
+    record_row "PASS" "StatsService regression" "API during XUDP traffic" "127.0.0.1:${UDP_API_PORT}" \
       "GetSysStats ok" "grpcurl ok"
   else
-    record_row "FAIL" "StatsService regression" "API during XUDP traffic" "127.0.0.1:10186" \
+    record_row "FAIL" "StatsService regression" "API during XUDP traffic" "127.0.0.1:${UDP_API_PORT}" \
       "grpcurl failed" "see api-traffic.log"
   fi
 }
@@ -857,7 +885,7 @@ write_report() {
 }
 
 main() {
-  smoke_require_commands cargo python3 curl
+  smoke_require_commands cargo python3 curl grpcurl
   if [[ ! -x "${SMOKE_XRAY_BIN}" ]]; then
     echo "error: official Xray client missing or not executable: ${SMOKE_XRAY_BIN}" >&2
     return 1

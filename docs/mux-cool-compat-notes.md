@@ -62,6 +62,12 @@ official-client live coverage in their recorded matrices. Vision
 `COMMAND_DIRECT` is blocked under VLESS Encryption, so encrypted traffic
 cannot bypass CommonConn.
 
+The VLESS-4F.6 canonical smoke repeated live Mux TCP, Generic Mux UDP, XUDP, and
+Vision+XUDP assertions in three consecutive runs. Mixed Mux child isolation and
+the broader path cross-product remain evidenced by the accepted 74-row ledger
+and deterministic tests; this smoke does not claim that every matrix row ran in
+each repetition. See the [4F closure ledger](development/vless-4f-closure.md#vless-4f6--final-canonical-closure).
+
 ## Evidence
 
 - `tests/unit/mux/` covers parsing, TCP children, packet UDP, and XUDP lifecycle.
