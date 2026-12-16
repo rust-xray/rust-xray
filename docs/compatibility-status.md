@@ -1,9 +1,9 @@
 # Compatibility status
 
 **Branch:** `experiment`<br>
-**VLESS-4F.6 published source baseline:** `9473d05b36122cabd120c81361d8d2c77a6268b7`<br>
+**VLESS-4F.6 published source baseline:** `2824d2a2ef4abf0d7d3553a3933793d3c927524f`<br>
 **Xray-core reference:** [XTLS/Xray-core](https://github.com/XTLS/Xray-core)
-`main` at `52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120` (v26.9.9)<br>
+v26.9.9 at `52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120`<br>
 **REALITY reference:** [XTLS/REALITY](https://github.com/XTLS/REALITY)
 at `8cdf7bf9c7f09cb9814bf08c3eb877f68b85fba8`
 
@@ -49,8 +49,10 @@ retained 5C/5D evidence only after exact release digest equivalence. VLESS-4F.6
 is READY after three consecutive complete canonical smoke runs on the same
 final release, pinned official Xray 26.9.9 client, and frozen harness manifest.
 VLESS-4F overall is READY within the documented supported forward scope;
-VLESS-5 Reverse hardening is next. This scoped status does not establish full
-Xray-core parity or production readiness.
+VLESS-5A Reverse baseline and parity audit is READY, with implementation gaps
+recorded in the audit. Reverse remains partial; VLESS-5B authorization and
+portal registration ownership is next. This scoped status does not establish
+full Xray-core parity or production readiness.
 
 See [VLESS-4F.4E](development/vless-4f-closure.md#vless-4f4e--integration-final-closure)
 for the final supported integration evidence, current release provenance, and
@@ -101,7 +103,7 @@ not expose Go runtime/GC metrics and returns zero for those GetSysStats fields. 
 | TCP / Vision / Vision+XUDP | Working | LIVE PASS 1RTT and resumed 0RTT across native, xorpub, and random | Vision TCP and Vision XUDP retain the Encryption stream boundary; Vision native UDP remains rejected |
 | Mux TCP / Generic Mux UDP / XUDP / mixed Mux | Working | LIVE PASS 1RTT and resumed 0RTT across native, xorpub, and random | Resumed Mux parent verified; Generic UDP has no GlobalID, XUDP has GlobalID children, and mixed TCP/Generic UDP children were exact |
 | Native UDP | Working | LIVE PASS 1RTT and resumed 0RTT across native, xorpub, and random | Resumed native command is `Udp`; Vision native UDP remains rejected |
-| VLESS outbound encryption | PROTOCOL GAP | audit | Not implemented |
+| VLESS outbound Encryption | Partial foundation | DETERMINISTIC PASS | Simplified `encryption:"none"` and `mlkem768x25519plus.native.1rtt`; outbound `xorpub`, `random`, and `0rtt` remain rejected. Not complete or official-client live verified. |
 
 ## UDP, Mux, and XUDP
 
@@ -285,7 +287,7 @@ is absent from the raw/REALITY transport.
 | `scripts/live_udp_smoke/run-live-udp-smoke.sh` | LIVE PASS | Native UDP, generic Mux UDP, XUDP, routing; Vision-native-UDP rejection |
 | `scripts/live_vless_encryption_smoke/run-live-vless-encryption-smoke.sh` | LIVE PASS | Encrypted 1RTT TCP, Vision, Mux, XUDP, UDP and modes |
 | `scripts/live_vless_encryption_smoke/run-live-vless-encryption-0rtt-smoke.sh` | LIVE PASS | All 24 candidate rows: native, xorpub, and random resumed TCP, Vision, Native UDP, Mux TCP, Generic Mux UDP, XUDP, Vision+XUDP, and mixed Mux |
-| `scripts/live_vless_reverse_smoke/run-live-vless-reverse-smoke.sh` | LIVE PASS | Upstream Xray bridge Rvs parent ↔ rust-xray portal child TCP echo |
+| `scripts/live_vless_reverse_smoke/run-live-vless-reverse-smoke.sh` | Historical LIVE PASS; VLESS-5A rerun failed at the half-close payload assertion | Pinned Xray 26.9.9 reached the Rust REALITY portal, registered an Rvs parent, and routed a child to the local echo target; the runner's `shutdown(SHUT_WR)` probe received an empty response. Pinned upstream Mux treats `End` as terminal. The old pass is not backed by a checked-in report and was not reproduced in 5A. |
 
 The scripts produce their own reports; this repository does not store a single
 current aggregate report, so no new test counts are invented here. Upstream
@@ -297,12 +299,16 @@ execution ledger.
 ## Missing and deferred
 
 - **PARTIAL:** VLESS Reverse portal (`RequestCommandRvs` inbound, reverse-only
-  users, dynamic reverse outbound, mux child forwarding) and rust-xray bridge
-  side (reverse-tagged VLESS outbound, mux child serving, control-channel
-  consumption; deterministic rust-xray↔rust-xray loopback in
-  `tests/unit/vless/reverse_bridge.rs`). Live interop smoke still uses upstream
-  Xray as the bridge (`scripts/live_vless_reverse_smoke/`); a REALITY-reverse
-  live smoke is pending.
+  startup users, a dynamic shared-router outbound tag, and TCP mux children)
+  plus a Rust bridge foundation (reverse-tagged VLESS outbound, one reconnecting
+  parent, and shared Mux child dispatch; deterministic Rust↔Rust plain-TCP
+  loopback in `tests/unit/vless/reverse_bridge.rs`). Bridge control-state
+  parsing, multi-parent load scaling, UDP portal children, dynamic HandlerService
+  preservation of `Account.reverse`, and Reverse accounting are not closed. The
+  VLESS-5A pinned-client REALITY rerun reached parent registration and the local
+  bridge target but failed its half-close response assertion; it did not prove
+  an exact end-to-end payload. See
+  [the VLESS-5 Reverse audit](development/vless-5-reverse-audit.md).
 - **PARTIAL:** VLESS outbound foundation: simplified settings, `encryption:
   "none"`, `flow: ""`, plain TCP dial, per-mux-child dialing, bridge-side
   reverse, and REALITY client transport (`security: "reality"`, X25519;
@@ -330,6 +336,9 @@ execution ledger.
 
 ## Current roadmap
 
-1. VLESS outbound foundation (including bridge-side reverse parity)
-2. Remaining reverse hardening (stats audit, REALITY reverse smoke, exhaustive encryption matrix)
-3. Remaining transport and observability parity as prioritized
+1. VLESS-5A Reverse baseline and audit (READY)
+2. VLESS-5B authorization and portal registration ownership
+3. VLESS-5C control-channel and bridge lifecycle parity
+4. VLESS-5D routing and Reverse accounting
+5. VLESS-5E transport and Encryption applicability
+6. VLESS-5F role interoperability and VLESS-5G final closure

@@ -19,7 +19,9 @@ release, while resumed 0RTT and XHTTP rows were retained after exact release
 digest equivalence was verified. VLESS-4F.6 is READY after three consecutive
 canonical smoke runs on the same release, pinned official Xray client, and
 frozen harness manifest. VLESS-4F overall is READY within the documented
-supported forward scope; VLESS-5 Reverse hardening is next and was not started.
+supported forward scope. VLESS-5A completed the Reverse source audit; Reverse
+remains partial, with VLESS-5B authorization and portal registration ownership
+as the next implementation stage.
 This does not establish full Xray-core parity or production readiness.
 
 Supported core behavior includes:
@@ -35,7 +37,9 @@ Supported core behavior includes:
   `xtls-rprx-vision`, native UDP, Mux.Cool, XUDP, DNS fast path, and routing.
 - Inbound VLESS Encryption `mlkem768x25519plus`: `native`, `xorpub`, and
   `random` modes; 1RTT and 0RTT; CommonConn traffic; TCP, Vision, Mux, generic
-  Mux UDP, XUDP, and native UDP. VLESS outbound encryption is not implemented.
+  Mux UDP, XUDP, and native UDP. VLESS outbound Encryption has a deterministic
+  `native.1rtt` foundation; `xorpub`, `random`, and 0RTT outbound forms remain
+  unsupported and the outbound mode is not marked complete.
 - `RuntimeRouter`, domain/IP rules, `DomainStrategy`, GeoIP/GeoSite, protocol
   sniffing, webhooks, and random/roundRobin/leastPing/leastLoad balancers.
 - Xray-compatible gRPC APIs: Stats, Handler, Routing, Logger, Observatory, and
@@ -183,6 +187,12 @@ connection rather than falling back to `dest`.
 
 ## Roadmap
 
-1. VLESS outbound foundation (including bridge-side reverse)
-2. Remaining reverse hardening (stats audit, REALITY reverse smoke, exhaustive encryption matrix)
-3. Remaining transport and observability parity as prioritized
+1. VLESS-5A Reverse baseline and roadmap audit (READY)
+2. VLESS-5B Reverse authorization and portal registration ownership
+3. VLESS-5C control-channel and bridge lifecycle parity
+4. VLESS-5D routing and Reverse accounting closure
+5. VLESS-5E Reverse transport and Encryption applicability
+6. VLESS-5F role interoperability matrix and VLESS-5G final closure
+
+The audit in [docs/development/vless-5-reverse-audit.md](docs/development/vless-5-reverse-audit.md)
+records current gaps and may merge or narrow these provisional stages.

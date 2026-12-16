@@ -94,8 +94,13 @@ cleanup removes only the matching worker instance (pointer identity), never a
 replacement registration.
 
 Half-close: client write shutdown on a reverse mux child sends mux `End` on the
-uplink while the downlink may still deliver queued response bytes; the parent
-session stays alive until the parent byte stream closes.
+uplink. In pinned Xray 26.9.9, `common/mux/server.go::handleStatusEnd` closes
+the entire child session, so Reverse does not provide a portable TCP
+half-close-with-response guarantee. The deterministic Rust fixture
+`reverse_child_half_close_through_mux_dispatch` exercises a more permissive
+in-process peer; it is not upstream parity evidence. The existing live probe
+shuts down its write side and therefore races this terminal `End` against the
+echo response.
 
 Dynamic user removal: an active Rvs parent registered before removal stays until
 its connection closes; new Rvs attempts for a removed reverse-only user fail
