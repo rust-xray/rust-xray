@@ -6,7 +6,14 @@ option go_package = "github.com/xtls/xray-core/proxy/vless";
 option java_package = "com.xray.proxy.vless";
 option java_multiple_files = true;
 
+import "app/proxyman/config.proto";
+
 // Subset of upstream Account used by HandlerService dynamic user APIs.
+message Reverse {
+  string tag = 1;
+  xray.app.proxyman.SniffingConfig sniffing = 2;
+}
+
 message Account {
   string id = 1;
   string flow = 2;
@@ -14,5 +21,7 @@ message Account {
   uint32 xorMode = 4;
   uint32 seconds = 5;
   string padding = 6;
-  repeated uint32 testseed = 7;
+  Reverse reverse = 7;
+  uint32 testpre = 8;
+  repeated uint32 testseed = 9;
 }

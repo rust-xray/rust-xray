@@ -45,6 +45,18 @@ async fn register_live_parent(
     Ok((reg, server))
 }
 
+async fn peer_bytes_until_eof(mut peer: tokio::io::DuplexStream) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        peer.read_to_end(&mut bytes),
+    )
+    .await
+    .expect("parent peer EOF deadline")
+    .expect("read parent peer to EOF");
+    bytes
+}
+
 #[test]
 fn reverse_registry_rejects_over_limit_registration() {
     block_on(async {
@@ -64,6 +76,426 @@ fn reverse_registry_rejects_over_limit_registration() {
         };
         assert_eq!(err.kind(), std::io::ErrorKind::ResourceBusy);
         assert_eq!(registry.worker_count_for_tag("rvs-out").await, limit);
+    });
+}
+
+#[test]
+fn rejected_parent_is_closed_without_disturbing_healthy_worker() {
+    block_on(async {
+        let (registry, outbound) = test_registry(1);
+        let (_healthy, healthy_peer) = register_live_parent(&registry, &outbound, "capacity")
+            .await
+            .unwrap();
+        let (client, mut rejected_peer) = duplex(8192);
+        let err = match registry
+            .register_parent(registry.config(), &outbound, "capacity", client)
+            .await
+        {
+            Err(err) => err,
+            Ok(_) => panic!("second worker exceeds capacity"),
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::ResourceBusy);
+
+        let first = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            crate::mux::read_mux_frame(&mut rejected_peer),
+        )
+        .await
+        .expect("rejected parent must close promptly");
+        let close = match first {
+            Err(err) => err,
+            Ok(frame) => {
+                assert_eq!(frame.status, crate::mux::MuxStatus::New);
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(250),
+                    crate::mux::read_mux_frame(&mut rejected_peer),
+                )
+                .await
+                .expect("rejected parent must close after control setup")
+                .expect_err("rejected parent must reach EOF")
+            }
+        };
+        assert_eq!(close.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(registry.worker_count_for_tag("capacity").await, 1);
+
+        let destination =
+            VlessDestination::Ip(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 443);
+        let child = registry
+            .dispatch_tcp("capacity", &destination, b"healthy")
+            .await
+            .expect("healthy first worker remains dispatchable");
+        drop(healthy_peer);
+        drop(child);
+    });
+}
+
+#[test]
+fn control_setup_failure_releases_parent_and_initial_state() {
+    block_on(async {
+        let (registry, outbound) = test_registry(1);
+        registry.fail_next_control_setup();
+        let (client, peer) = duplex(8192);
+        let err = match registry
+            .register_parent(registry.config(), &outbound, "failed-first", client)
+            .await
+        {
+            Err(err) => err,
+            Ok(_) => panic!("injected control setup failure must reject"),
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionAborted);
+        let bytes = peer_bytes_until_eof(peer).await;
+        assert!(
+            bytes.is_empty(),
+            "failure happened before control publication"
+        );
+        assert_eq!(registry.endpoint_count(), 0);
+        assert_eq!(registry.pending_count_for_tag("failed-first"), 0);
+        assert_eq!(outbound.get_protocol("failed-first"), None);
+    });
+}
+
+#[test]
+fn cancellation_after_mux_creation_closes_parent_and_releases_reservation() {
+    block_on(async {
+        let (registry, outbound) = test_registry(1);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        registry.set_after_mux_pause(Arc::clone(&entered), release);
+        let (client, peer) = duplex(8192);
+        let registry_task = Arc::clone(&registry);
+        let outbound_task = Arc::clone(&outbound);
+        let task = tokio::spawn(async move {
+            registry_task
+                .register_parent(registry_task.config(), &outbound_task, "cancel-mux", client)
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(1), entered.notified())
+            .await
+            .expect("registration paused after Mux parent creation");
+        task.abort();
+        let cancelled = match task.await {
+            Err(error) => error,
+            Ok(_) => panic!("registration task should be cancelled"),
+        };
+        assert!(cancelled.is_cancelled());
+        assert!(peer_bytes_until_eof(peer).await.is_empty());
+        assert_eq!(registry.pending_count_for_tag("cancel-mux"), 0);
+        assert_eq!(registry.endpoint_count(), 0);
+        assert_eq!(outbound.get_protocol("cancel-mux"), None);
+    });
+}
+
+#[test]
+fn cancellation_while_waiting_for_commit_closes_control_and_parent_tasks() {
+    block_on(async {
+        let (registry, outbound) = test_registry(1);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        registry.set_before_commit_pause(Arc::clone(&entered), release);
+        let (client, peer) = duplex(8192);
+        let registry_task = Arc::clone(&registry);
+        let outbound_task = Arc::clone(&outbound);
+        let task = tokio::spawn(async move {
+            registry_task
+                .register_parent(
+                    registry_task.config(),
+                    &outbound_task,
+                    "cancel-commit",
+                    client,
+                )
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(1), entered.notified())
+            .await
+            .expect("registration paused at commit boundary");
+        let mut peer = peer;
+        let control = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            crate::mux::read_mux_frame(&mut peer),
+        )
+        .await
+        .expect("control setup frame deadline")
+        .expect("control setup frame");
+        assert_eq!(control.status, crate::mux::MuxStatus::New);
+        task.abort();
+        let cancelled = match task.await {
+            Err(error) => error,
+            Ok(_) => panic!("registration task should be cancelled"),
+        };
+        assert!(cancelled.is_cancelled());
+        let mut rest = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            peer.read_to_end(&mut rest),
+        )
+        .await
+        .expect("parent closes after commit cancellation")
+        .expect("read parent closure");
+        assert_eq!(registry.pending_count_for_tag("cancel-commit"), 0);
+        assert_eq!(registry.endpoint_count(), 0);
+        assert_eq!(outbound.get_protocol("cancel-commit"), None);
+    });
+}
+
+#[test]
+fn endpoint_removal_during_registration_prevents_stale_publication() {
+    block_on(async {
+        let (registry, outbound) = test_registry(2);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        registry.set_before_commit_pause(Arc::clone(&entered), Arc::clone(&release));
+        let (client, peer) = duplex(8192);
+        let registry_task = Arc::clone(&registry);
+        let outbound_task = Arc::clone(&outbound);
+        let task = tokio::spawn(async move {
+            registry_task
+                .register_parent(
+                    registry_task.config(),
+                    &outbound_task,
+                    "remove-race",
+                    client,
+                )
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(1), entered.notified())
+            .await
+            .expect("registration reached commit boundary");
+        registry.remove_endpoint("remove-race").await;
+        release.notify_one();
+        let result = task.await.expect("registration task joined");
+        let err = match result {
+            Err(err) => err,
+            Ok(_) => panic!("stale registration must not publish"),
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+        let _ = peer_bytes_until_eof(peer).await;
+        assert_eq!(registry.endpoint_count(), 0);
+        assert_eq!(registry.pending_count_for_tag("remove-race"), 0);
+        assert_eq!(outbound.get_protocol("remove-race"), None);
+    });
+}
+
+#[test]
+fn stale_registration_cleanup_cannot_remove_replacement_endpoint() {
+    block_on(async {
+        let (registry, outbound) = test_registry(4);
+        let (old_registration, old_peer) =
+            register_live_parent(&registry, &outbound, "replace-endpoint")
+                .await
+                .expect("old endpoint parent");
+        registry.remove_endpoint("replace-endpoint").await;
+        let (replacement, mut replacement_peer) =
+            register_live_parent(&registry, &outbound, "replace-endpoint")
+                .await
+                .expect("replacement endpoint parent");
+        drop(old_registration);
+        let _ = peer_bytes_until_eof(old_peer).await;
+        assert_eq!(registry.worker_count_for_tag("replace-endpoint").await, 1);
+
+        let destination = VlessDestination::Domain("target.example".to_string(), 443);
+        let child = registry
+            .dispatch_tcp("replace-endpoint", &destination, b"replacement")
+            .await
+            .expect("replacement endpoint remains dispatchable");
+        let first = crate::mux::read_mux_frame(&mut replacement_peer)
+            .await
+            .expect("replacement control child");
+        assert_eq!(first.status, crate::mux::MuxStatus::New);
+        let second = crate::mux::read_mux_frame(&mut replacement_peer)
+            .await
+            .expect("replacement data child");
+        assert_eq!(second.status, crate::mux::MuxStatus::New);
+        drop(child);
+        replacement.close().await;
+        let _ = peer_bytes_until_eof(replacement_peer).await;
+    });
+}
+
+#[test]
+fn competing_registrations_never_exceed_worker_capacity() {
+    block_on(async {
+        let limit = 1;
+        let (registry, outbound) = test_registry(limit);
+        let barrier = Arc::new(Barrier::new(5));
+        let mut tasks = Vec::new();
+        for _ in 0..4 {
+            let registry = Arc::clone(&registry);
+            let outbound = Arc::clone(&outbound);
+            let barrier = Arc::clone(&barrier);
+            tasks.push(tokio::spawn(async move {
+                let (parent, peer) = duplex(8192);
+                barrier.wait().await;
+                let result = registry
+                    .register_parent(registry.config(), &outbound, "capacity-race", parent)
+                    .await;
+                (result, peer)
+            }));
+        }
+        barrier.wait().await;
+        let mut registrations = Vec::new();
+        let mut successful_peers = Vec::new();
+        let mut rejected_peers = Vec::new();
+        for task in tasks {
+            let (result, peer) = task.await.expect("registration task");
+            match result {
+                Ok(registration) => {
+                    registrations.push(registration);
+                    successful_peers.push(peer);
+                }
+                Err(err) => {
+                    assert_eq!(err.kind(), std::io::ErrorKind::ResourceBusy);
+                    rejected_peers.push(peer);
+                }
+            }
+        }
+        assert_eq!(registrations.len(), 1);
+        assert_eq!(registry.worker_count_for_tag("capacity-race").await, 1);
+        for peer in rejected_peers {
+            let _ = peer_bytes_until_eof(peer).await;
+        }
+        drop(successful_peers);
+    });
+}
+
+#[test]
+fn failed_registration_does_not_remove_concurrent_success() {
+    block_on(async {
+        let (registry, outbound) = test_registry(2);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        registry.set_after_mux_pause(Arc::clone(&entered), Arc::clone(&release));
+        let (failed_parent, failed_peer) = duplex(8192);
+        let registry_task = Arc::clone(&registry);
+        let outbound_task = Arc::clone(&outbound);
+        let failed_task = tokio::spawn(async move {
+            registry_task
+                .register_parent(
+                    registry_task.config(),
+                    &outbound_task,
+                    "shared-rollback",
+                    failed_parent,
+                )
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(1), entered.notified())
+            .await
+            .expect("first registration paused after parent creation");
+
+        let (successful, successful_peer) =
+            register_live_parent(&registry, &outbound, "shared-rollback")
+                .await
+                .expect("concurrent registration commits");
+        failed_task.abort();
+        let cancelled = match failed_task.await {
+            Err(error) => error,
+            Ok(_) => panic!("failed registration task should be cancelled"),
+        };
+        assert!(cancelled.is_cancelled());
+        let _ = peer_bytes_until_eof(failed_peer).await;
+        assert_eq!(registry.worker_count_for_tag("shared-rollback").await, 1);
+        assert_eq!(
+            outbound.get_protocol("shared-rollback"),
+            Some(crate::runtime::OutboundProtocol::Reverse)
+        );
+        let destination = VlessDestination::Domain("target.example".to_string(), 443);
+        assert!(registry
+            .dispatch_tcp("shared-rollback", &destination, b"ok")
+            .await
+            .is_ok());
+        drop(successful);
+        drop(successful_peer);
+    });
+}
+
+#[test]
+fn non_reverse_outbound_collision_rejects_and_closes_parent() {
+    block_on(async {
+        let (registry, outbound) = test_registry(2);
+        outbound
+            .add_outbound(crate::runtime::encode_freedom_outbound("collision"))
+            .expect("install ordinary outbound");
+        let (parent, peer) = duplex(8192);
+        let err = match registry
+            .register_parent(registry.config(), &outbound, "collision", parent)
+            .await
+        {
+            Err(err) => err,
+            Ok(_) => panic!("non-Reverse outbound collision must reject"),
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(peer_bytes_until_eof(peer).await.is_empty());
+        assert_eq!(
+            outbound.get_protocol("collision"),
+            Some(crate::runtime::OutboundProtocol::Freedom)
+        );
+        assert_eq!(registry.endpoint_count(), 0);
+    });
+}
+
+#[test]
+fn reverse_user_removal_preserves_ordinary_outbound_with_same_tag() {
+    block_on(async {
+        let registry = ReverseRegistry::new(ReverseRegistryConfig::default());
+        let outbound = RuntimeOutboundManager::new();
+        outbound.attach_reverse_registry(Arc::clone(&registry));
+        outbound
+            .add_outbound(crate::runtime::encode_freedom_outbound("shared-tag"))
+            .expect("add ordinary outbound");
+
+        registry.remove_user_outbound(&outbound, "shared-tag").await;
+
+        assert_eq!(
+            outbound.get_protocol("shared-tag"),
+            Some(crate::runtime::OutboundProtocol::Freedom)
+        );
+        assert_eq!(registry.endpoint_count(), 0);
+    });
+}
+
+#[test]
+fn same_tag_parents_share_endpoint_and_close_independently() {
+    block_on(async {
+        let (registry, outbound) = test_registry(4);
+        let (first, first_peer) = register_live_parent(&registry, &outbound, "shared-tag")
+            .await
+            .expect("first parent");
+        let (second, mut second_peer) = register_live_parent(&registry, &outbound, "shared-tag")
+            .await
+            .expect("second parent");
+        assert_eq!(registry.worker_count_for_tag("shared-tag").await, 2);
+        first.close().await;
+        let _ = peer_bytes_until_eof(first_peer).await;
+        assert_eq!(registry.worker_count_for_tag("shared-tag").await, 1);
+
+        let destination = VlessDestination::Domain("target.example".to_string(), 443);
+        let child = registry
+            .dispatch_tcp("shared-tag", &destination, b"remaining")
+            .await
+            .expect("remaining parent is dispatchable");
+        let _control = crate::mux::read_mux_frame(&mut second_peer)
+            .await
+            .expect("control child");
+        let child_frame = crate::mux::read_mux_frame(&mut second_peer)
+            .await
+            .expect("routed child");
+        assert_eq!(child_frame.status, crate::mux::MuxStatus::New);
+        drop(child);
+        second.close().await;
+        let _ = peer_bytes_until_eof(second_peer).await;
+    });
+}
+
+#[test]
+fn close_waits_for_parent_and_control_task_completion() {
+    block_on(async {
+        let (registry, outbound) = test_registry(1);
+        let (registration, peer) = register_live_parent(&registry, &outbound, "task-close")
+            .await
+            .expect("parent registration");
+        registration.close().await;
+        let _ = peer_bytes_until_eof(peer).await;
+        assert_eq!(registry.worker_count_for_tag("task-close").await, 0);
+        assert_eq!(registry.pending_count_for_tag("task-close"), 0);
     });
 }
 

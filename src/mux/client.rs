@@ -12,7 +12,7 @@ use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::sync::{mpsc, oneshot, Notify, RwLock};
+use tokio::sync::{mpsc, oneshot, watch, Notify, RwLock};
 use tracing::{debug, warn};
 
 use crate::mux::encoder::{encode_mux_end, encode_mux_keep_data, encode_mux_new_tcp};
@@ -177,6 +177,8 @@ struct MuxClientInner {
     max_concurrency: u32,
     max_connections: u32,
     parent_write_tx: mpsc::Sender<Vec<u8>>,
+    close_tx: watch::Sender<bool>,
+    closing: AtomicBool,
     closed: AtomicBool,
     closed_notify: Notify,
 }
@@ -184,7 +186,7 @@ struct MuxClientInner {
 /// Mux client over one parent byte stream (VLESS body after response header).
 pub struct MuxClientWorker {
     inner: Arc<MuxClientInner>,
-    _parent_task: std::sync::Arc<()>,
+    parent_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl std::fmt::Debug for MuxClientWorker {
@@ -198,7 +200,7 @@ impl std::fmt::Debug for MuxClientWorker {
 
 impl MuxClientWorker {
     pub fn spawn<S>(
-        mut parent: S,
+        parent: S,
         max_concurrency: u32,
         max_connections: u32,
     ) -> std::io::Result<Arc<Self>>
@@ -206,6 +208,7 @@ impl MuxClientWorker {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let (parent_write_tx, mut parent_write_rx) = mpsc::channel(PARENT_WRITE_QUEUE);
+        let (close_tx, mut close_rx) = watch::channel(false);
         let inner = Arc::new(MuxClientInner {
             sessions: RwLock::new(HashMap::new()),
             next_session_id: AtomicU16::new(1),
@@ -214,18 +217,25 @@ impl MuxClientWorker {
             max_concurrency: max_concurrency.max(1),
             max_connections: max_connections.max(1),
             parent_write_tx,
+            close_tx,
+            closing: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             closed_notify: Notify::new(),
         });
 
-        let inner_for_writer = Arc::clone(&inner);
         let inner_for_reader = Arc::clone(&inner);
 
         let parent_task = tokio::spawn(async move {
+            let (mut parent_reader, mut parent_writer) = tokio::io::split(parent);
             let mut frame_reader = MuxFrameReader::default();
-            loop {
+            'parent: loop {
                 tokio::select! {
-                    frame = frame_reader.read_frame(&mut parent) => {
+                    changed = close_rx.changed() => {
+                        if changed.is_err() || *close_rx.borrow() {
+                            break 'parent;
+                        }
+                    }
+                    frame = frame_reader.read_frame(&mut parent_reader) => {
                         match frame {
                             Ok(frame) => {
                                 let session_id = frame.id();
@@ -275,47 +285,68 @@ impl MuxClientWorker {
                         }
                     }
                     Some(frame) = parent_write_rx.recv() => {
-                        if parent.write_all(&frame).await.is_err() {
-                            break;
-                        }
-                        if parent.flush().await.is_err() {
-                            break;
+                        let write_result = tokio::select! {
+                            changed = close_rx.changed() => {
+                                let _ = changed;
+                                break 'parent;
+                            }
+                            result = async {
+                                parent_writer.write_all(&frame).await?;
+                                parent_writer.flush().await
+                            } => result,
+                        };
+                        if write_result.is_err() {
+                            break 'parent;
                         }
                     }
-                    else => break,
+                    else => break 'parent,
                 }
             }
-            inner_for_writer.closed.store(true, Ordering::Release);
-            inner_for_writer.closed_notify.notify_waiters();
-            let mut sessions = inner_for_writer.sessions.write().await;
+            let mut sessions = inner_for_reader.sessions.write().await;
             for (_, session) in sessions.drain() {
                 session.closed.store(true, Ordering::Release);
                 let _ = session.downlink_tx.try_send(SessionDownlink::Eof);
             }
-            inner_for_writer.active_sessions.store(0, Ordering::Release);
+            inner_for_reader.active_sessions.store(0, Ordering::Release);
+            inner_for_reader.closed.store(true, Ordering::Release);
+            inner_for_reader.closed_notify.notify_waiters();
         });
 
-        let _parent_task = std::sync::Arc::new(());
-        let keepalive = std::sync::Arc::clone(&_parent_task);
-        tokio::spawn(async move {
-            let _ = parent_task.await;
-            drop(keepalive);
-        });
         Ok(Arc::new(Self {
             inner,
-            _parent_task,
+            parent_task: std::sync::Mutex::new(Some(parent_task)),
         }))
     }
 
     pub fn closed(&self) -> bool {
-        self.inner.closed.load(Ordering::Acquire)
+        self.inner.closing.load(Ordering::Acquire) || self.inner.closed.load(Ordering::Acquire)
+    }
+
+    /// Cancel the parent task and close its owned byte stream.
+    pub fn close(&self) {
+        if !self.inner.closed.load(Ordering::Acquire)
+            && !self.inner.closing.swap(true, Ordering::AcqRel)
+        {
+            self.inner.close_tx.send_replace(true);
+        }
     }
 
     pub async fn wait_closed(&self) {
-        if self.closed() {
-            return;
+        loop {
+            let notified = self.inner.closed_notify.notified();
+            if self.inner.closed.load(Ordering::Acquire) {
+                break;
+            }
+            notified.await;
         }
-        self.inner.closed_notify.notified().await;
+        let parent_task = self
+            .parent_task
+            .lock()
+            .expect("mux parent task lock")
+            .take();
+        if let Some(parent_task) = parent_task {
+            let _ = parent_task.await;
+        }
     }
 
     pub fn active_connections(&self) -> u32 {
@@ -432,9 +463,8 @@ impl MuxClientWorker {
                     }
                     _ = &mut shutdown_rx, if !end_sent => {
                         let end = encode_mux_end(session_id);
-                        if worker.write_parent_frame(end).await.is_ok() {
-                            end_sent = true;
-                        }
+                        let _ = worker.write_parent_frame(end).await;
+                        end_sent = true;
                     }
                     _ = &mut unregister_rx => {
                         if !end_sent {
@@ -458,6 +488,12 @@ impl MuxClientWorker {
             shutdown_tx,
             unregister_tx,
         ))
+    }
+}
+
+impl Drop for MuxClientWorker {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 

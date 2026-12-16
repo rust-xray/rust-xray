@@ -16,7 +16,7 @@ use crate::api::proto::proxy::vless::inbound::Config as VlessInboundConfig;
 use crate::api::proto::proxy::vless::outbound::{
     Config as VlessOutboundProtoConfig, Receiver as VlessOutboundReceiver,
 };
-use crate::api::proto::proxy::vless::Account;
+use crate::api::proto::proxy::vless::{Account, Reverse as VlessAccountReverse};
 use crate::api::proto::transport::internet::reality::Config as RealityConfig;
 use crate::api::proto::transport::internet::splithttp::Config as SplitHttpConfig;
 use crate::api::proto::transport::internet::StreamConfig;
@@ -76,6 +76,29 @@ fn decode_typed<T: Message + Default>(
     }
     T::decode(typed.value.as_slice())
         .map_err(|err| HandlerConfigError::invalid(format!("failed to decode {expected}: {err}")))
+}
+
+/// Dynamic HandlerService currently cannot preserve the Reverse-only account
+/// lifecycle. Reject any present Reverse intent before creating runtime state.
+pub fn validate_dynamic_vless_reverse_account(
+    reverse: Option<&VlessAccountReverse>,
+) -> Result<(), HandlerConfigError> {
+    let Some(reverse) = reverse else {
+        return Ok(());
+    };
+    if reverse.sniffing.is_some() {
+        return Err(HandlerConfigError::invalid(
+            "vless account reverse.sniffing is not supported",
+        ));
+    }
+    if reverse.tag.trim().is_empty() {
+        return Err(HandlerConfigError::invalid(
+            "vless account reverse.tag is required and must be nonempty",
+        ));
+    }
+    Err(HandlerConfigError::unsupported(
+        "dynamic VLESS Reverse accounts are not supported",
+    ))
 }
 
 fn encode_typed<T: Message>(message: &T, type_name: &str) -> TypedMessage {
@@ -357,6 +380,7 @@ fn vless_client_from_proto(user: &ProtoUser) -> Result<VlessClientObject, Handle
     let vless = Account::decode(account.value.as_slice()).map_err(|err| {
         HandlerConfigError::invalid(format!("failed to decode vless account: {err}"))
     })?;
+    validate_dynamic_vless_reverse_account(vless.reverse.as_ref())?;
     Ok(VlessClientObject {
         id: vless.id,
         email: if user.email.is_empty() {

@@ -113,10 +113,15 @@ impl VlessOutboundDialConfig {
                 if reverse.sniffing.is_some() {
                     return Err(invalid("vless outbound: reverse.sniffing is not supported"));
                 }
-                Ok(reverse.tag.trim().to_string())
+                let tag = reverse.tag.trim();
+                if tag.is_empty() {
+                    return Err(invalid(
+                        "vless outbound: reverse.tag is required and must be nonempty",
+                    ));
+                }
+                Ok(tag.to_string())
             })
-            .transpose()?
-            .filter(|tag| !tag.is_empty());
+            .transpose()?;
 
         Ok(Self {
             address,

@@ -14,10 +14,11 @@ pub use handler_config::{
     decode_inbound_handler_config, decode_outbound_handler_config, encode_commander_outbound,
     encode_inbound_handler_config, encode_outbound_from_startup, encode_outbound_handler_config,
     encode_plain_vless_inbound_handler_config, encode_vless_outbound_handler_config,
-    outbound_protocol_from_object, vless_outbound_dial_from_handler_config,
-    vless_outbound_dial_from_proto, vless_outbound_dial_from_startup_object, DecodedInboundHandler,
-    HandlerConfigError, OutboundProtocol, BLACKHOLE_CONFIG_TYPE, FREEDOM_CONFIG_TYPE,
-    REALITY_CONFIG_TYPE, RECEIVER_CONFIG_TYPE, SPLITHHTTP_CONFIG_TYPE, VLESS_INBOUND_CONFIG_TYPE,
+    outbound_protocol_from_object, validate_dynamic_vless_reverse_account,
+    vless_outbound_dial_from_handler_config, vless_outbound_dial_from_proto,
+    vless_outbound_dial_from_startup_object, DecodedInboundHandler, HandlerConfigError,
+    OutboundProtocol, BLACKHOLE_CONFIG_TYPE, FREEDOM_CONFIG_TYPE, REALITY_CONFIG_TYPE,
+    RECEIVER_CONFIG_TYPE, SPLITHHTTP_CONFIG_TYPE, VLESS_INBOUND_CONFIG_TYPE,
     VLESS_OUTBOUND_CONFIG_TYPE,
 };
 pub use inbound_manager::{InboundManagerError, RuntimeInboundManager};

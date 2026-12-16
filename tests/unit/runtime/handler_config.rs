@@ -225,6 +225,21 @@ fn vless_outbound_startup_rejects_reverse_sniffing() {
 }
 
 #[test]
+fn vless_outbound_startup_rejects_present_empty_or_missing_reverse_tag() {
+    for settings in [
+        r#"{"address":"portal.example.com","port":443,"id":"00000000-0000-0000-0000-000000000001","reverse":{"tag":""}}"#,
+        r#"{"address":"portal.example.com","port":443,"id":"00000000-0000-0000-0000-000000000001","reverse":{"tag":" \t "}}"#,
+        r#"{"address":"portal.example.com","port":443,"id":"00000000-0000-0000-0000-000000000001","reverse":{}}"#,
+    ] {
+        let outbound = outbound_object_with_settings(settings);
+        assert!(
+            crate::runtime::encode_outbound_from_startup(&outbound).is_err(),
+            "present invalid reverse object must be rejected: {settings}"
+        );
+    }
+}
+
+#[test]
 fn vless_outbound_proto_encode_decode_round_trip() {
     let dial = crate::vless::outbound::VlessOutboundDialConfig {
         address: "portal.example.com".to_string(),
@@ -239,6 +254,45 @@ fn vless_outbound_proto_encode_decode_round_trip() {
     let config = crate::runtime::encode_vless_outbound_handler_config("encoded-out", &dial);
     let decoded = crate::runtime::vless_outbound_dial_from_handler_config(&config).expect("dial");
     assert_eq!(decoded, dial);
+}
+
+#[test]
+fn typed_vless_outbound_empty_reverse_scalar_remains_ordinary() {
+    let dial = crate::vless::outbound::VlessOutboundDialConfig {
+        address: "portal.example.com".to_string(),
+        port: 8443,
+        user_id: uuid::Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap(),
+        flow: String::new(),
+        encryption: crate::vless::encryption::VlessEncryption::None,
+        encryption_raw: "none".to_string(),
+        reverse_tag: None,
+        security: crate::vless::outbound::VlessOutboundSecurity::Plain,
+    };
+    let config = crate::runtime::encode_vless_outbound_handler_config("ordinary", &dial);
+    let decoded = crate::runtime::vless_outbound_dial_from_handler_config(&config).unwrap();
+    assert_eq!(decoded.reverse_tag, None);
+}
+
+#[test]
+fn typed_vless_outbound_whitespace_reverse_intent_is_rejected() {
+    let dial = crate::vless::outbound::VlessOutboundDialConfig {
+        address: "portal.example.com".to_string(),
+        port: 8443,
+        user_id: uuid::Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap(),
+        flow: String::new(),
+        encryption: crate::vless::encryption::VlessEncryption::None,
+        encryption_raw: "none".to_string(),
+        reverse_tag: None,
+        security: crate::vless::outbound::VlessOutboundSecurity::Plain,
+    };
+    let mut handler = crate::runtime::encode_vless_outbound_handler_config("bad", &dial);
+    let typed = handler.proxy_settings.as_mut().unwrap();
+    let mut proto =
+        crate::api::proto::proxy::vless::outbound::Config::decode(typed.value.as_slice()).unwrap();
+    proto.reverse_tag = " \t ".to_string();
+    typed.value = proto.encode_to_vec();
+    let err = crate::runtime::vless_outbound_dial_from_handler_config(&handler).unwrap_err();
+    assert!(err.to_string().contains("reverse.tag"));
 }
 
 fn outbound_object_with_settings(settings_json: &str) -> crate::config::xray::raw::OutboundObject {

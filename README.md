@@ -20,15 +20,20 @@ digest equivalence was verified. VLESS-4F.6 is READY after three consecutive
 canonical smoke runs on the same release, pinned official Xray client, and
 frozen harness manifest. VLESS-4F overall is READY within the documented
 supported forward scope. VLESS-5A completed the Reverse source audit; Reverse
-remains partial, with VLESS-5B authorization and portal registration ownership
-as the next implementation stage.
+remains partial. VLESS-5B closes dynamic Reverse account authorization
+downgrade, present-empty Reverse outbound tag normalization, and transactional
+portal parent registration. Dynamic HandlerService Reverse accounts and
+dynamic Reverse outbounds are rejected explicitly until their lifecycles are
+implemented. VLESS-5C remains the next Reverse implementation stage.
 This does not establish full Xray-core parity or production readiness.
 
 Supported core behavior includes:
 
 - VLESS Reverse portal: `RequestCommandRvs` (`0x04`), reverse-only inbound
-  users, dynamic reverse outbound registration, mux child TCP forwarding (bridge
-  side uses upstream Xray in live smoke).
+  startup users, runtime route registration after an accepted parent, and mux
+  child TCP forwarding (bridge side uses upstream Xray in live smoke). Dynamic
+  HandlerService `Account.reverse` and dynamic Reverse-tagged `AddOutbound` are
+  explicitly rejected; see the [VLESS-5B closure](docs/development/vless-5b-closure.md).
 - REALITY raw/TCP pre-auth and accepted TLS 1.3 paths, with X25519 and
   X25519MLKEM768 hybrid key exchange, target-group mirroring, ML-DSA-65,
   position-6 camouflage, post-handshake record detection, CCS tolerance,
@@ -43,7 +48,8 @@ Supported core behavior includes:
 - `RuntimeRouter`, domain/IP rules, `DomainStrategy`, GeoIP/GeoSite, protocol
   sniffing, webhooks, and random/roundRobin/leastPing/leastLoad balancers.
 - Xray-compatible gRPC APIs: Stats, Handler, Routing, Logger, Observatory, and
-  optional reflection. HandlerService can manage supported VLESS users at runtime.
+  optional reflection. HandlerService can manage supported ordinary VLESS users
+  at runtime; dynamic Reverse accounts are rejected with explicit status codes.
 - RemnaNode 3.3.2 integration verified for the currently implemented API/runtime
   surface; this is not a claim of future RemnaNode compatibility.
 
@@ -188,7 +194,8 @@ connection rather than falling back to `dest`.
 ## Roadmap
 
 1. VLESS-5A Reverse baseline and roadmap audit (READY)
-2. VLESS-5B Reverse authorization and portal registration ownership
+2. VLESS-5B Reverse authorization and portal registration ownership (READY for
+   its scoped findings; Reverse remains partial)
 3. VLESS-5C control-channel and bridge lifecycle parity
 4. VLESS-5D routing and Reverse accounting closure
 5. VLESS-5E Reverse transport and Encryption applicability

@@ -70,6 +70,14 @@ Rules:
 - `reverse.tag` must be non-empty; inbound `reverse.sniffing` is rejected.
 - Legacy top-level reverse JSON is unsupported in rust-xray config.
 
+Dynamic HandlerService account conversion fails closed. An absent
+`Account.reverse` retains ordinary VLESS behavior. A present valid Reverse
+message returns `UNIMPLEMENTED` at the dynamic boundary; a present empty
+message, missing/empty/whitespace tag, or Reverse sniffing returns
+`INVALID_ARGUMENT`. `AddInbound` validates all users before creating the
+listener or publishing the inbound. This does not disable startup-configured
+Reverse users.
+
 ### Runtime (portal side)
 
 After VLESS authentication and response header:
@@ -82,6 +90,18 @@ After VLESS authentication and response header:
 
 Resource limits (implementation hardening, non-wire-visible): up to 32 parent
 workers per reverse tag; mux client concurrency matches existing mux limits.
+
+Parent registration reserves bounded capacity before creating workers. A
+pending-registration owner closes the Mux parent and aborts the control task on
+error or cancellation. Commit verifies the endpoint generation and publishes
+the worker and Reverse outbound atomically with respect to registry mutation.
+Removal advances the tag generation; stale pending registrations cannot publish
+into a removed or replacement endpoint. Failed initial registration leaves no
+endpoint or Reverse outbound. Successfully committed endpoints/outbounds remain
+available at zero workers so the portal can reconnect. Dropping an old
+registration removes only its pointer-identical worker. Explicit close joins
+the parent and control task. These are registration ownership guarantees, not
+drain/replacement scaling.
 
 Backpressure (rust-xray mux client): parent write queue depth 64
 (`PARENT_WRITE_QUEUE`); per-child downlink queue depth 32
@@ -184,6 +204,10 @@ Simplified outbound JSON only:
   `xorpub`/`random` appearance modes and `0rtt` handshakes are explicit
   fail-fast rejections; any non-empty `flow` is rejected.
 - `settings.reverse.tag` runs the bridge supervisor described below.
+- If a `reverse` object is present in startup JSON, its tag is required and must
+  be nonempty after trimming; an absent object remains ordinary VLESS. Missing,
+  empty, and whitespace-only tags fail startup validation. Reverse sniffing is
+  rejected. A valid startup Reverse tag remains supported.
 - `streamSettings.security: "reality"` is supported: `src/reality/client.rs`
   builds the auth ClientHello (X25519 share doubles as the TLS key share;
   session_id carries the AES-256-GCM auth block) and completes the TLS 1.3
@@ -198,6 +222,14 @@ The typed API form is `xray.proxy.vless.outbound.Config`
 user is supported. `OutboundProtocol::Vless` entries store the dial parameters
 in the proto config and decode on demand at dial time
 (`vless_outbound_dial_from_handler_config`).
+
+Dynamic `AddOutbound` rejects a valid Reverse-tagged VLESS config with
+`UNIMPLEMENTED` until dynamic bridge supervisor ownership exists. The typed
+outbound `reverse_tag` is a proto3 scalar with no presence bit: an omitted and
+explicitly empty scalar are wire-identical, so empty continues to represent an
+ordinary outbound; a nonempty whitespace-only scalar is distinguishable and
+rejected. This boundary is temporary and does not close RVS-5A-08, assigned to
+VLESS-5D.
 
 ### Runtime
 

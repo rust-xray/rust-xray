@@ -15,7 +15,10 @@ use crate::api::proto::app::proxyman::command::{
 use crate::api::proto::common::protocol::User;
 use crate::api::proto::common::serial::TypedMessage;
 use crate::api::proto::proxy::vless::Account;
-use crate::runtime::{HandlerRuntime, InboundManagerError, OutboundManagerError};
+use crate::runtime::{
+    validate_dynamic_vless_reverse_account, HandlerConfigError, HandlerRuntime,
+    InboundManagerError, OutboundManagerError,
+};
 use crate::vless::user_manager::{managed_user_from_vless_account, ManagedUser, UserManagerError};
 
 const SERVICE: &str = "HandlerService";
@@ -65,7 +68,7 @@ fn map_inbound_manager_error(err: InboundManagerError) -> Status {
         InboundManagerError::InvalidConfig { message } => {
             Status::new(Code::InvalidArgument, message)
         }
-        InboundManagerError::Unsupported { message } => Status::new(Code::InvalidArgument, message),
+        InboundManagerError::Unsupported { message } => Status::new(Code::Unimplemented, message),
         InboundManagerError::Internal { message } => Status::new(Code::Internal, message),
     }
 }
@@ -81,9 +84,7 @@ fn map_outbound_manager_error(err: OutboundManagerError) -> Status {
         OutboundManagerError::InvalidConfig { message } => {
             Status::new(Code::InvalidArgument, message)
         }
-        OutboundManagerError::Unsupported { message } => {
-            Status::new(Code::InvalidArgument, message)
-        }
+        OutboundManagerError::Unsupported { message } => Status::new(Code::Unimplemented, message),
     }
 }
 
@@ -144,6 +145,13 @@ fn unsupported_account_type(account_type: &str) -> Status {
     ))
 }
 
+fn map_handler_config_error(err: HandlerConfigError) -> Status {
+    match err {
+        HandlerConfigError::InvalidArgument(message) => Status::new(Code::InvalidArgument, message),
+        HandlerConfigError::Unsupported(message) => Status::new(Code::Unimplemented, message),
+    }
+}
+
 fn validate_vless_account_encryption(encryption: &str) -> Result<(), Status> {
     let value = encryption.trim();
     if value.is_empty() || value.eq_ignore_ascii_case("none") {
@@ -194,6 +202,9 @@ fn parse_vless_user_from_proto(
                 format!("failed to decode xray.proxy.vless.Account: {err}"),
             )
         })?;
+
+    validate_dynamic_vless_reverse_account(vless_account.reverse.as_ref())
+        .map_err(map_handler_config_error)?;
 
     validate_vless_account_encryption(&vless_account.encryption)?;
 

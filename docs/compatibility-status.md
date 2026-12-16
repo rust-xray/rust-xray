@@ -50,9 +50,13 @@ is READY after three consecutive complete canonical smoke runs on the same
 final release, pinned official Xray 26.9.9 client, and frozen harness manifest.
 VLESS-4F overall is READY within the documented supported forward scope;
 VLESS-5A Reverse baseline and parity audit is READY, with implementation gaps
-recorded in the audit. Reverse remains partial; VLESS-5B authorization and
-portal registration ownership is next. This scoped status does not establish
-full Xray-core parity or production readiness.
+recorded in the audit. VLESS-5B closes dynamic Reverse account downgrade,
+distinguishable empty Reverse outbound configuration, and transactional parent
+registration. Reverse remains partial; dynamic HandlerService Reverse accounts
+and dynamic Reverse-tagged outbounds fail closed until managed lifecycle support
+is implemented. See the [VLESS-5B closure](development/vless-5b-closure.md).
+This scoped status does not establish full Xray-core parity or production
+readiness.
 
 See [VLESS-4F.4E](development/vless-4f-closure.md#vless-4f4e--integration-final-closure)
 for the final supported integration evidence, current release provenance, and
@@ -302,13 +306,17 @@ execution ledger.
   startup users, a dynamic shared-router outbound tag, and TCP mux children)
   plus a Rust bridge foundation (reverse-tagged VLESS outbound, one reconnecting
   parent, and shared Mux child dispatch; deterministic Rust↔Rust plain-TCP
-  loopback in `tests/unit/vless/reverse_bridge.rs`). Bridge control-state
-  parsing, multi-parent load scaling, UDP portal children, dynamic HandlerService
-  preservation of `Account.reverse`, and Reverse accounting are not closed. The
-  VLESS-5A pinned-client REALITY rerun reached parent registration and the local
-  bridge target but failed its half-close response assertion; it did not prove
-  an exact end-to-end payload. See
-  [the VLESS-5 Reverse audit](development/vless-5-reverse-audit.md).
+  loopback in `tests/unit/vless/reverse_bridge.rs`). Dynamic HandlerService
+  accounts with `Account.reverse` are rejected (`UNIMPLEMENTED` for a valid
+  tag; `INVALID_ARGUMENT` for malformed Reverse fields), and dynamic
+  Reverse-tagged `AddOutbound` is rejected (`UNIMPLEMENTED`) because it does not
+  start the bridge supervisor. Ordinary dynamic VLESS operations remain
+  supported. Bridge control-state parsing, multi-parent load scaling, UDP
+  portal children, and Reverse accounting remain open. The VLESS-5A pinned-client
+  REALITY rerun reached parent registration and the local bridge target but
+  failed its half-close response assertion; it did not prove an exact
+  end-to-end payload. See the [VLESS-5 Reverse audit](development/vless-5-reverse-audit.md)
+  and [VLESS-5B closure](development/vless-5b-closure.md).
 - **PARTIAL:** VLESS outbound foundation: simplified settings, `encryption:
   "none"`, `flow: ""`, plain TCP dial, per-mux-child dialing, bridge-side
   reverse, and REALITY client transport (`security: "reality"`, X25519;
@@ -337,7 +345,8 @@ execution ledger.
 ## Current roadmap
 
 1. VLESS-5A Reverse baseline and audit (READY)
-2. VLESS-5B authorization and portal registration ownership
+2. VLESS-5B authorization and portal registration ownership (closed for its
+   scoped findings; Reverse remains partial)
 3. VLESS-5C control-channel and bridge lifecycle parity
 4. VLESS-5D routing and Reverse accounting
 5. VLESS-5E transport and Encryption applicability

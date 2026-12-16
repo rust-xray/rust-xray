@@ -189,6 +189,10 @@ impl ApiServerHarness {
             .stderr(Stdio::null())
             .spawn()
             .expect("spawn rust-xray");
+        eprintln!(
+            "[api-external-server] pid={} api_addr={api_addr}",
+            child.id()
+        );
 
         let report = InteropReport::new(bins.report_path.clone());
         let mut harness = Self {
@@ -258,8 +262,10 @@ impl ApiServerHarness {
 
 impl Drop for ApiServerHarness {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let pid = self.child.id();
+        let kill = self.child.kill();
+        let wait = self.child.wait();
+        eprintln!("[api-external-cleanup] pid={pid} kill={kill:?} wait={wait:?}");
     }
 }
 

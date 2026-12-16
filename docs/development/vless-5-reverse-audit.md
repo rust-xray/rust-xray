@@ -456,7 +456,7 @@ Encryption matrix is scheduled by these findings.
 | **5F — Role interoperability matrix** | Run Rust portal + official bridge, official portal + Rust bridge, Rust↔Rust, plus official↔official oracle where needed. Start only after 5B/5C prerequisites and corrected smoke. | Exact payload accumulation, RVS parent/child markers, selected route marker, control state, child EOF, process wait statuses, pinned executable digests; raw/TCP and REALITY separately; Encryption only scoped supported cases. | No HTTP status or startup marker alone counts as payload pass. Artifacts isolate stage, redact generated secrets, and bind to exact release/harness hashes. |
 | **5G — Reverse final closure** | Reconcile all findings and supported scope; no new feature expansion by default. | Focused regression suite, relevant pinned client role matrix, reverse stats and cleanup checks, relevant consistency checks. | READY only for the explicit supported Reverse scope and evidence ledger; retain all unsupported/partial rows and Forward historical evidence with impact analysis. |
 
-## Next implementation stage: VLESS-5B
+## VLESS-5B implementation plan recorded by the 5A audit
 
 The first actionable stage is **VLESS-5B, authorization/config fail-closed
 behavior and portal registration ownership**. It addresses the P1 dynamic
@@ -475,10 +475,21 @@ a forward account.
 closes the newly owned parent and control child promptly.
 4. Concurrent registration/removal and stale cleanup cannot leave an
 undispatchable parent or remove a replacement worker.
-5. Add deterministic regressions for each path; run focused Reverse/API tests,
-   formatting, workspace check, and diff checks. No full workspace or canonical
-   4F rerun unless Rust test source or production changes warrant a later stage
-   gate.
+5. Add deterministic regressions for each path and run focused Reverse/API
+   tests. A full workspace gate and new release are required if 5B changes
+   production or Rust test sources.
+
+## VLESS-5B disposition
+
+The scoped implementation and evidence are recorded in
+[VLESS-5B closure](vless-5b-closure.md). RVS-5A-01, RVS-5A-02, and RVS-5A-07
+are closed for the tested dynamic/API, outbound configuration, and parent
+registration boundaries. The finding descriptions and baseline observations
+above remain the historical 5A record. RVS-5A-08 remains open: dynamic
+Reverse-tagged `AddOutbound` is now explicitly rejected until the VLESS-5D
+bridge supervisor lifecycle work. Other deferred Reverse findings remain open;
+the 5A smoke still does not establish exact official-client Reverse payload
+interoperability.
 
 ## Documentation corrections and preserved history
 

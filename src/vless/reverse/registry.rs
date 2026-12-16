@@ -1,15 +1,13 @@
 //! Reverse endpoint registry and worker selection.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::RwLock;
 use tracing::{debug, warn};
 
 use crate::mux::MuxClientStream;
-use crate::runtime::{OutboundManagerError, OutboundProtocol, RuntimeOutboundManager};
+use crate::runtime::{OutboundProtocol, RuntimeOutboundManager};
 use crate::vless::protocol::VlessDestination;
 use crate::vless::reverse::portal::{mux_client_limits, PortalWorker};
 
@@ -32,8 +30,8 @@ impl Default for ReverseRegistryConfig {
 #[derive(Debug)]
 struct ReverseEndpointInner {
     tag: String,
-    workers: RwLock<Vec<Arc<PortalWorker>>>,
-    generation: AtomicU64,
+    generation: u64,
+    workers: Mutex<Vec<Arc<PortalWorker>>>,
 }
 
 /// One dynamically exposed reverse route target (outbound tag).
@@ -43,12 +41,12 @@ pub struct ReverseEndpoint {
 }
 
 impl ReverseEndpoint {
-    fn new(tag: impl Into<String>) -> Self {
+    fn new(tag: impl Into<String>, generation: u64) -> Self {
         Self {
             inner: Arc::new(ReverseEndpointInner {
                 tag: tag.into(),
-                workers: RwLock::new(Vec::new()),
-                generation: AtomicU64::new(1),
+                generation,
+                workers: Mutex::new(Vec::new()),
             }),
         }
     }
@@ -57,13 +55,23 @@ impl ReverseEndpoint {
         &self.inner.tag
     }
 
-    async fn add_worker(
+    fn add_worker(
         &self,
         worker: Arc<PortalWorker>,
         max_workers: usize,
     ) -> Result<(), std::io::Error> {
-        let mut workers = self.inner.workers.write().await;
+        let mut workers = self
+            .inner
+            .workers
+            .lock()
+            .expect("reverse endpoint workers lock");
         workers.retain(|existing| !existing.closed());
+        if worker.closed() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "reverse parent closed before registration commit",
+            ));
+        }
         if workers.len() >= max_workers {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::ResourceBusy,
@@ -74,13 +82,31 @@ impl ReverseEndpoint {
         Ok(())
     }
 
-    async fn remove_worker(&self, client: &Arc<crate::mux::MuxClientWorker>) {
-        let mut workers = self.inner.workers.write().await;
+    fn remove_worker(&self, client: &Arc<crate::mux::MuxClientWorker>) {
+        let mut workers = self
+            .inner
+            .workers
+            .lock()
+            .expect("reverse endpoint workers lock");
         workers.retain(|worker| !Arc::ptr_eq(worker.client(), client));
     }
 
+    fn worker_count_live(&self) -> usize {
+        let mut workers = self
+            .inner
+            .workers
+            .lock()
+            .expect("reverse endpoint workers lock");
+        workers.retain(|worker| !worker.closed());
+        workers.len()
+    }
+
     async fn pick_worker(&self) -> Option<Arc<PortalWorker>> {
-        let mut workers = self.inner.workers.write().await;
+        let mut workers = self
+            .inner
+            .workers
+            .lock()
+            .expect("reverse endpoint workers lock");
         workers.retain(|worker| !worker.closed());
         if workers.is_empty() {
             return None;
@@ -99,18 +125,22 @@ impl ReverseEndpoint {
         }
         best_idx.map(|idx| Arc::clone(&workers[idx]))
     }
-
-    pub async fn worker_count(&self) -> usize {
-        let mut workers = self.inner.workers.write().await;
-        workers.retain(|worker| !worker.closed());
-        workers.len()
-    }
 }
 
-/// RAII cleanup for one parent Rvs registration.
+#[derive(Debug, Default)]
+struct ReverseRegistryState {
+    endpoints: HashMap<String, Arc<ReverseEndpoint>>,
+    /// Removal advances the tag epoch. Pending registrations from older epochs
+    /// cannot publish into a removed or replaced endpoint.
+    epochs: HashMap<String, u64>,
+    reservations: HashMap<(String, u64), usize>,
+}
+
+/// RAII ownership for one successfully committed parent registration.
 pub struct ReverseRegistration {
     endpoint: Arc<ReverseEndpoint>,
     client: Arc<crate::mux::MuxClientWorker>,
+    portal: Arc<PortalWorker>,
 }
 
 impl ReverseRegistration {
@@ -120,30 +150,49 @@ impl ReverseRegistration {
 
     pub async fn wait_until_closed(&self) {
         self.client.wait_closed().await;
+        self.portal.wait_control_closed().await;
+    }
+
+    pub async fn close(self) {
+        self.client.close();
+        self.client.wait_closed().await;
+        self.portal.wait_control_closed().await;
     }
 }
 
 impl Drop for ReverseRegistration {
     fn drop(&mut self) {
-        let endpoint = Arc::clone(&self.endpoint);
-        let client = Arc::clone(&self.client);
-        tokio::spawn(async move {
-            endpoint.remove_worker(&client).await;
-        });
+        // Pointer identity keeps an old registration from deleting a later
+        // worker or a worker installed into a replacement endpoint.
+        self.endpoint.remove_worker(&self.client);
+        self.client.close();
+        self.portal.abort_control_task();
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ReverseRegistry {
     config: ReverseRegistryConfig,
-    endpoints: RwLock<HashMap<String, Arc<ReverseEndpoint>>>,
+    state: Mutex<ReverseRegistryState>,
+    #[cfg(test)]
+    after_mux_pause: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+    #[cfg(test)]
+    before_commit_pause: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+    #[cfg(test)]
+    fail_control_setup: std::sync::atomic::AtomicBool,
 }
 
 impl ReverseRegistry {
     pub fn new(config: ReverseRegistryConfig) -> Arc<Self> {
         Arc::new(Self {
             config,
-            endpoints: RwLock::new(HashMap::new()),
+            state: Mutex::new(ReverseRegistryState::default()),
+            #[cfg(test)]
+            after_mux_pause: Mutex::new(None),
+            #[cfg(test)]
+            before_commit_pause: Mutex::new(None),
+            #[cfg(test)]
+            fail_control_setup: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -151,43 +200,67 @@ impl ReverseRegistry {
         &self.config
     }
 
-    async fn endpoint_for_tag(&self, tag: &str) -> Arc<ReverseEndpoint> {
-        {
-            let endpoints = self.endpoints.read().await;
-            if let Some(endpoint) = endpoints.get(tag) {
-                return Arc::clone(endpoint);
-            }
-        }
-        let mut endpoints = self.endpoints.write().await;
-        endpoints
-            .entry(tag.to_string())
-            .or_insert_with(|| Arc::new(ReverseEndpoint::new(tag)))
-            .clone()
-    }
-
-    pub async fn ensure_reverse_outbound(
-        &self,
+    fn reserve_registration(
+        self: &Arc<Self>,
         outbound_manager: &Arc<RuntimeOutboundManager>,
-        tag: &str,
-    ) -> Result<(), OutboundManagerError> {
-        if outbound_manager.get_protocol(tag).is_some() {
-            let protocol = outbound_manager.get_protocol(tag).expect("protocol");
+        reverse_tag: &str,
+        max_workers: usize,
+    ) -> std::io::Result<PendingReverseRegistration> {
+        let tag = reverse_tag.trim();
+        if tag.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "reverse parent tag is required",
+            ));
+        }
+
+        let _lifecycle = outbound_manager.reverse_lifecycle_guard();
+        if let Some(protocol) = outbound_manager.get_protocol(tag) {
             if protocol != OutboundProtocol::Reverse {
-                return Err(OutboundManagerError::InvalidConfig {
-                    message: format!("reverse: outbound {tag} is not type Reverse"),
-                });
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("reverse: outbound {tag} is not type Reverse"),
+                ));
             }
-            return Ok(());
         }
-        // Wait until at least one static outbound exists so reverse is not default.
-        if outbound_manager.registered_outbound_count() == 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+
+        let mut state = self.state.lock().expect("reverse registry state lock");
+        let epoch = *state.epochs.entry(tag.to_string()).or_default();
+        let active = state
+            .endpoints
+            .get(tag)
+            .map_or(0, |endpoint| endpoint.worker_count_live());
+        let pending = state
+            .reservations
+            .get(&(tag.to_string(), epoch))
+            .copied()
+            .unwrap_or_default();
+        let max_workers = max_workers.max(1);
+        if active + pending >= max_workers {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::ResourceBusy,
+                format!("reverse worker pool full for tag {tag}"),
+            ));
         }
-        outbound_manager.register_reverse_outbound(tag)
+        *state
+            .reservations
+            .entry((tag.to_string(), epoch))
+            .or_default() += 1;
+
+        Ok(PendingReverseRegistration {
+            registry: Arc::clone(self),
+            tag: tag.to_string(),
+            epoch,
+            max_workers,
+            client: None,
+            portal: None,
+            reservation_active: true,
+            committed: false,
+        })
     }
 
     pub async fn register_parent<S>(
-        &self,
+        self: &Arc<Self>,
         config: &ReverseRegistryConfig,
         outbound_manager: &Arc<RuntimeOutboundManager>,
         reverse_tag: &str,
@@ -196,22 +269,53 @@ impl ReverseRegistry {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let _ = config;
-        self.ensure_reverse_outbound(outbound_manager, reverse_tag)
-            .await
-            .map_err(|err| {
-                std::io::Error::new(std::io::ErrorKind::InvalidInput, err.to_string())
-            })?;
-
-        let endpoint = self.endpoint_for_tag(reverse_tag).await;
         let (max_concurrency, max_connections) = mux_client_limits();
+        let mut pending =
+            self.reserve_registration(outbound_manager, reverse_tag, config.max_workers_per_tag)?;
         let client = crate::mux::MuxClientWorker::spawn(parent, max_concurrency, max_connections)?;
+        pending.client = Some(Arc::clone(&client));
+
+        #[cfg(test)]
+        {
+            let pause = self
+                .after_mux_pause
+                .lock()
+                .expect("after-mux pause lock")
+                .take();
+            if let Some((entered, release)) = pause {
+                entered.notify_one();
+                release.notified().await;
+            }
+        }
+
+        #[cfg(test)]
+        if self
+            .fail_control_setup
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "injected portal control setup failure",
+            ));
+        }
+
         let portal = PortalWorker::spawn(Arc::clone(&client)).await?;
-        let max_workers = config.max_workers_per_tag.max(1);
-        endpoint.add_worker(portal, max_workers).await?;
-        endpoint.inner.generation.fetch_add(1, Ordering::AcqRel);
-        debug!(reverse_tag, "reverse parent registered");
-        Ok(ReverseRegistration { endpoint, client })
+        pending.portal = Some(Arc::clone(&portal));
+
+        #[cfg(test)]
+        {
+            let pause = self
+                .before_commit_pause
+                .lock()
+                .expect("registration pause lock")
+                .take();
+            if let Some((entered, release)) = pause {
+                entered.notify_one();
+                release.notified().await;
+            }
+        }
+
+        pending.commit(outbound_manager, &self.config)
     }
 
     pub async fn dispatch_tcp(
@@ -221,8 +325,8 @@ impl ReverseRegistry {
         initial_payload: &[u8],
     ) -> std::io::Result<MuxClientStream> {
         let endpoint = {
-            let endpoints = self.endpoints.read().await;
-            endpoints.get(outbound_tag).cloned()
+            let state = self.state.lock().expect("reverse registry state lock");
+            state.endpoints.get(outbound_tag).cloned()
         };
         let endpoint = endpoint.ok_or_else(|| {
             std::io::Error::new(
@@ -247,8 +351,14 @@ impl ReverseRegistry {
     }
 
     pub async fn remove_endpoint(&self, tag: &str) {
-        let mut endpoints = self.endpoints.write().await;
-        endpoints.remove(tag);
+        self.remove_endpoint_sync(tag);
+    }
+
+    pub(crate) fn remove_endpoint_sync(&self, tag: &str) {
+        let mut state = self.state.lock().expect("reverse registry state lock");
+        let epoch = state.epochs.entry(tag.to_string()).or_default();
+        *epoch = epoch.wrapping_add(1);
+        state.endpoints.remove(tag);
     }
 
     pub async fn remove_user_outbound(
@@ -256,21 +366,194 @@ impl ReverseRegistry {
         outbound_manager: &Arc<RuntimeOutboundManager>,
         tag: &str,
     ) {
-        self.remove_endpoint(tag).await;
-        if outbound_manager.get_protocol(tag) == Some(OutboundProtocol::Reverse) {
-            if let Err(err) = outbound_manager.remove_outbound(tag) {
-                warn!(tag, error = %err, "failed to remove reverse outbound");
-            }
+        let _lifecycle = outbound_manager.reverse_lifecycle_guard();
+        let attached = outbound_manager
+            .reverse_registry()
+            .is_some_and(|registry| std::ptr::eq(Arc::as_ptr(&registry), self));
+        match outbound_manager.remove_reverse_outbound_locked(tag) {
+            Ok(true) if !attached => self.remove_endpoint_sync(tag),
+            Ok(_) => {}
+            Err(err) => warn!(tag, error = %err, "failed to remove reverse outbound"),
         }
     }
 
     #[cfg(test)]
+    pub fn set_before_commit_pause(
+        &self,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    ) {
+        *self
+            .before_commit_pause
+            .lock()
+            .expect("registration pause lock") = Some((entered, release));
+    }
+
+    #[cfg(test)]
+    pub fn set_after_mux_pause(
+        &self,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    ) {
+        *self.after_mux_pause.lock().expect("after-mux pause lock") = Some((entered, release));
+    }
+
+    #[cfg(test)]
+    pub fn fail_next_control_setup(&self) {
+        self.fail_control_setup
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    #[cfg(test)]
     pub async fn worker_count_for_tag(&self, tag: &str) -> usize {
-        let endpoints = self.endpoints.read().await;
-        if let Some(endpoint) = endpoints.get(tag) {
-            endpoint.worker_count().await
-        } else {
-            0
+        self.state
+            .lock()
+            .expect("reverse registry state lock")
+            .endpoints
+            .get(tag)
+            .map_or(0, |endpoint| endpoint.worker_count_live())
+    }
+
+    #[cfg(test)]
+    pub fn endpoint_count(&self) -> usize {
+        self.state
+            .lock()
+            .expect("reverse registry state lock")
+            .endpoints
+            .len()
+    }
+
+    #[cfg(test)]
+    pub fn pending_count_for_tag(&self, tag: &str) -> usize {
+        self.state
+            .lock()
+            .expect("reverse registry state lock")
+            .reservations
+            .iter()
+            .filter(|((reserved_tag, _), _)| reserved_tag == tag)
+            .map(|(_, count)| *count)
+            .sum()
+    }
+}
+
+struct PendingReverseRegistration {
+    registry: Arc<ReverseRegistry>,
+    tag: String,
+    epoch: u64,
+    max_workers: usize,
+    client: Option<Arc<crate::mux::MuxClientWorker>>,
+    portal: Option<Arc<PortalWorker>>,
+    reservation_active: bool,
+    committed: bool,
+}
+
+impl PendingReverseRegistration {
+    fn commit(
+        &mut self,
+        outbound_manager: &Arc<RuntimeOutboundManager>,
+        _config: &ReverseRegistryConfig,
+    ) -> std::io::Result<ReverseRegistration> {
+        let _lifecycle = outbound_manager.reverse_lifecycle_guard();
+        let mut state = self
+            .registry
+            .state
+            .lock()
+            .expect("reverse registry state lock");
+        let current_epoch = state.epochs.get(&self.tag).copied().unwrap_or_default();
+        if current_epoch != self.epoch {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                format!("reverse endpoint {} changed during registration", self.tag),
+            ));
+        }
+        if outbound_manager
+            .get_protocol(&self.tag)
+            .is_some_and(|protocol| protocol != OutboundProtocol::Reverse)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("reverse: outbound {} is not type Reverse", self.tag),
+            ));
+        }
+
+        let client = self.client.as_ref().expect("pending mux client");
+        let portal = self.portal.as_ref().expect("pending portal worker");
+        if client.closed() || portal.closed() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "reverse parent closed before registration commit",
+            ));
+        }
+
+        let had_endpoint = state.endpoints.contains_key(&self.tag);
+        let endpoint = state
+            .endpoints
+            .get(&self.tag)
+            .cloned()
+            .unwrap_or_else(|| Arc::new(ReverseEndpoint::new(&self.tag, self.epoch)));
+        endpoint.add_worker(Arc::clone(portal), self.max_workers)?;
+
+        if !had_endpoint {
+            state
+                .endpoints
+                .insert(self.tag.clone(), Arc::clone(&endpoint));
+        }
+        if outbound_manager.get_protocol(&self.tag).is_none() {
+            if let Err(err) = outbound_manager.register_reverse_outbound_locked(&self.tag) {
+                endpoint.remove_worker(client);
+                if !had_endpoint
+                    && state
+                        .endpoints
+                        .get(&self.tag)
+                        .is_some_and(|current| Arc::ptr_eq(current, &endpoint))
+                {
+                    state.endpoints.remove(&self.tag);
+                }
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    err.to_string(),
+                ));
+            }
+        }
+
+        release_reservation(&mut state, &self.tag, self.epoch);
+        self.reservation_active = false;
+        self.committed = true;
+        debug!(reverse_tag = %self.tag, generation = endpoint.inner.generation, "reverse parent registered");
+        Ok(ReverseRegistration {
+            endpoint,
+            client: self.client.take().expect("pending mux client"),
+            portal: self.portal.take().expect("pending portal worker"),
+        })
+    }
+}
+
+impl Drop for PendingReverseRegistration {
+    fn drop(&mut self) {
+        if let Some(client) = self.client.take() {
+            client.close();
+        }
+        if let Some(portal) = self.portal.take() {
+            portal.abort_control_task();
+        }
+        if self.reservation_active {
+            let mut state = self
+                .registry
+                .state
+                .lock()
+                .expect("reverse registry state lock");
+            release_reservation(&mut state, &self.tag, self.epoch);
+            self.reservation_active = false;
+        }
+    }
+}
+
+fn release_reservation(state: &mut ReverseRegistryState, tag: &str, epoch: u64) {
+    let key = (tag.to_string(), epoch);
+    if let Some(count) = state.reservations.get_mut(&key) {
+        *count -= 1;
+        if *count == 0 {
+            state.reservations.remove(&key);
         }
     }
 }

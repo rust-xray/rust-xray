@@ -1,7 +1,7 @@
 //! Runtime registry for static and dynamic outbound handlers.
 
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use prost::Message;
 
@@ -81,6 +81,7 @@ impl OutboundRegistry {
 
 #[derive(Debug)]
 pub struct RuntimeOutboundManager {
+    reverse_lifecycle: Mutex<()>,
     registry: RwLock<OutboundRegistry>,
     commander_listener: RwLock<Option<Arc<CommanderOutboundListener>>>,
     reverse_registry: RwLock<Option<Arc<ReverseRegistry>>>,
@@ -89,6 +90,7 @@ pub struct RuntimeOutboundManager {
 impl Default for RuntimeOutboundManager {
     fn default() -> Self {
         Self {
+            reverse_lifecycle: Mutex::new(()),
             registry: RwLock::new(OutboundRegistry::default()),
             commander_listener: RwLock::new(None),
             reverse_registry: RwLock::new(None),
@@ -105,6 +107,7 @@ impl RuntimeOutboundManager {
         self: &Arc<Self>,
         outbound: &OutboundObject,
     ) -> Result<(), OutboundManagerError> {
+        let _lifecycle = self.reverse_lifecycle_guard();
         let config = encode_outbound_from_startup(outbound).map_err(map_config_error)?;
         self.insert_outbound(config, false)
     }
@@ -113,13 +116,29 @@ impl RuntimeOutboundManager {
         self: &Arc<Self>,
         config: OutboundHandlerConfig,
     ) -> Result<(), OutboundManagerError> {
+        let _lifecycle = self.reverse_lifecycle_guard();
         let (protocol, config) =
             decode_outbound_handler_config(&config).map_err(map_config_error)?;
+        if protocol == OutboundProtocol::Vless
+            && crate::runtime::vless_outbound_dial_from_handler_config(&config)
+                .map_err(map_config_error)?
+                .reverse_tag
+                .is_some()
+        {
+            return Err(OutboundManagerError::Unsupported {
+                message: "dynamic VLESS Reverse outbounds are not supported".to_string(),
+            });
+        }
         let _ = protocol;
         self.insert_outbound(config, true)
     }
 
     pub fn remove_outbound(self: &Arc<Self>, tag: &str) -> Result<(), OutboundManagerError> {
+        let _lifecycle = self.reverse_lifecycle_guard();
+        self.remove_outbound_locked(tag)
+    }
+
+    fn remove_outbound_locked(&self, tag: &str) -> Result<(), OutboundManagerError> {
         let tag = tag.trim();
         if tag.is_empty() {
             return Err(OutboundManagerError::InvalidConfig {
@@ -128,15 +147,52 @@ impl RuntimeOutboundManager {
         }
 
         let mut registry = self.registry.write().expect("outbound registry lock");
-        registry
-            .entries
-            .remove(tag)
-            .ok_or_else(|| OutboundManagerError::NotFound {
-                tag: tag.to_string(),
-            })?;
+        let removed =
+            registry
+                .entries
+                .remove(tag)
+                .ok_or_else(|| OutboundManagerError::NotFound {
+                    tag: tag.to_string(),
+                })?;
         registry.remove_registration(tag);
         registry.reassign_default_if_removed(tag);
+        drop(registry);
+        if removed.protocol == OutboundProtocol::Reverse {
+            if let Some(reverse_registry) = self.reverse_registry() {
+                reverse_registry.remove_endpoint_sync(tag);
+            }
+        }
         Ok(())
+    }
+
+    /// Remove a Reverse route only if it is still Reverse while holding the
+    /// lifecycle lock. User-removal cleanup must not delete a replacement or
+    /// an ordinary outbound that reused the same tag.
+    pub(crate) fn remove_reverse_outbound_locked(
+        &self,
+        tag: &str,
+    ) -> Result<bool, OutboundManagerError> {
+        let tag = tag.trim();
+        if tag.is_empty() {
+            return Err(OutboundManagerError::InvalidConfig {
+                message: "outbound tag is required".to_string(),
+            });
+        }
+        let mut registry = self.registry.write().expect("outbound registry lock");
+        let Some(entry) = registry.entries.get(tag) else {
+            return Ok(false);
+        };
+        if entry.protocol != OutboundProtocol::Reverse {
+            return Ok(false);
+        }
+        registry.entries.remove(tag);
+        registry.remove_registration(tag);
+        registry.reassign_default_if_removed(tag);
+        drop(registry);
+        if let Some(reverse_registry) = self.reverse_registry() {
+            reverse_registry.remove_endpoint_sync(tag);
+        }
+        Ok(true)
     }
 
     pub fn list_outbounds(&self) -> Vec<OutboundHandlerConfig> {
@@ -173,6 +229,7 @@ impl RuntimeOutboundManager {
         tag: &str,
         listener: Arc<CommanderOutboundListener>,
     ) -> Result<(), OutboundManagerError> {
+        let _lifecycle = self.reverse_lifecycle_guard();
         let tag = tag.trim().to_string();
         if tag.is_empty() {
             return Err(OutboundManagerError::InvalidConfig {
@@ -213,6 +270,7 @@ impl RuntimeOutboundManager {
     }
 
     pub fn attach_reverse_registry(&self, registry: Arc<ReverseRegistry>) {
+        let _lifecycle = self.reverse_lifecycle_guard();
         *self
             .reverse_registry
             .write()
@@ -228,6 +286,20 @@ impl RuntimeOutboundManager {
 
     pub fn register_reverse_outbound(
         self: &Arc<Self>,
+        tag: &str,
+    ) -> Result<(), OutboundManagerError> {
+        let _lifecycle = self.reverse_lifecycle_guard();
+        self.register_reverse_outbound_locked(tag)
+    }
+
+    pub(crate) fn reverse_lifecycle_guard(&self) -> MutexGuard<'_, ()> {
+        self.reverse_lifecycle
+            .lock()
+            .expect("reverse outbound lifecycle lock")
+    }
+
+    pub(crate) fn register_reverse_outbound_locked(
+        &self,
         tag: &str,
     ) -> Result<(), OutboundManagerError> {
         let tag = tag.trim();

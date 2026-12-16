@@ -19,3 +19,21 @@ RemnaNode compatibility targets the implemented API/runtime behavior, currently
 documented as scoped compatibility with RemnaNode 3.3.2. The integration notes
 and local harness live in [remna-compat.md](../remna-compat.md); they do not
 assert future panel or full Xray API compatibility.
+
+## Dynamic VLESS Reverse boundary
+
+Ordinary VLESS `AddUser` and `AddInbound` remain supported. A typed
+`Account.reverse` is validated before runtime mutation: valid Reverse intent is
+rejected with gRPC `UNIMPLEMENTED`, while an empty Reverse message, empty or
+whitespace tag, or Reverse sniffing is rejected with `INVALID_ARGUMENT`. Mixed
+`AddInbound` account lists are rejected transactionally, before listener,
+inbound, user, or routing state is published.
+
+Typed VLESS `AddOutbound` with a distinguishable whitespace-only Reverse tag
+is invalid. A valid nonempty dynamic Reverse tag is rejected with
+`UNIMPLEMENTED` because dynamic outbound creation does not start the required
+bridge supervisor. Startup Reverse bridge configuration remains supported.
+The outbound protobuf uses a proto3 scalar string without explicit presence, so
+omitted and explicitly empty `reverse_tag` values are indistinguishable and the
+empty default continues to mean an ordinary VLESS outbound. See the
+[VLESS-5B closure](vless-5b-closure.md) for the regression and lifecycle record.

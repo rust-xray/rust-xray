@@ -6,13 +6,19 @@ use rust_xray::api::proto::app::proxyman::command::{
     AddInboundRequest, AddOutboundRequest, AlterOutboundRequest, ListInboundsRequest,
     ListOutboundsRequest, RemoveInboundRequest, RemoveOutboundRequest,
 };
+use rust_xray::api::proto::app::proxyman::{ReceiverConfig, SniffingConfig};
 use rust_xray::api::proto::app::router::command::routing_service_client::RoutingServiceClient;
 use rust_xray::api::proto::app::router::command::{
     AddRuleRequest, RoutingContext, TestRouteRequest,
 };
 use rust_xray::api::proto::app::router::{Config as RouterConfig, RoutingRule};
-use rust_xray::api::proto::common::net::Network;
+use rust_xray::api::proto::common::net::{ip_or_domain, IpOrDomain, Network, PortList, PortRange};
+use rust_xray::api::proto::common::protocol::User;
 use rust_xray::api::proto::common::serial::TypedMessage;
+use rust_xray::api::proto::core::InboundHandlerConfig;
+use rust_xray::api::proto::proxy::vless::inbound::Config as VlessInboundProtoConfig;
+use rust_xray::api::proto::proxy::vless::{Account, Reverse as VlessAccountReverse};
+use rust_xray::api::proto::transport::internet::StreamConfig;
 use rust_xray::api::server::{serve_grpc_on, ApiService, ApiTransportMode};
 use rust_xray::config::{VlessRealityInbound, XrayConfig};
 use rust_xray::runtime::{
@@ -133,6 +139,176 @@ fn plain_vless_inbound_config(
     };
     encode_plain_vless_inbound_handler_config(&inbound, std::slice::from_ref(user))
         .expect("encode plain VLESS inbound")
+}
+
+fn inbound_config_with_vless_accounts(
+    tag: &str,
+    port: u16,
+    accounts: Vec<Account>,
+) -> InboundHandlerConfig {
+    let users = accounts
+        .into_iter()
+        .enumerate()
+        .map(|(index, account)| User {
+            email: format!("dynamic-{index}@example.test"),
+            account: Some(TypedMessage {
+                r#type: "xray.proxy.vless.Account".to_string(),
+                value: prost::Message::encode_to_vec(&account),
+            }),
+            ..Default::default()
+        })
+        .collect();
+    let receiver = ReceiverConfig {
+        port_list: Some(PortList {
+            range: vec![PortRange {
+                from: u32::from(port),
+                to: u32::from(port),
+            }],
+        }),
+        listen: Some(IpOrDomain {
+            address: Some(ip_or_domain::Address::Ip(vec![127, 0, 0, 1])),
+        }),
+        stream_settings: Some(StreamConfig {
+            protocol_name: "tcp".to_string(),
+            ..Default::default()
+        }),
+        sniffing_settings: Some(SniffingConfig::default()),
+        ..Default::default()
+    };
+    let proxy = VlessInboundProtoConfig {
+        users,
+        decryption: "none".to_string(),
+        ..Default::default()
+    };
+    InboundHandlerConfig {
+        tag: tag.to_string(),
+        receiver_settings: Some(TypedMessage {
+            r#type: "xray.app.proxyman.ReceiverConfig".to_string(),
+            value: prost::Message::encode_to_vec(&receiver),
+        }),
+        proxy_settings: Some(TypedMessage {
+            r#type: "xray.proxy.vless.inbound.Config".to_string(),
+            value: prost::Message::encode_to_vec(&proxy),
+        }),
+    }
+}
+
+#[tokio::test]
+async fn add_inbound_reverse_accounts_reject_transactionally() {
+    let (addr, runtime, _registry) = spawn_crud_server().await;
+    let mut client = HandlerServiceClient::new(
+        Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap(),
+    );
+    let cases = [
+        (
+            "valid reverse account",
+            Account {
+                id: "11111111-0000-0000-0000-000000000001".to_string(),
+                encryption: "none".to_string(),
+                reverse: Some(VlessAccountReverse {
+                    tag: "reverse-out".to_string(),
+                    sniffing: None,
+                }),
+                ..Default::default()
+            },
+            Code::Unimplemented,
+        ),
+        (
+            "empty reverse message",
+            Account {
+                id: "11111111-0000-0000-0000-000000000002".to_string(),
+                encryption: "none".to_string(),
+                reverse: Some(VlessAccountReverse::default()),
+                ..Default::default()
+            },
+            Code::InvalidArgument,
+        ),
+        (
+            "whitespace reverse tag",
+            Account {
+                id: "11111111-0000-0000-0000-000000000003".to_string(),
+                encryption: "none".to_string(),
+                reverse: Some(VlessAccountReverse {
+                    tag: " \t ".to_string(),
+                    sniffing: None,
+                }),
+                ..Default::default()
+            },
+            Code::InvalidArgument,
+        ),
+        (
+            "reverse sniffing",
+            Account {
+                id: "11111111-0000-0000-0000-000000000004".to_string(),
+                encryption: "none".to_string(),
+                reverse: Some(VlessAccountReverse {
+                    tag: "reverse-out".to_string(),
+                    sniffing: Some(SniffingConfig {
+                        enabled: true,
+                        ..Default::default()
+                    }),
+                }),
+                ..Default::default()
+            },
+            Code::InvalidArgument,
+        ),
+    ];
+
+    for (index, (case, account, expected_code)) in cases.into_iter().enumerate() {
+        let tag = format!("invalid-reverse-in-{index}");
+        let port = pick_free_port();
+        let before_listeners = runtime.inbound.physical_listener_count();
+        let before_tags = runtime.inbound.list_tags();
+        let before_users = runtime.inbound.user_managers().list_tags();
+        let accounts = if index == 0 {
+            vec![
+                Account {
+                    id: "22222222-0000-0000-0000-000000000001".to_string(),
+                    encryption: "none".to_string(),
+                    ..Default::default()
+                },
+                account.clone(),
+            ]
+        } else if index == 3 {
+            vec![
+                Account {
+                    id: "22222222-0000-0000-0000-000000000002".to_string(),
+                    encryption: "none".to_string(),
+                    ..Default::default()
+                },
+                account.clone(),
+            ]
+        } else {
+            vec![account.clone()]
+        };
+        let status = client
+            .add_inbound(AddInboundRequest {
+                inbound: Some(inbound_config_with_vless_accounts(&tag, port, accounts)),
+            })
+            .await
+            .expect_err("Reverse intent must reject the entire inbound");
+        assert_eq!(status.code(), expected_code, "case: {case}");
+        assert_eq!(
+            runtime.inbound.physical_listener_count(),
+            before_listeners,
+            "case: {case}"
+        );
+        assert_eq!(runtime.inbound.list_tags(), before_tags, "case: {case}");
+        assert_eq!(
+            runtime.inbound.user_managers().list_tags(),
+            before_users,
+            "case: {case}"
+        );
+        let rebound = std::net::TcpListener::bind(("127.0.0.1", port))
+            .unwrap_or_else(|err| panic!("case: {case}; port {port} was not released: {err}"));
+        let rebound_addr = rebound.local_addr().expect("rebound listener address");
+        eprintln!("[api-handler-cleanup] case={case} listener={rebound_addr} rebind=PASS");
+        drop(rebound);
+    }
 }
 
 fn user_email_rule(email: &str, outbound_tag: &str, rule_tag: &str) -> TypedMessage {

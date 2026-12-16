@@ -114,6 +114,92 @@ fn build_vless_clients_copies_email_and_flow() {
 }
 
 #[test]
+fn startup_reverse_client_stays_reverse_only_after_config_parsing() {
+    let mut reverse = client_object(
+        "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+        Some("startup-reverse@example.test"),
+        None,
+    );
+    reverse.reverse = Some(crate::config::xray::raw::VlessReverseClientConfig {
+        tag: "rvs-out".to_string(),
+        sniffing: None,
+    });
+    let parsed = build_vless_clients(&[reverse]).expect("parse startup Reverse user");
+    let manager = crate::vless::user_manager::VlessUserManager::new("startup-in", parsed);
+    let id = uuid::Uuid::parse_str("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").unwrap();
+    let request = crate::vless::protocol::VlessRequest {
+        version: 0,
+        user_id: id,
+        command: crate::vless::protocol::VlessCommand::Rvs,
+        destination: crate::vless::protocol::VlessDestination::Domain(
+            crate::vless::protocol::RVS_MARKER_DOMAIN.to_string(),
+            0,
+        ),
+        additional_info: vec![],
+    };
+    let authenticated = manager
+        .authenticate(&request)
+        .expect("startup Reverse auth");
+    assert_eq!(authenticated.reverse_tag.as_deref(), Some("rvs-out"));
+    crate::vless::reverse::reject_forward_command_for_reverse_user(
+        authenticated.reverse_tag.is_some(),
+        crate::vless::protocol::VlessCommand::Rvs,
+        &id,
+    )
+    .expect("Reverse account accepts RVS");
+    for command in [
+        crate::vless::protocol::VlessCommand::Tcp,
+        crate::vless::protocol::VlessCommand::Udp,
+        crate::vless::protocol::VlessCommand::Mux,
+    ] {
+        assert_eq!(
+            crate::vless::reverse::reject_forward_command_for_reverse_user(
+                authenticated.reverse_tag.is_some(),
+                command,
+                &id,
+            )
+            .unwrap_err()
+            .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    }
+
+    let ordinary = build_vless_clients(&[client_object(
+        "bbbbbbbb-cccc-dddd-eeee-ffffffffffff",
+        Some("startup-forward@example.test"),
+        None,
+    )])
+    .expect("parse ordinary startup user");
+    assert!(ordinary[0].reverse_tag.is_none());
+    let ordinary_id = uuid::Uuid::parse_str("bbbbbbbb-cccc-dddd-eeee-ffffffffffff").unwrap();
+    let ordinary_manager =
+        crate::vless::user_manager::VlessUserManager::new("startup-in", ordinary);
+    let ordinary_request = crate::vless::protocol::VlessRequest {
+        version: 0,
+        user_id: ordinary_id,
+        command: crate::vless::protocol::VlessCommand::Rvs,
+        destination: crate::vless::protocol::VlessDestination::Domain(
+            crate::vless::protocol::RVS_MARKER_DOMAIN.to_string(),
+            0,
+        ),
+        additional_info: vec![],
+    };
+    let ordinary_authenticated = ordinary_manager
+        .authenticate(&ordinary_request)
+        .expect("ordinary user UUID authentication");
+    assert!(ordinary_authenticated.reverse_tag.is_none());
+    assert_eq!(
+        crate::vless::reverse::reject_rvs_for_forward_user(
+            ordinary_authenticated.reverse_tag.is_some(),
+            crate::vless::protocol::VlessCommand::Rvs,
+        )
+        .unwrap_err()
+        .kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+}
+
+#[test]
 fn build_vless_clients_empty_input_returns_empty_vec() {
     let clients = build_vless_clients(&[]).unwrap();
     assert!(clients.is_empty());

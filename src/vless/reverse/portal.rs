@@ -4,7 +4,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::Mutex;
 use tracing::debug;
 
 use crate::mux::{
@@ -21,16 +20,16 @@ const DRAIN_TOTAL_CONNECTIONS: u32 = 256;
 #[derive(Debug)]
 pub struct PortalWorker {
     client: Arc<MuxClientWorker>,
-    draining: AtomicBool,
-    heartbeat_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    draining: Arc<AtomicBool>,
+    heartbeat_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl PortalWorker {
     pub async fn spawn(client: Arc<MuxClientWorker>) -> std::io::Result<Arc<Self>> {
         let worker = Arc::new(Self {
             client: Arc::clone(&client),
-            draining: AtomicBool::new(false),
-            heartbeat_task: Mutex::new(None),
+            draining: Arc::new(AtomicBool::new(false)),
+            heartbeat_task: std::sync::Mutex::new(None),
         });
         worker.start_control_channel().await?;
         Ok(worker)
@@ -39,31 +38,63 @@ impl PortalWorker {
     async fn start_control_channel(self: &Arc<Self>) -> std::io::Result<()> {
         let destination = VlessDestination::Domain(REVERSE_INTERNAL_DOMAIN.to_string(), 0);
         let mut control_stream = self.client.open_tcp(&destination, &[]).await?;
-        let worker = Arc::clone(self);
+        let client = Arc::clone(&self.client);
+        let draining = Arc::clone(&self.draining);
         let task = tokio::spawn(async move {
             let mut counter = 0u32;
+            let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
+            heartbeat.tick().await;
             loop {
-                tokio::time::sleep(HEARTBEAT_INTERVAL).await;
-                if worker.client.closed() {
-                    break;
-                }
-                if worker.client.total_connections() > DRAIN_TOTAL_CONNECTIONS {
-                    worker.draining.store(true, Ordering::Release);
-                }
-                counter = counter.wrapping_add(1);
-                if worker.draining.load(Ordering::Acquire) || counter % 5 == 1 {
-                    let payload = encode_reverse_control_active();
-                    if tokio::io::AsyncWriteExt::write_all(&mut control_stream, &payload)
-                        .await
-                        .is_err()
-                    {
-                        break;
+                tokio::select! {
+                    _ = client.wait_closed() => break,
+                    _ = heartbeat.tick() => {
+                        if client.closed() {
+                            break;
+                        }
+                        if client.total_connections() > DRAIN_TOTAL_CONNECTIONS {
+                            draining.store(true, Ordering::Release);
+                        }
+                        counter = counter.wrapping_add(1);
+                        if draining.load(Ordering::Acquire) || counter % 5 == 1 {
+                            let payload = encode_reverse_control_active();
+                            if tokio::io::AsyncWriteExt::write_all(&mut control_stream, &payload)
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
                     }
                 }
             }
         });
-        *self.heartbeat_task.lock().await = Some(task);
+        *self
+            .heartbeat_task
+            .lock()
+            .expect("portal heartbeat task lock") = Some(task);
         Ok(())
+    }
+
+    pub async fn wait_control_closed(&self) {
+        let task = self
+            .heartbeat_task
+            .lock()
+            .expect("portal heartbeat task lock")
+            .take();
+        if let Some(task) = task {
+            let _ = task.await;
+        }
+    }
+
+    pub fn abort_control_task(&self) {
+        if let Some(task) = self
+            .heartbeat_task
+            .lock()
+            .expect("portal heartbeat task lock")
+            .take()
+        {
+            task.abort();
+        }
     }
 
     pub fn client(&self) -> &Arc<MuxClientWorker> {
@@ -85,8 +116,8 @@ impl PortalWorker {
 
 impl Drop for PortalWorker {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.heartbeat_task.try_lock() {
-            if let Some(task) = guard.take() {
+        if let Ok(task) = self.heartbeat_task.get_mut() {
+            if let Some(task) = task.take() {
                 task.abort();
             }
         }
