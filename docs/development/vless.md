@@ -84,7 +84,10 @@ After VLESS authentication and response header:
 
 1. Revalidate the user still exists with the same reverse tag.
 2. Register a mux **client** worker on the parent stream.
-3. Wrap it in a portal worker (control heartbeats to internal domain `reverse`).
+3. Wrap it in a portal worker. The private control session is a Mux UDP `New`
+   for `reverse:0` with no initial payload; the portal sends protobuf Control
+   messages as UDP `Keep` payloads. This packet-shaped session is only for
+   lifecycle signaling and does not enable user UDP or XUDP Reverse forwarding.
 4. Expose `reverse.tag` as a dynamic `Reverse` outbound for `RuntimeRouter`.
 5. Routed TCP to that tag opens mux child streams on registered parents.
 
@@ -134,32 +137,82 @@ application traffic. rust-xray records the coalesced initial payload once at
 reverse dispatch and `copy_bidirectional` relay bytes on the VLESS↔mux child
 path only (exact counter tests in `tests/unit/vless/reverse_integration.rs`).
 
-Worker selection: rust-xray uses least-active among non-closed, non-full workers
-(same broad policy as upstream `StaticMuxPicker.PickAvailable`); this is not
-externally observable on the wire.
+Control protobuf: `app/reverse/config.proto::Control` is generated from the
+pinned schema. `state` is enum field 1 (`ACTIVE=0`, `DRAIN=1`) and `random` is
+bytes field 99. Because field 99's length-delimited key is 794, its wire tag is
+the two-byte varint `9a 06`. The Rust decoder accepts unknown fields and
+preserves unknown enum numbers, bounded to 256 wire bytes. At runtime the bridge
+supports ACTIVE and DRAIN; it ends the control child and closes a parent that
+repeats an unsupported state so it cannot consume a worker slot indefinitely.
+Go's random payload length is 1–64 bytes; Rust production messages use the
+same range.
+
+Portal lifecycle: the first heartbeat runs immediately and sends ACTIVE.
+The monitor evaluates every 2 seconds and sends another ACTIVE when its
+counter reaches 1 modulo 5 (every 10 seconds). The persistent control child is
+included in Mux lifetime total connections. When total connections exceed 256
+(the control child plus 256 application children), the portal sends exactly one
+DRAIN Keep and then End for the control session. DRAIN does not close the
+parent or existing application children.
+
+If the control write queue is closed, Rust marks the control lifecycle DRAIN
+and closes the control session. If the underlying parent writer fails after a
+Keep was queued, the Mux parent closes and the bridge supervisor reconnects.
+Pinned Go's `task.Periodic` stops the heartbeat task on `WriteMultiBuffer`
+error without marking DRAIN; the portal worker's 24-hour inactivity timer then
+closes its Mux parent if no later heartbeat updates it.
+Rust's fail-fast parent recovery is an intentional lifecycle difference. The
+portal task joins the control session's End/unregister cleanup before normal
+completion.
+
+Worker selection is two-pass. The first pass selects the least-active worker
+that is ACTIVE, open, and not full. Only when that pass has no candidate does
+the second pass allow a non-full DRAIN worker; closed and full workers remain
+excluded. The per-tag capacity reservation, epoch validation, pointer-identity
+cleanup, atomic publication, same-tag sharing, and ordinary outbound collision
+checks remain in force.
 
 ### Bridge side (rust-xray)
 
-A simplified VLESS outbound with `settings.reverse.tag` runs a bridge
-supervisor at startup (`src/vless/reverse/bridge.rs`): dial the portal, send
-the `Rvs` request, consume the response header, then serve portal-opened mux
-children through the shared inbound mux machinery. Children route through the
-runtime router with the reverse tag as their inbound tag, so rules can match
-`inboundTag: ["bridge-in"]` exactly like the upstream bridge fixture.
+A simplified VLESS outbound with `settings.reverse.tag` owns a bridge pool at
+startup (`src/vless/reverse/bridge.rs`). Each worker dials and registers an RVS
+parent, then runs the shared Mux server path. The Reverse-only internal UDP
+control session is stored by Mux ID, decodes ACTIVE/DRAIN Keeps, and never
+reaches DNS, XUDP association management, `RuntimeRouter`, or an ordinary
+destination socket. A normal Mux session targeting the literal domain
+`reverse` is routed normally outside this Reverse-specific handler.
 
-The portal's control child (TCP `New` to the reserved internal domain
-`reverse`) is consumed by the mux session and never routed; heartbeat `Keep`
-payloads for it are dropped through the unknown-substream path. The supervisor
-reconnects after parent loss (bounded delay, one parent per outbound).
+The monitor evaluates immediately and every 2 seconds. It starts a worker when
+there are no ACTIVE workers, or when integer average ACTIVE child count is
+greater than 16. Each pending dial is owned and at most one dial is pending per
+outbound; startup registration gets three bounded attempts. The pool owns at
+most 32 connecting, ACTIVE, and DRAIN workers combined. DRAIN workers remain
+owned while application children are active; an empty DRAIN parent is closed
+to free capacity for replacement. If the pool reaches its hard cap while a
+replacement is required, it requests shutdown of the least-loaded eligible
+DRAIN parent and retains its ownership until the task exits. That overload
+path can close children on the selected parent; it bounds resources and avoids
+permanent replacement starvation. Other live DRAIN parents remain usable.
+Shutdown cancels pending dials and joins the supervisor and parent tasks. Each
+outbound has independent state.
+
+The implementation intentionally retains finite retry and worker caps,
+reclaims empty DRAIN parents, and may evict the least-loaded DRAIN parent if the
+hard cap is saturated. These are bounded-resource hardening differences from
+upstream's unbounded worker creation. General Reverse user UDP/XUDP, dynamic
+Reverse outbounds, Reverse accounting expansion, and other transport/flow
+combinations remain outside this stage.
 
 Routed dispatch to a reverse-tagged VLESS outbound is an explicit
 `InvalidInput` error: a bridge outbound is not a forward proxy target.
 
-Live interop smoke still uses upstream Xray as the bridge
-(`scripts/live_vless_reverse_smoke/`); rust-xray↔rust-xray reverse is covered
-deterministically in `tests/unit/vless/reverse_bridge.rs` (plain TCP portal,
-`encryption: "none"`). REALITY client transport for the bridge is not
-implemented yet.
+The VLESS-5C focused loopback harness is
+`scripts/vless_5c/official_reverse_interop.py`. It exercises official Xray
+26.9.9 portal + Rust bridge, Rust portal + official bridge, Rust↔Rust, and the
+official reference pair using local echo destinations and exact payload
+checks. Rust Reverse portal and bridge roles use the supported Raw/REALITY
+transport path in these cases. This focused evidence does not close the broader
+VLESS-5F matrix or general Reverse UDP/XUDP support.
 
 ## VLESS outbound (increment 1: foundation)
 

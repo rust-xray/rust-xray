@@ -6,7 +6,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::oneshot;
 
 use crate::mux::client::{MuxClientWorker, PARENT_WRITE_QUEUE, SESSION_DOWNLINK_QUEUE};
-use crate::mux::{encode_mux_keep_data, read_mux_frame, MuxStatus};
+use crate::mux::{encode_mux_keep_data, read_mux_frame, MuxCommand, MuxNetwork, MuxStatus};
 use crate::vless::protocol::VlessDestination;
 
 fn block_on<F: std::future::Future>(future: F) -> F::Output {
@@ -16,6 +16,138 @@ fn block_on<F: std::future::Future>(future: F) -> F::Output {
         .build()
         .expect("tokio runtime")
         .block_on(future)
+}
+
+#[test]
+fn reverse_control_udp_session_preserves_new_keep_and_end_packet_boundaries() {
+    block_on(async {
+        let (client_side, mut parent_side) = tokio::io::duplex(16 * 1024);
+        let worker = MuxClientWorker::spawn(client_side, 8, 8).unwrap();
+        let destination = VlessDestination::Domain("reverse".to_string(), 0);
+        let first = [0x9a, 0x06, 0x02, 0xab, 0xcd];
+        let next = [0x08, 0x01, 0x9a, 0x06, 0x02, 0xab, 0xcd];
+        let session = worker
+            .open_udp_session(&destination, Some(&first))
+            .await
+            .unwrap();
+        let id = session.session_id();
+        let new = read_mux_frame(&mut parent_side).await.unwrap();
+        assert_eq!(new.id(), id);
+        assert_eq!(new.status, MuxStatus::New);
+        match new.command {
+            MuxCommand::Udp {
+                destination,
+                packet,
+                global_id,
+            } => {
+                assert_eq!(destination.network, MuxNetwork::Udp);
+                assert_eq!(
+                    destination.destination,
+                    VlessDestination::Domain("reverse".into(), 0)
+                );
+                assert_eq!(packet.as_ref(), first);
+                assert_eq!(global_id, None);
+            }
+            command => panic!("expected UDP control New, got {command:?}"),
+        }
+        session.send_packet(&next).await.unwrap();
+        let keep = read_mux_frame(&mut parent_side).await.unwrap();
+        assert_eq!(keep.id(), id);
+        assert_eq!(keep.status, MuxStatus::Keep);
+        match keep.command {
+            MuxCommand::Udp { packet, .. } => assert_eq!(packet.as_ref(), next),
+            command => panic!("expected UDP control Keep, got {command:?}"),
+        }
+        session.close().await;
+        let end = read_mux_frame(&mut parent_side).await.unwrap();
+        assert_eq!(end.id(), id);
+        assert_eq!(end.status, MuxStatus::End);
+        assert_eq!(worker.active_connections(), 0);
+        assert_eq!(worker.total_connections(), 1);
+        worker.close();
+        worker.wait_closed().await;
+    });
+}
+
+#[test]
+fn reverse_control_udp_new_without_initial_payload_is_valid() {
+    block_on(async {
+        let (client_side, mut parent_side) = tokio::io::duplex(8 * 1024);
+        let worker = MuxClientWorker::spawn(client_side, 8, 8).unwrap();
+        let destination = VlessDestination::Domain("reverse".to_string(), 0);
+        let session = worker.open_udp_session(&destination, None).await.unwrap();
+        let new = read_mux_frame(&mut parent_side).await.unwrap();
+        assert_eq!(new.status, MuxStatus::New);
+        assert!(matches!(new.command, MuxCommand::Udp { packet, .. } if packet.is_empty()));
+        session.close().await;
+        assert_eq!(
+            read_mux_frame(&mut parent_side).await.unwrap().status,
+            MuxStatus::End
+        );
+        worker.close();
+        worker.wait_closed().await;
+    });
+}
+
+#[test]
+fn dropping_reverse_control_udp_session_sends_end_and_releases_capacity() {
+    block_on(async {
+        let (client_side, mut parent_side) = tokio::io::duplex(8192);
+        let worker = MuxClientWorker::spawn(client_side, 8, 8).unwrap();
+        let destination = VlessDestination::Domain("reverse".to_string(), 0);
+        let session = worker
+            .open_udp_session(&destination, Some(&[0x9a, 0x06, 0x01, 0xab]))
+            .await
+            .unwrap();
+        let id = session.session_id();
+        assert_eq!(
+            read_mux_frame(&mut parent_side).await.unwrap().status,
+            MuxStatus::New
+        );
+        drop(session);
+        let end = tokio::time::timeout(Duration::from_secs(1), read_mux_frame(&mut parent_side))
+            .await
+            .expect("dropped UDP session did not send End")
+            .unwrap();
+        assert_eq!(end.id(), id);
+        assert_eq!(end.status, MuxStatus::End);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while worker.active_connections() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("dropped UDP session retained active capacity");
+        worker.close();
+        worker.wait_closed().await;
+    });
+}
+
+#[test]
+fn reverse_control_write_failure_releases_session_capacity() {
+    block_on(async {
+        let (client_side, mut parent_side) = tokio::io::duplex(8192);
+        let worker = MuxClientWorker::spawn(client_side, 8, 8).unwrap();
+        let session = worker
+            .open_udp_session(&VlessDestination::Domain("reverse".into(), 0), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            read_mux_frame(&mut parent_side).await.unwrap().status,
+            MuxStatus::New
+        );
+
+        worker.close();
+        worker.wait_closed().await;
+        let error = session
+            .send_packet(&[0x9a, 0x06, 0x01, 0xab])
+            .await
+            .expect_err("closed parent rejects a control write");
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+        session.close().await;
+        assert_eq!(worker.active_connections(), 0);
+        assert_eq!(worker.total_connections(), 1);
+    });
 }
 
 /// Always drains mux frames from the parent side so client writes cannot deadlock the duplex.

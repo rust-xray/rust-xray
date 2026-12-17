@@ -22,18 +22,24 @@ frozen harness manifest. VLESS-4F overall is READY within the documented
 supported forward scope. VLESS-5A completed the Reverse source audit; Reverse
 remains partial. VLESS-5B closes dynamic Reverse account authorization
 downgrade, present-empty Reverse outbound tag normalization, and transactional
-portal parent registration. Dynamic HandlerService Reverse accounts and
-dynamic Reverse outbounds are rejected explicitly until their lifecycles are
-implemented. VLESS-5C remains the next Reverse implementation stage.
+portal parent registration. VLESS-5C closes the pinned Control codec, internal
+control session, portal drain, worker picker, and bounded bridge-pool lifecycle
+findings for the tested TCP scope. Dynamic HandlerService Reverse accounts and
+dynamic Reverse outbounds still fail closed; Reverse accounting and general
+UDP/XUDP forwarding remain open. The focused VLESS-5C loopback matrix verifies
+both official Xray roles with exact payload checks. VLESS-5 overall remains
+NOT_READY.
 This does not establish full Xray-core parity or production readiness.
 
 Supported core behavior includes:
 
 - VLESS Reverse portal: `RequestCommandRvs` (`0x04`), reverse-only inbound
-  startup users, runtime route registration after an accepted parent, and mux
-  child TCP forwarding (bridge side uses upstream Xray in live smoke). Dynamic
-  HandlerService `Account.reverse` and dynamic Reverse-tagged `AddOutbound` are
-  explicitly rejected; see the [VLESS-5B closure](docs/development/vless-5b-closure.md).
+  startup users, protobuf ACTIVE/DRAIN control over its private UDP Mux child,
+  drained-worker selection, and bounded TCP bridge pools. The control child is
+  internal lifecycle signaling and does not imply user UDP/XUDP support.
+  Dynamic HandlerService `Account.reverse` and dynamic Reverse-tagged
+  `AddOutbound` are explicitly rejected; see the
+  [VLESS-5C closure](docs/development/vless-5c-closure.md).
 - REALITY raw/TCP pre-auth and accepted TLS 1.3 paths, with X25519 and
   X25519MLKEM768 hybrid key exchange, target-group mirroring, ML-DSA-65,
   position-6 camouflage, post-handshake record detection, CCS tolerance,
@@ -196,7 +202,7 @@ connection rather than falling back to `dest`.
 1. VLESS-5A Reverse baseline and roadmap audit (READY)
 2. VLESS-5B Reverse authorization and portal registration ownership (READY for
    its scoped findings; Reverse remains partial)
-3. VLESS-5C control-channel and bridge lifecycle parity
+3. VLESS-5C control-channel and bridge lifecycle parity (closed for its scoped findings)
 4. VLESS-5D routing and Reverse accounting closure
 5. VLESS-5E Reverse transport and Encryption applicability
 6. VLESS-5F role interoperability matrix and VLESS-5G final closure

@@ -505,3 +505,23 @@ interoperability.
   and marks its local half-close fixture as non-parity evidence.
 - VLESS-4F closure records, accepted release, Cargo.lock, and canonical artifacts
   were not changed.
+
+## VLESS-5C disposition
+
+The accepted VLESS-5A findings and their baseline observations above remain
+historical. The VLESS-5C implementation and its final-release evidence are
+recorded in [VLESS-5C closure](vless-5c-closure.md) and the external artifact
+ledger. Finding dispositions for this stage:
+
+| Finding | VLESS-5C result | Evidence and scope |
+| --- | --- | --- |
+| **RVS-5A-03 — Control protobuf field-99 encoding** | **CLOSED — `LIVE_VERIFIED` cross-language codec** | Generated pinned Control schema, exact ACTIVE `9a 06 02 ab cd` and DRAIN `08 01 9a 06 02 ab cd` vectors, unknown enum handling, and independent Go↔Rust marshal/unmarshal checks. |
+| **RVS-5A-04 — ACTIVE/DRAIN control channel lifecycle** | **CLOSED — `LIVE_VERIFIED` in focused official roles** | UDP `New` at `reverse:0`, persistent Mux ID, Go data-only Keep compatibility, UDP Keep support, valid Keep session retention, DRAIN then End, and exact G01/G02 control/heartbeat evidence. |
+| **RVS-5A-10 — portal drain and bridge worker replacement** | **CLOSED — `LIVE_VERIFIED` for the tested TCP scope** | Two-pass portal picker, bounded bridge worker pool, 1,024 exact Rust↔Rust sequential children, 32 concurrent exact children, and G01/G02 official role runs with 257 sequential exact exchanges, observed DRAIN, replacement registration, and successful post-replacement transfer. |
+
+These dispositions do not close RVS-5A-05's historical half-close harness
+finding as a general smoke claim, RVS-5A-06 general UDP/XUDP Reverse support,
+RVS-5A-08 dynamic Reverse outbound management, or RVS-5A-09 Reverse
+accounting. The corrected probe behavior is included in the VLESS-5C harness;
+broader transport and role coverage remains for later scoped work. VLESS-5
+overall remains NOT_READY.

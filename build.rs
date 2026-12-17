@@ -8,6 +8,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "app/observatory/config.proto",
         "app/observatory/command/command.proto",
         "app/observatory/burst/config.proto",
+        "app/reverse/config.proto",
         "app/router/command/command.proto",
         "app/router/config.proto",
         "common/protocol/user.proto",

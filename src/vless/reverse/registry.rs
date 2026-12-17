@@ -41,7 +41,7 @@ pub struct ReverseEndpoint {
 }
 
 impl ReverseEndpoint {
-    fn new(tag: impl Into<String>, generation: u64) -> Self {
+    pub(crate) fn new(tag: impl Into<String>, generation: u64) -> Self {
         Self {
             inner: Arc::new(ReverseEndpointInner {
                 tag: tag.into(),
@@ -55,7 +55,7 @@ impl ReverseEndpoint {
         &self.inner.tag
     }
 
-    fn add_worker(
+    pub(crate) fn add_worker(
         &self,
         worker: Arc<PortalWorker>,
         max_workers: usize,
@@ -101,7 +101,7 @@ impl ReverseEndpoint {
         workers.len()
     }
 
-    async fn pick_worker(&self) -> Option<Arc<PortalWorker>> {
+    pub(crate) async fn pick_worker(&self) -> Option<Arc<PortalWorker>> {
         let mut workers = self
             .inner
             .workers
@@ -111,20 +111,31 @@ impl ReverseEndpoint {
         if workers.is_empty() {
             return None;
         }
-        let mut best_idx = None;
-        let mut best_active = u32::MAX;
-        for (idx, worker) in workers.iter().enumerate() {
-            if worker.is_full() {
-                continue;
-            }
-            let active = worker.active_connections();
-            if active < best_active {
-                best_active = active;
-                best_idx = Some(idx);
-            }
+        let mut best_idx = least_active_worker_index(&workers, false);
+        if best_idx.is_none() {
+            best_idx = least_active_worker_index(&workers, true);
         }
         best_idx.map(|idx| Arc::clone(&workers[idx]))
     }
+}
+
+fn least_active_worker_index(
+    workers: &[Arc<PortalWorker>],
+    include_draining: bool,
+) -> Option<usize> {
+    let mut best_idx = None;
+    let mut best_active = u32::MAX;
+    for (idx, worker) in workers.iter().enumerate() {
+        if worker.closed() || worker.is_full() || (!include_draining && worker.is_draining()) {
+            continue;
+        }
+        let active = worker.active_connections();
+        if active < best_active {
+            best_active = active;
+            best_idx = Some(idx);
+        }
+    }
+    best_idx
 }
 
 #[derive(Debug, Default)]
@@ -175,6 +186,8 @@ pub struct ReverseRegistry {
     config: ReverseRegistryConfig,
     state: Mutex<ReverseRegistryState>,
     #[cfg(test)]
+    successful_registrations: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
     after_mux_pause: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
     #[cfg(test)]
     before_commit_pause: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
@@ -188,6 +201,8 @@ impl ReverseRegistry {
             config,
             state: Mutex::new(ReverseRegistryState::default()),
             #[cfg(test)]
+            successful_registrations: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
             after_mux_pause: Mutex::new(None),
             #[cfg(test)]
             before_commit_pause: Mutex::new(None),
@@ -198,6 +213,12 @@ impl ReverseRegistry {
 
     pub fn config(&self) -> &ReverseRegistryConfig {
         &self.config
+    }
+
+    #[cfg(test)]
+    pub(crate) fn successful_registrations(&self) -> usize {
+        self.successful_registrations
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn reserve_registration(
@@ -519,6 +540,10 @@ impl PendingReverseRegistration {
         release_reservation(&mut state, &self.tag, self.epoch);
         self.reservation_active = false;
         self.committed = true;
+        #[cfg(test)]
+        self.registry
+            .successful_registrations
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         debug!(reverse_tag = %self.tag, generation = endpoint.inner.generation, "reverse parent registered");
         Ok(ReverseRegistration {
             endpoint,

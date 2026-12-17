@@ -1,6 +1,6 @@
 //! Portal worker lifecycle over one mux client parent.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,7 +10,10 @@ use crate::mux::{
     MuxClientWorker, DEFAULT_MUX_CLIENT_MAX_CONCURRENCY, DEFAULT_MUX_CLIENT_MAX_CONNECTIONS,
 };
 use crate::vless::protocol::VlessDestination;
-use crate::vless::reverse::control::{encode_reverse_control_active, REVERSE_INTERNAL_DOMAIN};
+use crate::vless::reverse::control::{
+    encode_reverse_control_active, encode_reverse_control_drain, ControlState,
+    CONTROL_ACTIVE_VALUE, CONTROL_DRAIN_VALUE, REVERSE_INTERNAL_DOMAIN,
+};
 
 pub const REVERSE_MARKER_DOMAIN: &str = "v1.rvs.cool";
 
@@ -20,7 +23,7 @@ const DRAIN_TOTAL_CONNECTIONS: u32 = 256;
 #[derive(Debug)]
 pub struct PortalWorker {
     client: Arc<MuxClientWorker>,
-    draining: Arc<AtomicBool>,
+    control_state: Arc<AtomicI32>,
     heartbeat_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
@@ -28,7 +31,7 @@ impl PortalWorker {
     pub async fn spawn(client: Arc<MuxClientWorker>) -> std::io::Result<Arc<Self>> {
         let worker = Arc::new(Self {
             client: Arc::clone(&client),
-            draining: Arc::new(AtomicBool::new(false)),
+            control_state: Arc::new(AtomicI32::new(CONTROL_ACTIVE_VALUE)),
             heartbeat_task: std::sync::Mutex::new(None),
         });
         worker.start_control_channel().await?;
@@ -37,13 +40,16 @@ impl PortalWorker {
 
     async fn start_control_channel(self: &Arc<Self>) -> std::io::Result<()> {
         let destination = VlessDestination::Domain(REVERSE_INTERNAL_DOMAIN.to_string(), 0);
-        let mut control_stream = self.client.open_tcp(&destination, &[]).await?;
+        // Xray opens this reserved child as UDP. The first ACTIVE control
+        // message is the immediate Keep after the empty New frame.
+        let control_session = self.client.open_udp_session(&destination, None).await?;
+        debug!("Reverse portal opened internal UDP control session");
         let client = Arc::clone(&self.client);
-        let draining = Arc::clone(&self.draining);
+        let control_state = Arc::clone(&self.control_state);
         let task = tokio::spawn(async move {
+            let mut control_session = Some(control_session);
             let mut counter = 0u32;
             let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
-            heartbeat.tick().await;
             loop {
                 tokio::select! {
                     _ = client.wait_closed() => break,
@@ -52,20 +58,51 @@ impl PortalWorker {
                             break;
                         }
                         if client.total_connections() > DRAIN_TOTAL_CONNECTIONS {
-                            draining.store(true, Ordering::Release);
+                            if control_state.compare_exchange(
+                                CONTROL_ACTIVE_VALUE,
+                                CONTROL_DRAIN_VALUE,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            ).is_ok() {
+                                debug!("Reverse portal sent terminal DRAIN control message");
+                                if control_session
+                                    .as_ref()
+                                    .expect("Reverse control session is owned until close")
+                                    .send_packet(&encode_reverse_control_drain())
+                                    .await
+                                    .is_err()
+                                {
+                                    debug!("reverse DRAIN control write failed");
+                                }
+                                if let Some(session) = control_session.take() {
+                                    session.close().await;
+                                }
+                            }
+                            break;
                         }
-                        counter = counter.wrapping_add(1);
-                        if draining.load(Ordering::Acquire) || counter % 5 == 1 {
+                        counter = (counter + 1) % 5;
+                        if counter == 1 && control_state.load(Ordering::Acquire) == CONTROL_ACTIVE_VALUE {
                             let payload = encode_reverse_control_active();
-                            if tokio::io::AsyncWriteExt::write_all(&mut control_stream, &payload)
+                            debug!("Reverse portal sent ACTIVE control heartbeat");
+                            if control_session
+                                .as_ref()
+                                .expect("Reverse control session is owned until close")
+                                .send_packet(&payload)
                                 .await
                                 .is_err()
                             {
+                                control_state.store(CONTROL_DRAIN_VALUE, Ordering::Release);
+                                if let Some(session) = control_session.take() {
+                                    session.close().await;
+                                }
                                 break;
                             }
                         }
                     }
                 }
+            }
+            if let Some(session) = control_session.take() {
+                session.close().await;
             }
         });
         *self
@@ -106,11 +143,29 @@ impl PortalWorker {
     }
 
     pub fn is_full(&self) -> bool {
-        self.client.is_full() || self.draining.load(Ordering::Acquire)
+        self.client.is_full()
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.control_state.load(Ordering::Acquire) == CONTROL_DRAIN_VALUE
+    }
+
+    pub fn control_state(&self) -> ControlState {
+        match self.control_state.load(Ordering::Acquire) {
+            CONTROL_ACTIVE_VALUE => ControlState::Active,
+            CONTROL_DRAIN_VALUE => ControlState::Drain,
+            value => ControlState::Unknown(value),
+        }
     }
 
     pub fn active_connections(&self) -> u32 {
         self.client.active_connections()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_draining_for_test(&self) {
+        self.control_state
+            .store(CONTROL_DRAIN_VALUE, Ordering::Release);
     }
 }
 
@@ -131,3 +186,7 @@ pub fn mux_client_limits() -> (u32, u32) {
         DEFAULT_MUX_CLIENT_MAX_CONNECTIONS,
     )
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/vless/reverse_portal.rs"]
+mod tests;

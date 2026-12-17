@@ -492,8 +492,7 @@ async fn start_xray_api_server_skipped_without_api_block() {
 
 #[tokio::test]
 async fn start_xray_api_server_spawned_with_api_block() {
-    let saved_transport = std::env::var("RUST_XRAY_API_TRANSPORT").ok();
-    std::env::set_var("RUST_XRAY_API_TRANSPORT", "plaintext");
+    let _env = crate::env_lock::EnvVarGuard::set("RUST_XRAY_API_TRANSPORT", "plaintext").await;
     let api_port = pick_free_port();
     let config_json = format!(
         r#"{{
@@ -522,10 +521,6 @@ async fn start_xray_api_server_spawned_with_api_block() {
 
     handle.abort();
     let _ = handle.await;
-    match saved_transport {
-        Some(value) => std::env::set_var("RUST_XRAY_API_TRANSPORT", value),
-        None => std::env::remove_var("RUST_XRAY_API_TRANSPORT"),
-    }
 }
 
 #[tokio::test]

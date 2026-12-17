@@ -33,14 +33,20 @@ def build_vless_tcp_request(
 
 def read_vless_response_header(sock: socket.socket, timeout: float = 5.0) -> None:
     sock.settimeout(timeout)
-    header = sock.recv(2)
-    if len(header) != 2:
-        raise RuntimeError(f"truncated VLESS response header: {header!r}")
+    header = recv_exact(sock, 2)
     _version, addons_len = header
     if addons_len:
-        addons = sock.recv(addons_len)
-        if len(addons) != addons_len:
-            raise RuntimeError("truncated VLESS response addons")
+        recv_exact(sock, addons_len)
+
+
+def recv_exact(sock: socket.socket, length: int) -> bytes:
+    chunks = bytearray()
+    while len(chunks) < length:
+        part = sock.recv(length - len(chunks))
+        if not part:
+            raise RuntimeError(f"connection closed after {len(chunks)} of {length} bytes")
+        chunks.extend(part)
+    return bytes(chunks)
 
 
 def main() -> int:
@@ -61,7 +67,7 @@ def main() -> int:
         sock.sendall(build_vless_tcp_request(user_id, dest_host, dest_port, payload))
         read_vless_response_header(sock)
         sock.settimeout(10.0)
-        response = sock.recv(4096)
+        response = recv_exact(sock, len(payload))
     finally:
         sock.close()
 

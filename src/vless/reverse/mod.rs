@@ -8,8 +8,15 @@ mod control;
 mod portal;
 mod registry;
 
-pub use bridge::{run_reverse_bridge_parent, spawn_reverse_bridge, BRIDGE_RECONNECT_DELAY};
-pub use control::{encode_reverse_control_active, REVERSE_INTERNAL_DOMAIN};
+pub use bridge::{
+    run_reverse_bridge_parent, spawn_reverse_bridge, ReverseBridgeSupervisor,
+    BRIDGE_RECONNECT_DELAY, MAX_REVERSE_BRIDGE_WORKERS,
+};
+pub use control::{
+    decode_reverse_control, encode_reverse_control, encode_reverse_control_active,
+    encode_reverse_control_drain, ControlState, ReverseBridgeMetrics, ReverseControl,
+    REVERSE_INTERNAL_DOMAIN,
+};
 pub use portal::{PortalWorker, REVERSE_MARKER_DOMAIN};
 pub use registry::{
     ReverseEndpoint, ReverseRegistration, ReverseRegistry, ReverseRegistryConfig,

@@ -74,8 +74,27 @@ impl MuxTcpSubstreams {
         self.streams.len()
     }
 
-    #[cfg(test)]
-    pub fn contains(&self, mux_id: u16) -> bool {
+    pub async fn shutdown(&mut self) {
+        let entries = self
+            .streams
+            .drain()
+            .map(|(_, entry)| (entry.reader_task, entry.idle_task))
+            .collect::<Vec<_>>();
+        for (reader_task, idle_task) in &entries {
+            reader_task.abort();
+            if let Some(idle_task) = idle_task {
+                idle_task.abort();
+            }
+        }
+        for (reader_task, idle_task) in entries {
+            let _ = reader_task.await;
+            if let Some(idle_task) = idle_task {
+                let _ = idle_task.await;
+            }
+        }
+    }
+
+    pub(crate) fn contains(&self, mux_id: u16) -> bool {
         self.streams.contains_key(&mux_id)
     }
 

@@ -50,6 +50,9 @@ pub mod transport {
 }
 
 pub mod app {
+    pub mod reverse {
+        tonic::include_proto!("xray.app.reverse");
+    }
     pub mod log {
         pub mod command {
             tonic::include_proto!("xray.app.log.command");

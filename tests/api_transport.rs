@@ -1,5 +1,6 @@
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use rcgen::{
@@ -16,6 +17,42 @@ use rust_xray::stats::StatsRegistry;
 use tempfile::tempdir;
 use tokio::net::TcpListener;
 use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
+
+static API_ENV_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+struct ApiEnvGuard {
+    _lock: MutexGuard<'static, ()>,
+    previous: Vec<(&'static str, Option<String>)>,
+}
+
+impl ApiEnvGuard {
+    fn set(pairs: &[(&'static str, Option<&str>)]) -> Self {
+        let lock = API_ENV_TEST_LOCK.lock().expect("API env lock");
+        let mut previous = Vec::with_capacity(pairs.len());
+        for (key, value) in pairs {
+            previous.push((*key, std::env::var(key).ok()));
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+        Self {
+            _lock: lock,
+            previous,
+        }
+    }
+}
+
+impl Drop for ApiEnvGuard {
+    fn drop(&mut self) {
+        for (key, value) in &self.previous {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+}
 
 struct RemnaTestCerts {
     ca_pem: Vec<u8>,
@@ -217,6 +254,13 @@ async fn mtls_rejects_client_without_cert() {
 
 #[test]
 fn remnawave_auto_mtls_loads_tls_material_from_config() {
+    let _env = ApiEnvGuard::set(&[
+        ("RUST_XRAY_API_TRANSPORT", None),
+        ("RUST_XRAY_API_TLS", None),
+        ("RUST_XRAY_API_TLS_CA", None),
+        ("RUST_XRAY_API_TLS_CERT", None),
+        ("RUST_XRAY_API_TLS_KEY", None),
+    ]);
     let certs = generate_remnawave_test_certs();
     let config: XrayConfig =
         serde_json::from_str(&remnawave_mtls_config_json(&certs)).expect("parse config");
@@ -240,6 +284,13 @@ fn remnawave_auto_mtls_loads_tls_material_from_config() {
 
 #[test]
 fn file_config_defaults_to_plaintext_transport() {
+    let _env = ApiEnvGuard::set(&[
+        ("RUST_XRAY_API_TRANSPORT", None),
+        ("RUST_XRAY_API_TLS", None),
+        ("RUST_XRAY_API_TLS_CA", None),
+        ("RUST_XRAY_API_TLS_CERT", None),
+        ("RUST_XRAY_API_TLS_KEY", None),
+    ]);
     let selection = resolve_api_transport_mode(ApiTransportContext {
         config_source: "/etc/xray/config.json",
         api_listen: Some("127.0.0.1:10085"),
@@ -258,9 +309,13 @@ fn tls_env_invalid_pem_errors() {
     std::fs::write(&cert_path, b"not a cert").expect("write cert");
     std::fs::write(&key_path, b"not a key").expect("write key");
 
-    std::env::set_var("RUST_XRAY_API_TRANSPORT", "tls");
-    std::env::set_var("RUST_XRAY_API_TLS_CERT", cert_path.to_str().unwrap());
-    std::env::set_var("RUST_XRAY_API_TLS_KEY", key_path.to_str().unwrap());
+    let _env = ApiEnvGuard::set(&[
+        ("RUST_XRAY_API_TRANSPORT", Some("tls")),
+        ("RUST_XRAY_API_TLS", None),
+        ("RUST_XRAY_API_TLS_CA", None),
+        ("RUST_XRAY_API_TLS_CERT", Some(cert_path.to_str().unwrap())),
+        ("RUST_XRAY_API_TLS_KEY", Some(key_path.to_str().unwrap())),
+    ]);
 
     let err = resolve_api_transport_mode(ApiTransportContext {
         config_source: "/etc/xray/config.json",
@@ -268,10 +323,6 @@ fn tls_env_invalid_pem_errors() {
         xray: None,
     })
     .unwrap_err();
-
-    std::env::remove_var("RUST_XRAY_API_TRANSPORT");
-    std::env::remove_var("RUST_XRAY_API_TLS_CERT");
-    std::env::remove_var("RUST_XRAY_API_TLS_KEY");
 
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
 }

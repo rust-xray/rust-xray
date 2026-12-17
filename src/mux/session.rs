@@ -1,14 +1,17 @@
+use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
 use tokio::io::{AsyncRead, AsyncWrite};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::dns::DnsEngine;
 use crate::mux::encoder::{encode_mux_end, encode_mux_end_with_error};
-use crate::mux::frame::{is_xudp_global_id, MuxCommand, MuxFrame, MuxSessionTrace, MuxStatus};
+use crate::mux::frame::{
+    is_xudp_global_id, MuxCommand, MuxFrame, MuxNetwork, MuxSessionTrace, MuxStatus,
+};
 use crate::mux::packet_udp::MuxUdpSessionManager;
 use crate::mux::parser::MuxFrameReader;
 use crate::mux::route_env::MuxRouteEnv;
@@ -19,8 +22,11 @@ use crate::mux::state::{
 use crate::mux::tcp::{handle_mux_tcp_command, MuxTcpSubstreams, TcpDownlinkEvent};
 use crate::mux::udp_dns;
 use crate::mux::xudp::{XudpManager, XudpMuxSessions, XudpParentAttachment};
+use crate::vless::reverse::{ReverseBridgeMetrics, REVERSE_INTERNAL_DOMAIN};
 
 const MUX_PARENT_IDLE_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+const REVERSE_CONTROL_LIVENESS_CHECK_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(1);
 static NEXT_MUX_PARENT_ID: AtomicU64 = AtomicU64::new(1);
 
 pub async fn handle_mux_cool_inbound<S>(stream: &mut S) -> std::io::Result<()>
@@ -60,6 +66,28 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     handle_mux_cool_inbound_with_dns_and_trace(stream, dns, trace, route_env).await
+}
+
+/// Reverse-bridge Mux entry point. The reserved UDP `reverse:0` destination is
+/// intercepted only for this execution path; ordinary Mux traffic routes it.
+pub(crate) async fn handle_reverse_mux_cool_inbound_with_env<S>(
+    stream: &mut S,
+    dns: Arc<DnsEngine>,
+    route_env: MuxRouteEnv,
+    metrics: Arc<ReverseBridgeMetrics>,
+) -> std::io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    handle_mux_cool_inbound_with_dns_trace_idle_and_reverse_control(
+        stream,
+        dns,
+        None,
+        Some(route_env),
+        MUX_PARENT_IDLE_CHECK_INTERVAL,
+        Some(metrics),
+    )
+    .await
 }
 
 pub async fn handle_mux_cool_inbound_with_dns_and_trace<S>(
@@ -119,11 +147,33 @@ where
 }
 
 async fn handle_mux_cool_inbound_with_dns_trace_and_idle_interval<S>(
+    stream: &mut S,
+    dns: Arc<DnsEngine>,
+    trace: Option<MuxSessionTrace>,
+    route_env: Option<MuxRouteEnv>,
+    idle_interval: std::time::Duration,
+) -> std::io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    handle_mux_cool_inbound_with_dns_trace_idle_and_reverse_control(
+        stream,
+        dns,
+        trace,
+        route_env,
+        idle_interval,
+        None,
+    )
+    .await
+}
+
+async fn handle_mux_cool_inbound_with_dns_trace_idle_and_reverse_control<S>(
     mut stream: &mut S,
     dns: Arc<DnsEngine>,
     trace: Option<MuxSessionTrace>,
     route_env: Option<MuxRouteEnv>,
     idle_interval: std::time::Duration,
+    reverse_control: Option<Arc<ReverseBridgeMetrics>>,
 ) -> std::io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -151,20 +201,48 @@ where
     let mut idle_check =
         tokio::time::interval_at(tokio::time::Instant::now() + idle_interval, idle_interval);
     idle_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut reverse_liveness_check = tokio::time::interval_at(
+        tokio::time::Instant::now() + REVERSE_CONTROL_LIVENESS_CHECK_INTERVAL,
+        REVERSE_CONTROL_LIVENESS_CHECK_INTERVAL,
+    );
+    reverse_liveness_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut idle_snapshot = MuxParentIdleSnapshot::default();
     let mut session_add_count = 0u64;
+    let mut reverse_control_sessions = HashSet::new();
+    let _reverse_metrics_guard = reverse_control.clone().map(ReverseMetricsCleanup);
+    let mut reverse_shutdown = reverse_control
+        .as_ref()
+        .map(|metrics| metrics.shutdown_receiver());
 
     let relay_result = async {
         loop {
             tokio::select! {
+                _ = wait_for_reverse_shutdown(&mut reverse_shutdown), if reverse_shutdown.is_some() => {
+                    debug!(mux_parent_id, "Reverse bridge parent shutdown requested");
+                    break;
+                }
+                _ = reverse_liveness_check.tick(), if reverse_control.is_some() => {
+                    if reverse_control
+                        .as_ref()
+                        .is_some_and(|metrics| metrics.control_expired(Instant::now()))
+                    {
+                        warn!(mux_parent_id, "Reverse bridge control channel expired");
+                        break;
+                    }
+                }
                 _ = idle_check.tick() => {
                     let active_sessions = active_mux_session_count(
                         active_tcp.len(),
                         &packet_sessions,
                         &xudp_sessions,
                     )
-                    .await;
-                    if idle_snapshot.should_close(active_sessions, session_add_count) {
+                    .await + reverse_control_sessions.len();
+                    let control_keeps_parent = reverse_control.as_ref().is_some_and(|metrics| {
+                        metrics.control_opened() && !metrics.control_expired(Instant::now())
+                    });
+                    if !control_keeps_parent
+                        && idle_snapshot.should_close(active_sessions, session_add_count)
+                    {
                         info!(
                             mux_parent_id,
                             conn_id = trace.map(|trace| trace.conn_id),
@@ -197,19 +275,48 @@ where
                                     trace.map(|trace| trace.conn_started.elapsed().as_millis()),
                                 "first/next mux frame received"
                             );
-                            let actions = handle_client_frame(
-                                &mut active_tcp,
-                                frame,
-                                MuxFrameContext {
-                                    dns: &dns,
-                                    trace,
-                                    udp_tx: &udp_tx,
-                                    route_env: route_env.as_ref(),
-                                    xudp_sessions: &xudp_sessions,
-                                    packet_sessions: &packet_sessions,
-                                },
-                            )
-                            .await?;
+                            let actions = if let Some(metrics) = reverse_control.as_ref() {
+                                if let Some(actions) = handle_reverse_control_frame(
+                                    &frame,
+                                    &mut reverse_control_sessions,
+                                    metrics,
+                                    active_tcp.contains(frame.mux_id),
+                                    &packet_sessions,
+                                    &xudp_sessions,
+                                )
+                                .await?
+                                {
+                                    actions
+                                } else {
+                                    handle_client_frame(
+                                        &mut active_tcp,
+                                        frame,
+                                        MuxFrameContext {
+                                            dns: &dns,
+                                            trace,
+                                            udp_tx: &udp_tx,
+                                            route_env: route_env.as_ref(),
+                                            xudp_sessions: &xudp_sessions,
+                                            packet_sessions: &packet_sessions,
+                                        },
+                                    )
+                                    .await?
+                                }
+                            } else {
+                                handle_client_frame(
+                                    &mut active_tcp,
+                                    frame,
+                                    MuxFrameContext {
+                                        dns: &dns,
+                                        trace,
+                                        udp_tx: &udp_tx,
+                                        route_env: route_env.as_ref(),
+                                        xudp_sessions: &xudp_sessions,
+                                        packet_sessions: &packet_sessions,
+                                    },
+                                )
+                                .await?
+                            };
                             write_mux_actions(&mut stream, &actions).await?;
                             if is_new_session {
                                 session_add_count = session_add_count.wrapping_add(1);
@@ -290,12 +397,26 @@ where
                     }
                 }
             }
+            if let Some(metrics) = reverse_control.as_ref() {
+                let active_sessions = active_mux_session_count(
+                    active_tcp.len(),
+                    &packet_sessions,
+                    &xudp_sessions,
+                )
+                .await
+                    + reverse_control_sessions.len();
+                metrics.set_active_connections(active_sessions);
+            }
         }
         Ok(())
     }
     .await;
 
+    active_tcp.shutdown().await;
     packet_sessions.shutdown_all().await;
+    if let Some(metrics) = reverse_control.as_ref() {
+        metrics.set_active_connections(0);
+    }
     if let Some(route_env) = route_env.as_ref() {
         for (mux_id, attachment) in xudp_sessions.entries().await {
             route_env
@@ -347,6 +468,141 @@ async fn active_mux_session_count(
     tcp_sessions + packet_sessions + xudp_sessions
 }
 
+async fn handle_reverse_control_frame(
+    frame: &MuxFrame,
+    control_sessions: &mut HashSet<u16>,
+    metrics: &ReverseBridgeMetrics,
+    active_tcp_collision: bool,
+    packet_sessions: &MuxUdpSessionManager,
+    xudp_sessions: &XudpMuxSessions,
+) -> std::io::Result<Option<MuxFrameActions>> {
+    let id = frame.mux_id;
+    let reserved_new = frame.status == MuxStatus::New
+        && matches!(
+            &frame.command,
+            MuxCommand::Udp { destination, .. }
+                if destination.network == MuxNetwork::Udp
+                    && destination.destination
+                        == crate::vless::protocol::VlessDestination::Domain(
+                            REVERSE_INTERNAL_DOMAIN.to_string(), 0
+                        )
+        );
+
+    if control_sessions.contains(&id) && frame.status == MuxStatus::New {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            format!("duplicate Mux session ID for Reverse control: {id}"),
+        ));
+    }
+
+    if reserved_new {
+        let collides = active_tcp_collision
+            || packet_sessions.contains_session(id).await
+            || xudp_sessions.global_id(id).await.is_some();
+        if collides {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidData,
+                format!("Reverse control Mux ID collides with an ordinary child: {id}"),
+            ));
+        }
+        // One control session per Reverse parent bounds internal session state.
+        // A second distinct reserved New is rejected without disturbing the
+        // already registered control or ordinary children.
+        if !control_sessions.is_empty() {
+            return Ok(Some(mux_actions(vec![encode_mux_end(id)])));
+        }
+        let MuxCommand::Udp { packet, .. } = &frame.command else {
+            unreachable!("reserved Reverse control New was checked as UDP")
+        };
+        if frame.option.has_data && metrics.accept_payload(packet).is_err() {
+            metrics.mark_control_error();
+            metrics.request_shutdown();
+            return Ok(Some(mux_actions(vec![encode_mux_end(id)])));
+        }
+        control_sessions.insert(id);
+        metrics.mark_control_open();
+        return Ok(Some(mux_actions(Vec::new())));
+    }
+
+    if !control_sessions.contains(&id) {
+        return Ok(None);
+    }
+
+    match frame.status {
+        MuxStatus::Keep => {
+            // Upstream Xray opens this control session as UDP, but its
+            // protobuf writer emits subsequent Keep frames as data-only
+            // frames. The UDP network type is present on New; Keep carries
+            // neither a destination nor a network marker unless the buffer
+            // itself has UDP metadata. Accept both encodings and keep each
+            // frame's payload as one control message.
+            let payload = match &frame.command {
+                MuxCommand::Data { payload } => payload.as_ref(),
+                MuxCommand::Udp {
+                    destination,
+                    packet,
+                    ..
+                } if destination.network == MuxNetwork::Udp
+                    && destination.destination
+                        == crate::vless::protocol::VlessDestination::Domain(
+                            REVERSE_INTERNAL_DOMAIN.to_string(),
+                            0,
+                        ) =>
+                {
+                    packet.as_ref()
+                }
+                MuxCommand::Udp { .. } => {
+                    return Err(std::io::Error::new(
+                        ErrorKind::InvalidData,
+                        "Reverse control Keep destination changed",
+                    ));
+                }
+                _ => {
+                    return Err(std::io::Error::new(
+                        ErrorKind::InvalidData,
+                        "Reverse control Keep must carry a UDP packet or data payload",
+                    ));
+                }
+            };
+            if frame.option.has_data && metrics.accept_payload(payload).is_err() {
+                control_sessions.remove(&id);
+                metrics.mark_control_error();
+                metrics.request_shutdown();
+                return Ok(Some(mux_actions(vec![encode_mux_end(id)])));
+            }
+            Ok(Some(mux_actions(Vec::new())))
+        }
+        MuxStatus::End => {
+            control_sessions.remove(&id);
+            metrics.mark_control_end();
+            Ok(Some(mux_actions(Vec::new())))
+        }
+        _ => Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            format!("unexpected Mux status for Reverse control session {id}"),
+        )),
+    }
+}
+
+struct ReverseMetricsCleanup(Arc<ReverseBridgeMetrics>);
+
+impl Drop for ReverseMetricsCleanup {
+    fn drop(&mut self) {
+        self.0.set_active_connections(0);
+    }
+}
+
+async fn wait_for_reverse_shutdown(receiver: &mut Option<tokio::sync::watch::Receiver<bool>>) {
+    if let Some(receiver) = receiver.as_mut() {
+        loop {
+            if *receiver.borrow() || receiver.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
 #[cfg(test)]
 #[path = "../../tests/unit/mux/session.rs"]
 mod tests;
@@ -388,23 +644,6 @@ async fn handle_client_frame(
     } = context;
     let id = frame.mux_id;
     let has_data = frame.option.has_data;
-
-    // Reverse control channel: the portal opens a TCP child to the reserved
-    // internal domain instead of a routed destination. Consume it here (and
-    // drop its Keep payloads via the unknown-substream path below) instead of
-    // trying to dial it.
-    if frame.status == MuxStatus::New {
-        if let MuxCommand::Tcp { destination, .. } = &frame.command {
-            if let crate::vless::protocol::VlessDestination::Domain(domain, _) =
-                &destination.destination
-            {
-                if domain == crate::vless::reverse::REVERSE_INTERNAL_DOMAIN {
-                    debug!(mux_id = id, "reverse control child accepted (not routed)");
-                    return Ok(mux_actions(Vec::new()));
-                }
-            }
-        }
-    }
 
     if frame.status == MuxStatus::Keep {
         if let MuxCommand::Data { payload } = frame.command {

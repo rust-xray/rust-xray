@@ -3,10 +3,13 @@ use std::sync::Arc;
 use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Barrier;
 
+use super::ReverseEndpoint;
+use crate::mux::MuxClientWorker;
 use crate::runtime::RuntimeOutboundManager;
 use crate::vless::protocol::VlessDestination;
 use crate::vless::reverse::{
-    dispatch_reverse_tcp, ReverseRegistry, ReverseRegistryConfig, MAX_REVERSE_WORKERS_PER_TAG,
+    dispatch_reverse_tcp, PortalWorker, ReverseRegistry, ReverseRegistryConfig,
+    MAX_REVERSE_WORKERS_PER_TAG,
 };
 
 fn block_on<F: std::future::Future>(future: F) -> F::Output {
@@ -55,6 +58,42 @@ async fn peer_bytes_until_eof(mut peer: tokio::io::DuplexStream) -> Vec<u8> {
     .expect("parent peer EOF deadline")
     .expect("read parent peer to EOF");
     bytes
+}
+
+async fn make_portal_worker(
+    max_concurrency: u32,
+    max_connections: u32,
+) -> (
+    Arc<PortalWorker>,
+    Arc<MuxClientWorker>,
+    tokio::io::DuplexStream,
+) {
+    let (parent, peer) = duplex(128 * 1024);
+    let client = MuxClientWorker::spawn(parent, max_concurrency, max_connections).unwrap();
+    let worker = PortalWorker::spawn(Arc::clone(&client)).await.unwrap();
+    (worker, client, peer)
+}
+
+async fn close_portal_worker(worker: &PortalWorker, client: &MuxClientWorker) {
+    client.close();
+    client.wait_closed().await;
+    worker.wait_control_closed().await;
+}
+
+async fn hold_tcp_children(
+    client: &Arc<MuxClientWorker>,
+    count: usize,
+) -> Vec<crate::mux::MuxClientStream> {
+    let mut children = Vec::new();
+    for _ in 0..count {
+        children.push(
+            client
+                .open_tcp(&VlessDestination::Ip("127.0.0.1".parse().unwrap(), 80), &[])
+                .await
+                .unwrap(),
+        );
+    }
+    children
 }
 
 #[test]
@@ -673,6 +712,118 @@ fn reverse_worker_picker_skips_closed_and_full_workers() {
         drop(child);
         drop(reg_live);
         bridge_task.abort();
+    });
+}
+
+#[test]
+fn reverse_picker_two_pass_selection_prefers_available_active_and_least_active() {
+    block_on(async {
+        let endpoint = ReverseEndpoint::new("pick", 1);
+        let (more_active, more_active_client, _peer_a) = make_portal_worker(8, 32).await;
+        let (less_active, less_active_client, _peer_b) = make_portal_worker(8, 32).await;
+        let _held = hold_tcp_children(&more_active_client, 1).await;
+        endpoint.add_worker(Arc::clone(&more_active), 8).unwrap();
+        endpoint.add_worker(Arc::clone(&less_active), 8).unwrap();
+        assert!(Arc::ptr_eq(
+            &endpoint.pick_worker().await.unwrap(),
+            &less_active
+        ));
+
+        less_active.mark_draining_for_test();
+        assert!(Arc::ptr_eq(
+            &endpoint.pick_worker().await.unwrap(),
+            &more_active
+        ));
+        more_active.mark_draining_for_test();
+        assert!(Arc::ptr_eq(
+            &endpoint.pick_worker().await.unwrap(),
+            &less_active
+        ));
+        close_portal_worker(&more_active, &more_active_client).await;
+        close_portal_worker(&less_active, &less_active_client).await;
+    });
+}
+
+#[test]
+fn reverse_picker_uses_nonfull_draining_worker_when_active_workers_are_full() {
+    block_on(async {
+        let endpoint = ReverseEndpoint::new("pick-full", 1);
+        let (active, active_client, _active_peer) = make_portal_worker(2, 8).await;
+        let (draining, draining_client, _draining_peer) = make_portal_worker(4, 8).await;
+        let _held = hold_tcp_children(&active_client, 1).await;
+        assert!(active.is_full());
+        draining.mark_draining_for_test();
+        endpoint.add_worker(Arc::clone(&active), 8).unwrap();
+        endpoint.add_worker(Arc::clone(&draining), 8).unwrap();
+        assert!(Arc::ptr_eq(
+            &endpoint.pick_worker().await.unwrap(),
+            &draining
+        ));
+        close_portal_worker(&active, &active_client).await;
+        close_portal_worker(&draining, &draining_client).await;
+    });
+}
+
+#[test]
+fn reverse_picker_excludes_closed_and_all_full_workers() {
+    block_on(async {
+        let endpoint = ReverseEndpoint::new("pick-closed", 1);
+        let (closed, closed_client, closed_peer) = make_portal_worker(2, 8).await;
+        let (full, full_client, _full_peer) = make_portal_worker(2, 8).await;
+        let _held_full = hold_tcp_children(&full_client, 1).await;
+        endpoint.add_worker(Arc::clone(&closed), 8).unwrap();
+        endpoint.add_worker(Arc::clone(&full), 8).unwrap();
+        drop(closed_peer);
+        closed_client.wait_closed().await;
+        assert!(endpoint.pick_worker().await.is_none());
+        close_portal_worker(&closed, &closed_client).await;
+        close_portal_worker(&full, &full_client).await;
+    });
+}
+
+#[test]
+fn reverse_picker_lifetime_capacity_makes_worker_unavailable() {
+    block_on(async {
+        let endpoint = ReverseEndpoint::new("pick-capacity", 1);
+        let (worker, client, _peer) = make_portal_worker(8, 2).await;
+        let _one_lifetime_child = hold_tcp_children(&client, 1).await;
+        assert!(
+            worker.is_full(),
+            "control plus one app child reaches lifetime cap"
+        );
+        endpoint.add_worker(Arc::clone(&worker), 8).unwrap();
+        assert!(endpoint.pick_worker().await.is_none());
+        close_portal_worker(&worker, &client).await;
+    });
+}
+
+#[test]
+fn reverse_picker_concurrent_selection_and_parent_close_is_bounded() {
+    block_on(async {
+        let endpoint = Arc::new(ReverseEndpoint::new("pick-race", 1));
+        let (worker, client, peer) = make_portal_worker(8, 64).await;
+        endpoint.add_worker(Arc::clone(&worker), 8).unwrap();
+        let barrier = Arc::new(Barrier::new(17));
+        let mut selections = Vec::new();
+        for _ in 0..16 {
+            let endpoint = Arc::clone(&endpoint);
+            let barrier = Arc::clone(&barrier);
+            selections.push(tokio::spawn(async move {
+                barrier.wait().await;
+                endpoint.pick_worker().await
+            }));
+        }
+        barrier.wait().await;
+        drop(peer);
+        client.close();
+        for selection in selections {
+            if let Some(selected) = selection.await.unwrap() {
+                assert!(selected.closed() || selected.is_full() || !selected.is_draining());
+            }
+        }
+        client.wait_closed().await;
+        worker.wait_control_closed().await;
+        assert!(endpoint.pick_worker().await.is_none());
     });
 }
 

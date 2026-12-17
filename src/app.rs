@@ -1207,35 +1207,6 @@ async fn run_server(opts: RunOptions) -> std::io::Result<()> {
             })?;
     }
 
-    // Reverse-tagged VLESS outbounds run bridge supervisors: one parent
-    // registration per outbound, reconnecting on parent loss.
-    for outbound in &xray.outbounds {
-        if crate::runtime::outbound_protocol_from_object(outbound)
-            .map(|protocol| protocol == crate::runtime::OutboundProtocol::Vless)
-            .unwrap_or(false)
-        {
-            match crate::runtime::vless_outbound_dial_from_startup_object(outbound) {
-                Ok(dial) if dial.reverse_tag.is_some() => {
-                    let tag = outbound
-                        .tag
-                        .clone()
-                        .filter(|value| !value.is_empty())
-                        .unwrap_or_else(|| "vless-out".to_string());
-                    crate::vless::reverse::spawn_reverse_bridge(
-                        tag,
-                        dial,
-                        Arc::clone(&handler_runtime.router),
-                        crate::outbound::OutboundConnectRuntime::shared(),
-                    );
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    warn!("skipping reverse bridge spawn: {err}");
-                }
-            }
-        }
-    }
-
     if handler_runtime.outbound.registered_outbound_count() == 0 {
         warn!(
             "routing active with zero registered outbounds; routed traffic will fail until an outbound is added"
@@ -1326,6 +1297,45 @@ async fn run_server(opts: RunOptions) -> std::io::Result<()> {
         );
     }
 
+    // Reverse-tagged VLESS outbounds run owned bridge supervisors. Retain the
+    // handles so shutdown can cancel and join each bounded parent pool.
+    let mut reverse_bridge_supervisors: Vec<crate::vless::reverse::ReverseBridgeSupervisor> =
+        Vec::new();
+    for outbound in &xray.outbounds {
+        if crate::runtime::outbound_protocol_from_object(outbound)
+            .map(|protocol| protocol == crate::runtime::OutboundProtocol::Vless)
+            .unwrap_or(false)
+        {
+            match crate::runtime::vless_outbound_dial_from_startup_object(outbound) {
+                Ok(dial) if dial.reverse_tag.is_some() => {
+                    let tag = outbound
+                        .tag
+                        .clone()
+                        .filter(|value| !value.is_empty())
+                        .unwrap_or_else(|| "vless-out".to_string());
+                    let mut supervisor = crate::vless::reverse::spawn_reverse_bridge(
+                        tag,
+                        dial,
+                        Arc::clone(&handler_runtime.router),
+                        crate::outbound::OutboundConnectRuntime::shared(),
+                    );
+                    if let Err(err) = supervisor.wait_ready().await {
+                        supervisor.shutdown().await;
+                        for existing in reverse_bridge_supervisors.drain(..) {
+                            existing.shutdown().await;
+                        }
+                        return Err(stage_error("failed to start Reverse bridge", err));
+                    }
+                    reverse_bridge_supervisors.push(supervisor);
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    warn!("skipping reverse bridge spawn: {err}");
+                }
+            }
+        }
+    }
+
     if let Some(mut api_task) = api_task {
         tokio::select! {
             api_result = &mut api_task => {
@@ -1341,6 +1351,9 @@ async fn run_server(opts: RunOptions) -> std::io::Result<()> {
                             "critical task exited: api server error: {err}"
                         ));
                         error!(error = %err, "Xray API server task failed");
+                        for supervisor in reverse_bridge_supervisors.drain(..) {
+                            supervisor.shutdown().await;
+                        }
                         return Err(err);
                     }
                     Err(join_err) => {
@@ -1348,6 +1361,9 @@ async fn run_server(opts: RunOptions) -> std::io::Result<()> {
                             "critical task exited: api server join error: {join_err}"
                         ));
                         error!(error = %join_err, "Xray API server task join failed");
+                        for supervisor in reverse_bridge_supervisors.drain(..) {
+                            supervisor.shutdown().await;
+                        }
                         return Err(std::io::Error::other(join_err));
                     }
                 }
@@ -1356,6 +1372,7 @@ async fn run_server(opts: RunOptions) -> std::io::Result<()> {
                 info!("rust-xray shutting down after signal");
                 crate::startup_log::eprintln_bootstrap("rust-xray shutting down after signal");
                 api_task.abort();
+                let _ = api_task.await;
                 for handle in tunnel_handles {
                     handle.abort();
                 }
@@ -1368,6 +1385,10 @@ async fn run_server(opts: RunOptions) -> std::io::Result<()> {
         for handle in tunnel_handles {
             handle.abort();
         }
+    }
+
+    for supervisor in reverse_bridge_supervisors.drain(..) {
+        supervisor.shutdown().await;
     }
 
     crate::startup_log::eprintln_bootstrap("run_server returning");

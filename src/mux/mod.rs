@@ -31,6 +31,7 @@ pub use frame::{
 };
 pub use parser::{parse_mux_frame, read_mux_frame};
 pub use route_env::MuxRouteEnv;
+pub(crate) use session::handle_reverse_mux_cool_inbound_with_env;
 pub use session::{
     handle_mux_cool_inbound, handle_mux_cool_inbound_traced, handle_mux_cool_inbound_with_dns,
     handle_mux_cool_inbound_with_dns_and_trace, handle_mux_cool_inbound_with_env,

@@ -52,9 +52,13 @@ VLESS-4F overall is READY within the documented supported forward scope;
 VLESS-5A Reverse baseline and parity audit is READY, with implementation gaps
 recorded in the audit. VLESS-5B closes dynamic Reverse account downgrade,
 distinguishable empty Reverse outbound configuration, and transactional parent
-registration. Reverse remains partial; dynamic HandlerService Reverse accounts
-and dynamic Reverse-tagged outbounds fail closed until managed lifecycle support
-is implemented. See the [VLESS-5B closure](development/vless-5b-closure.md).
+registration. VLESS-5C closes the Control wire codec, internal control-session,
+portal drain, worker-selection, and bounded bridge-pool lifecycle findings for
+the tested TCP scope. Reverse remains partial: general user UDP/XUDP, dynamic
+HandlerService Reverse accounts and dynamic Reverse-tagged outbounds fail
+closed; routing/accounting and broader transport combinations remain open.
+See the [VLESS-5B closure](development/vless-5b-closure.md) and
+[VLESS-5C closure](development/vless-5c-closure.md).
 This scoped status does not establish full Xray-core parity or production
 readiness.
 
@@ -292,6 +296,7 @@ is absent from the raw/REALITY transport.
 | `scripts/live_vless_encryption_smoke/run-live-vless-encryption-smoke.sh` | LIVE PASS | Encrypted 1RTT TCP, Vision, Mux, XUDP, UDP and modes |
 | `scripts/live_vless_encryption_smoke/run-live-vless-encryption-0rtt-smoke.sh` | LIVE PASS | All 24 candidate rows: native, xorpub, and random resumed TCP, Vision, Native UDP, Mux TCP, Generic Mux UDP, XUDP, Vision+XUDP, and mixed Mux |
 | `scripts/live_vless_reverse_smoke/run-live-vless-reverse-smoke.sh` | Historical LIVE PASS; VLESS-5A rerun failed at the half-close payload assertion | Pinned Xray 26.9.9 reached the Rust REALITY portal, registered an Rvs parent, and routed a child to the local echo target; the runner's `shutdown(SHUT_WR)` probe received an empty response. Pinned upstream Mux treats `End` as terminal. The old pass is not backed by a checked-in report and was not reproduced in 5A. |
+| `scripts/vless_5c/official_reverse_interop.py` | VLESS-5C LIVE PASS (focused local loopback roles) | G01 official portal + Rust bridge and G02 Rust portal + official bridge each transfer 257 exact sequential payloads, observe ACTIVE and DRAIN/replacement; G03 Rust↔Rust and G04 official reference verify exact payloads and heartbeat continuity. Detailed final-release evidence is in the VLESS-5C artifact directory. |
 
 The scripts produce their own reports; this repository does not store a single
 current aggregate report, so no new test counts are invented here. Upstream
@@ -302,21 +307,21 @@ execution ledger.
 
 ## Missing and deferred
 
-- **PARTIAL:** VLESS Reverse portal (`RequestCommandRvs` inbound, reverse-only
-  startup users, a dynamic shared-router outbound tag, and TCP mux children)
-  plus a Rust bridge foundation (reverse-tagged VLESS outbound, one reconnecting
-  parent, and shared Mux child dispatch; deterministic Rust↔Rust plain-TCP
-  loopback in `tests/unit/vless/reverse_bridge.rs`). Dynamic HandlerService
-  accounts with `Account.reverse` are rejected (`UNIMPLEMENTED` for a valid
-  tag; `INVALID_ARGUMENT` for malformed Reverse fields), and dynamic
-  Reverse-tagged `AddOutbound` is rejected (`UNIMPLEMENTED`) because it does not
-  start the bridge supervisor. Ordinary dynamic VLESS operations remain
-  supported. Bridge control-state parsing, multi-parent load scaling, UDP
-  portal children, and Reverse accounting remain open. The VLESS-5A pinned-client
-  REALITY rerun reached parent registration and the local bridge target but
-  failed its half-close response assertion; it did not prove an exact
-  end-to-end payload. See the [VLESS-5 Reverse audit](development/vless-5-reverse-audit.md)
-  and [VLESS-5B closure](development/vless-5b-closure.md).
+- **PARTIAL:** VLESS Reverse supports reverse-only startup users, accepted
+  `RequestCommandRvs` parents, TCP Mux children, protobuf ACTIVE/DRAIN control,
+  portal drain, two-pass worker selection, and a bounded owned bridge pool.
+  The focused final-release G01/G02 official Xray role combinations and G03
+  Rust↔Rust case pass exact loopback payload checks; G01/G02 also exercise 257
+  sequential children, DRAIN, replacement, and post-replacement transfer.
+  Internal control uses UDP `New` at `reverse:0`, but does not enable user UDP or
+  XUDP Reverse forwarding. Dynamic HandlerService accounts with
+  `Account.reverse` are rejected (`UNIMPLEMENTED` for a valid tag;
+  `INVALID_ARGUMENT` for malformed Reverse fields), and dynamic Reverse-tagged
+  `AddOutbound` is rejected (`UNIMPLEMENTED`). Reverse accounting, broader
+  transport/flow applicability, and full VLESS-5 interoperability remain open.
+  See the [VLESS-5 Reverse audit](development/vless-5-reverse-audit.md),
+  [VLESS-5B closure](development/vless-5b-closure.md), and
+  [VLESS-5C closure](development/vless-5c-closure.md).
 - **PARTIAL:** VLESS outbound foundation: simplified settings, `encryption:
   "none"`, `flow: ""`, plain TCP dial, per-mux-child dialing, bridge-side
   reverse, and REALITY client transport (`security: "reality"`, X25519;
@@ -347,7 +352,7 @@ execution ledger.
 1. VLESS-5A Reverse baseline and audit (READY)
 2. VLESS-5B authorization and portal registration ownership (closed for its
    scoped findings; Reverse remains partial)
-3. VLESS-5C control-channel and bridge lifecycle parity
+3. VLESS-5C control-channel and bridge lifecycle parity (closed for its scoped findings)
 4. VLESS-5D routing and Reverse accounting
 5. VLESS-5E transport and Encryption applicability
 6. VLESS-5F role interoperability and VLESS-5G final closure

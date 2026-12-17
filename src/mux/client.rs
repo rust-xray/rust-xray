@@ -15,7 +15,10 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{mpsc, oneshot, watch, Notify, RwLock};
 use tracing::{debug, warn};
 
-use crate::mux::encoder::{encode_mux_end, encode_mux_keep_data, encode_mux_new_tcp};
+use crate::mux::encoder::{
+    encode_mux_end, encode_mux_keep_data, encode_mux_keep_udp, encode_mux_new_tcp,
+    encode_mux_new_udp,
+};
 use crate::mux::frame::{MuxStatus, MAX_MUX_DATA_LEN};
 use crate::mux::parser::MuxFrameReader;
 use crate::vless::protocol::VlessDestination;
@@ -48,6 +51,83 @@ pub struct MuxClientStream {
     write_closed: bool,
     shutdown: Option<oneshot::Sender<()>>,
     unregister: Option<oneshot::Sender<()>>,
+}
+
+/// One persistent packet child on a Mux parent.
+///
+/// Reverse control uses this API so each protobuf heartbeat remains one UDP
+/// packet and the internal `reverse:0` destination never enters ordinary UDP
+/// association management.
+pub(crate) struct MuxClientUdpSession {
+    worker: Arc<MuxClientWorker>,
+    session_id: u16,
+    destination: VlessDestination,
+    unregister: Option<oneshot::Sender<()>>,
+    finished: Option<oneshot::Receiver<()>>,
+    closed: bool,
+}
+
+impl MuxClientUdpSession {
+    #[cfg(test)]
+    pub fn session_id(&self) -> u16 {
+        self.session_id
+    }
+
+    pub async fn send_packet(&self, packet: &[u8]) -> std::io::Result<()> {
+        if self.closed {
+            return Err(Error::new(
+                ErrorKind::BrokenPipe,
+                "mux UDP session is closed",
+            ));
+        }
+        if !self.worker.session_is_open(self.session_id).await {
+            return Err(Error::new(
+                ErrorKind::BrokenPipe,
+                "mux UDP session was closed by its parent",
+            ));
+        }
+        if packet.is_empty() || packet.len() > MAX_MUX_DATA_LEN {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                format!("invalid mux UDP packet length: {}", packet.len()),
+            ));
+        }
+        self.worker
+            .write_parent_frame(encode_mux_keep_udp(
+                self.session_id,
+                &self.destination,
+                packet,
+            ))
+            .await
+    }
+
+    pub async fn close(mut self) {
+        self.close_inner().await;
+    }
+
+    async fn close_inner(&mut self) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        if let Some(unregister) = self.unregister.take() {
+            let _ = unregister.send(());
+        }
+        if let Some(finished) = self.finished.take() {
+            let _ = finished.await;
+        }
+    }
+}
+
+impl Drop for MuxClientUdpSession {
+    fn drop(&mut self) {
+        if self.closed {
+            return;
+        }
+        if let Some(unregister) = self.unregister.take() {
+            let _ = unregister.send(());
+        }
+    }
 }
 
 impl MuxClientStream {
@@ -357,6 +437,22 @@ impl MuxClientWorker {
         self.inner.total_sessions.load(Ordering::Acquire)
     }
 
+    async fn unregister_session(&self, session_id: u16) {
+        let removed = self.inner.sessions.write().await.remove(&session_id);
+        if removed.is_some() {
+            self.inner.active_sessions.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    async fn session_is_open(&self, session_id: u16) -> bool {
+        self.inner
+            .sessions
+            .read()
+            .await
+            .get(&session_id)
+            .is_some_and(|session| !session.closed.load(Ordering::Acquire))
+    }
+
     pub fn is_full(&self) -> bool {
         if self.closed() {
             return true;
@@ -431,7 +527,10 @@ impl MuxClientWorker {
         self.inner.total_sessions.fetch_add(1, Ordering::AcqRel);
 
         let new_frame = encode_mux_new_tcp(session_id, destination, initial_payload);
-        self.write_parent_frame(new_frame).await?;
+        if let Err(error) = self.write_parent_frame(new_frame).await {
+            self.unregister_session(session_id).await;
+            return Err(error);
+        }
 
         let (uplink_tx, mut uplink_rx) = mpsc::channel::<Bytes>(SESSION_DOWNLINK_QUEUE);
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
@@ -488,6 +587,67 @@ impl MuxClientWorker {
             shutdown_tx,
             unregister_tx,
         ))
+    }
+
+    /// Open an ordinary UDP Mux child without an XUDP GlobalID. This is used
+    /// for the Reverse bridge's private `reverse:0` control channel.
+    pub(crate) async fn open_udp_session(
+        self: &Arc<Self>,
+        destination: &VlessDestination,
+        initial_packet: Option<&[u8]>,
+    ) -> std::io::Result<MuxClientUdpSession> {
+        if self.is_full() {
+            return Err(Error::new(
+                ErrorKind::ResourceBusy,
+                "mux client worker saturated",
+            ));
+        }
+        if initial_packet.is_some_and(|packet| packet.is_empty() || packet.len() > MAX_MUX_DATA_LEN)
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "invalid initial mux UDP packet length",
+            ));
+        }
+        let session_id = self.allocate_session_id().ok_or_else(|| {
+            Error::new(ErrorKind::ResourceBusy, "mux client session ids exhausted")
+        })?;
+        let (downlink_tx, _downlink_rx) = mpsc::channel(SESSION_DOWNLINK_QUEUE);
+        {
+            let mut sessions = self.inner.sessions.write().await;
+            sessions.insert(
+                session_id,
+                Arc::new(MuxClientSession {
+                    downlink_tx,
+                    closed: AtomicBool::new(false),
+                }),
+            );
+        }
+        self.inner.active_sessions.fetch_add(1, Ordering::AcqRel);
+        self.inner.total_sessions.fetch_add(1, Ordering::AcqRel);
+
+        let frame = encode_mux_new_udp(session_id, destination, initial_packet.unwrap_or_default());
+        if let Err(error) = self.write_parent_frame(frame).await {
+            self.unregister_session(session_id).await;
+            return Err(error);
+        }
+        let worker = Arc::clone(self);
+        let (unregister, unregister_rx) = oneshot::channel();
+        let (finished_tx, finished) = oneshot::channel();
+        tokio::spawn(async move {
+            let _ = unregister_rx.await;
+            let _ = worker.write_parent_frame(encode_mux_end(session_id)).await;
+            worker.unregister_session(session_id).await;
+            let _ = finished_tx.send(());
+        });
+        Ok(MuxClientUdpSession {
+            worker: Arc::clone(self),
+            session_id,
+            destination: destination.clone(),
+            unregister: Some(unregister),
+            finished: Some(finished),
+            closed: false,
+        })
     }
 }
 

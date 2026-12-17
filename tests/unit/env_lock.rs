@@ -14,30 +14,39 @@ fn env_test_lock() -> &'static Mutex<()> {
 
 /// RAII guard: serializes env mutation and restores the previous value on drop.
 pub struct EnvVarGuard {
-    key: &'static str,
-    previous: Option<String>,
+    vars: Vec<(&'static str, Option<String>)>,
     _lock: tokio::sync::MutexGuard<'static, ()>,
 }
 
 impl EnvVarGuard {
     pub async fn set(key: &'static str, value: &str) -> Self {
+        Self::set_many(&[(key, Some(value))]).await
+    }
+
+    pub async fn set_many(pairs: &[(&'static str, Option<&str>)]) -> Self {
         let lock = env_test_lock().lock().await;
-        let previous = std::env::var(key).ok();
-        // SAFETY: the mutex is held until this guard drops.
-        unsafe { std::env::set_var(key, value) };
-        Self {
-            key,
-            previous,
-            _lock: lock,
+        let mut vars = Vec::with_capacity(pairs.len());
+        for (key, value) in pairs {
+            vars.push((*key, std::env::var(key).ok()));
+            // SAFETY: the mutex is held until this guard drops.
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
         }
+        Self { vars, _lock: lock }
     }
 }
 
 impl Drop for EnvVarGuard {
     fn drop(&mut self) {
-        match &self.previous {
-            Some(value) => unsafe { std::env::set_var(self.key, value) },
-            None => unsafe { std::env::remove_var(self.key) },
+        for (key, value) in &self.vars {
+            match value {
+                Some(value) => unsafe { std::env::set_var(key, value) },
+                None => unsafe { std::env::remove_var(key) },
+            }
         }
     }
 }
