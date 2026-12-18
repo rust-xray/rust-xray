@@ -1,3 +1,4 @@
+use prost::Message;
 use std::net::TcpListener as StdTcpListener;
 use std::sync::Arc;
 
@@ -205,19 +206,6 @@ async fn add_inbound_reverse_accounts_reject_transactionally() {
     );
     let cases = [
         (
-            "valid reverse account",
-            Account {
-                id: "11111111-0000-0000-0000-000000000001".to_string(),
-                encryption: "none".to_string(),
-                reverse: Some(VlessAccountReverse {
-                    tag: "reverse-out".to_string(),
-                    sniffing: None,
-                }),
-                ..Default::default()
-            },
-            Code::Unimplemented,
-        ),
-        (
             "empty reverse message",
             Account {
                 id: "11111111-0000-0000-0000-000000000002".to_string(),
@@ -273,7 +261,7 @@ async fn add_inbound_reverse_accounts_reject_transactionally() {
                 },
                 account.clone(),
             ]
-        } else if index == 3 {
+        } else if index == 2 {
             vec![
                 Account {
                     id: "22222222-0000-0000-0000-000000000002".to_string(),
@@ -309,6 +297,143 @@ async fn add_inbound_reverse_accounts_reject_transactionally() {
         eprintln!("[api-handler-cleanup] case={case} listener={rebound_addr} rebind=PASS");
         drop(rebound);
     }
+}
+
+#[tokio::test]
+async fn add_inbound_accepts_mixed_forward_and_reverse_accounts() {
+    let (addr, runtime, _registry) = spawn_crud_server().await;
+    let mut client = HandlerServiceClient::new(
+        Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap(),
+    );
+    let tag = "dynamic-mixed-reverse";
+    let port = pick_free_port();
+    let inbound = inbound_config_with_vless_accounts(
+        tag,
+        port,
+        vec![
+            Account {
+                id: "21111111-0000-0000-0000-000000000001".to_string(),
+                encryption: "none".to_string(),
+                ..Default::default()
+            },
+            Account {
+                id: "21111111-0000-0000-0000-000000000002".to_string(),
+                encryption: "none".to_string(),
+                reverse: Some(VlessAccountReverse {
+                    tag: "shared-portal".to_string(),
+                    sniffing: None,
+                }),
+                ..Default::default()
+            },
+        ],
+    );
+    client
+        .add_inbound(AddInboundRequest {
+            inbound: Some(inbound),
+        })
+        .await
+        .expect("valid mixed inbound");
+    let users = runtime
+        .inbound
+        .user_managers()
+        .get(tag)
+        .expect("dynamic user manager")
+        .list_managed_users();
+    assert_eq!(users.len(), 2);
+    assert_eq!(
+        users
+            .iter()
+            .find(|user| user.reverse_tag.is_some())
+            .and_then(|user| user.reverse_tag.as_deref()),
+        Some("shared-portal")
+    );
+    let listed = client
+        .list_inbounds(ListInboundsRequest {
+            is_only_tags: false,
+        })
+        .await
+        .expect("list dynamic inbound")
+        .into_inner();
+    let listed = listed
+        .inbounds
+        .iter()
+        .find(|inbound| inbound.tag == tag)
+        .unwrap();
+    let proxy =
+        VlessInboundProtoConfig::decode(listed.proxy_settings.as_ref().unwrap().value.as_slice())
+            .unwrap();
+    let reverse_account =
+        Account::decode(proxy.users[1].account.as_ref().unwrap().value.as_slice()).unwrap();
+    assert_eq!(
+        reverse_account
+            .reverse
+            .as_ref()
+            .map(|reverse| reverse.tag.as_str()),
+        Some("shared-portal")
+    );
+    client
+        .remove_inbound(RemoveInboundRequest {
+            tag: tag.to_string(),
+        })
+        .await
+        .expect("remove dynamic inbound");
+}
+
+#[tokio::test]
+async fn remove_inbound_retires_reverse_routes_owned_by_its_users() {
+    let (addr, runtime, _stats_registry) = spawn_crud_server().await;
+    let mut client = HandlerServiceClient::new(
+        Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap(),
+    );
+    let tag = "dynamic-reverse-removal";
+    let reverse_tag = "removed-inbound-portal";
+    let port = pick_free_port();
+    client
+        .add_inbound(AddInboundRequest {
+            inbound: Some(inbound_config_with_vless_accounts(
+                tag,
+                port,
+                vec![Account {
+                    id: "21111111-0000-0000-0000-000000000003".to_string(),
+                    encryption: "none".to_string(),
+                    reverse: Some(VlessAccountReverse {
+                        tag: reverse_tag.to_string(),
+                        sniffing: None,
+                    }),
+                    ..Default::default()
+                }],
+            )),
+        })
+        .await
+        .expect("install Reverse inbound");
+    let (parent, _peer) = tokio::io::duplex(8192);
+    let registration = runtime
+        .reverse_registry
+        .register_parent(
+            runtime.reverse_registry.config(),
+            &runtime.outbound,
+            reverse_tag,
+            parent,
+        )
+        .await
+        .expect("register parent");
+
+    client
+        .remove_inbound(RemoveInboundRequest {
+            tag: tag.to_string(),
+        })
+        .await
+        .expect("remove inbound");
+    assert_eq!(runtime.outbound.get_protocol(reverse_tag), None);
+    drop(registration);
 }
 
 fn user_email_rule(email: &str, outbound_tag: &str, rule_tag: &str) -> TypedMessage {

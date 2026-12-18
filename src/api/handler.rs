@@ -102,6 +102,17 @@ fn require_inbound_tag(tag: &str) -> Result<&str, Status> {
     Ok(tag)
 }
 
+fn reverse_tag_is_referenced(runtime: &HandlerRuntime, reverse_tag: &str) -> bool {
+    runtime
+        .inbound
+        .user_managers()
+        .list_tags()
+        .into_iter()
+        .filter_map(|tag| runtime.inbound.user_managers().get(&tag).ok())
+        .flat_map(|manager| manager.list_managed_users())
+        .any(|user| user.reverse_tag.as_deref() == Some(reverse_tag))
+}
+
 fn managed_user_to_proto(user: &ManagedUser) -> Result<User, Status> {
     if user.email.is_empty() {
         return Err(Status::new(
@@ -115,6 +126,13 @@ fn managed_user_to_proto(user: &ManagedUser) -> Result<User, Status> {
         flow: user.flow.clone().unwrap_or_default(),
         encryption: "none".to_string(),
         seconds: user.expiry_secs.unwrap_or(0),
+        reverse: user
+            .reverse_tag
+            .as_ref()
+            .map(|tag| crate::api::proto::proxy::vless::Reverse {
+                tag: tag.clone(),
+                sniffing: None,
+            }),
         ..Default::default()
     };
     let account_msg = TypedMessage {
@@ -205,6 +223,10 @@ fn parse_vless_user_from_proto(
 
     validate_dynamic_vless_reverse_account(vless_account.reverse.as_ref())
         .map_err(map_handler_config_error)?;
+    let reverse_tag = vless_account
+        .reverse
+        .as_ref()
+        .map(|reverse| reverse.tag.trim().to_string());
 
     validate_vless_account_encryption(&vless_account.encryption)?;
 
@@ -222,6 +244,7 @@ fn parse_vless_user_from_proto(
             Some(vless_account.testseed.as_slice())
         },
         None,
+        reverse_tag,
     )
     .map_err(map_user_manager_error)
 }
@@ -238,11 +261,26 @@ impl HandlerService for HandlerServiceImpl {
             .into_inner()
             .inbound
             .ok_or_else(|| Status::new(Code::InvalidArgument, "inbound is required"))?;
+        let decoded = crate::runtime::decode_inbound_handler_config(&inbound)
+            .map_err(map_handler_config_error)?;
+        let reverse_tags = decoded
+            .inbound
+            .users
+            .iter()
+            .filter_map(|client| client.reverse_tag.clone())
+            .collect();
+        let inbound_tag = inbound.tag.clone();
+        let reservation = self
+            .runtime
+            .outbound
+            .reserve_reverse_user_tags(&inbound_tag, reverse_tags)
+            .map_err(map_outbound_manager_error)?;
         self.runtime
             .inbound
             .add_inbound(inbound)
             .await
             .map_err(map_inbound_manager_error)?;
+        reservation.commit();
         log_rpc_ok(SERVICE, "AddInbound", &remote, "ok");
         Ok(Response::new(AddInboundResponse {}))
     }
@@ -254,11 +292,25 @@ impl HandlerService for HandlerServiceImpl {
         let remote = rpc_remote_addr(&request);
         log_rpc_call(SERVICE, "RemoveInbound", &remote);
         let tag = request.into_inner().tag;
-        self.runtime
-            .inbound
-            .remove_inbound(&tag)
-            .await
-            .map_err(map_inbound_manager_error)?;
+        let task = {
+            let _lifecycle = self.runtime.outbound.reverse_lifecycle_guard();
+            let (reverse_tags, task) = self
+                .runtime
+                .inbound
+                .detach_inbound(&tag)
+                .map_err(map_inbound_manager_error)?;
+            for reverse_tag in reverse_tags {
+                self.runtime
+                    .outbound
+                    .remove_user_reverse_tag_locked(&reverse_tag)
+                    .map_err(map_outbound_manager_error)?;
+            }
+            self.runtime.outbound.release_reverse_user_tags_locked(&tag);
+            task
+        };
+        if let Some(task) = task {
+            let _ = task.await;
+        }
         log_rpc_ok(SERVICE, "RemoveInbound", &remote, &format!("tag={tag}"));
         Ok(Response::new(RemoveInboundResponse {}))
     }
@@ -270,13 +322,11 @@ impl HandlerService for HandlerServiceImpl {
         let remote = rpc_remote_addr(&request);
         log_rpc_call(SERVICE, "AlterInbound", &remote);
         let request = request.into_inner();
-        let manager = self
-            .runtime
+        self.runtime
             .inbound
             .user_managers()
             .get(&request.tag)
             .map_err(|err| Status::new(Code::NotFound, err.to_string()))?;
-
         let operation = request
             .operation
             .ok_or_else(|| Status::new(Code::InvalidArgument, "operation is required"))?;
@@ -293,6 +343,24 @@ impl HandlerService for HandlerServiceImpl {
                 .user
                 .ok_or_else(|| Status::new(Code::InvalidArgument, "user is required"))?;
             let managed = parse_vless_user_from_proto(user)?;
+            let _lifecycle = self.runtime.outbound.reverse_lifecycle_guard();
+            let manager = self
+                .runtime
+                .inbound
+                .user_managers()
+                .get(&request.tag)
+                .map_err(|err| Status::new(Code::NotFound, err.to_string()))?;
+            if managed.reverse_tag.as_deref().is_some_and(|tag| {
+                self.runtime
+                    .outbound
+                    .get_protocol(tag)
+                    .is_some_and(|protocol| protocol != crate::runtime::OutboundProtocol::Reverse)
+            }) {
+                return Err(Status::new(
+                    Code::InvalidArgument,
+                    "reverse tag collides with a non-Reverse outbound",
+                ));
+            }
             if let Some(config) = self.runtime.inbound.listener_config_for_tag(&request.tag) {
                 config
                     .auth
@@ -300,7 +368,25 @@ impl HandlerService for HandlerServiceImpl {
                     .reject_duplicate_user_id(managed.id, &request.tag)
                     .map_err(|err| Status::new(Code::InvalidArgument, err.to_string()))?;
             }
+            let previous = manager.get_managed_user_by_id(managed.id);
             manager.add_user(managed).map_err(map_user_manager_error)?;
+            if let Some(old_tag) = previous.and_then(|user| user.reverse_tag) {
+                if !manager
+                    .list_managed_users()
+                    .iter()
+                    .any(|user| user.reverse_tag.as_deref() == Some(old_tag.as_str()))
+                {
+                    self.runtime
+                        .outbound
+                        .release_reverse_user_tag_for_inbound_locked(&request.tag, &old_tag);
+                }
+                if !reverse_tag_is_referenced(&self.runtime, &old_tag) {
+                    let _ = self
+                        .runtime
+                        .outbound
+                        .remove_user_reverse_tag_locked(&old_tag);
+                }
+            }
             log_rpc_ok(SERVICE, "AlterInbound", &remote, "AddUserOperation");
             return Ok(Response::new(AlterInboundResponse {}));
         }
@@ -319,9 +405,34 @@ impl HandlerService for HandlerServiceImpl {
                     "remove user email is required",
                 ));
             }
-            manager
-                .remove_user_by_email(&remove.email)
+            let _lifecycle = self.runtime.outbound.reverse_lifecycle_guard();
+            let manager = self
+                .runtime
+                .inbound
+                .user_managers()
+                .get(&request.tag)
+                .map_err(|err| Status::new(Code::NotFound, err.to_string()))?;
+            let removed = manager
+                .remove_managed_user_by_email(&remove.email)
                 .map_err(map_user_manager_error)?;
+            if let Some(reverse_tag) = removed.reverse_tag.as_deref() {
+                if !manager
+                    .list_managed_users()
+                    .iter()
+                    .any(|user| user.reverse_tag.as_deref() == Some(reverse_tag))
+                {
+                    self.runtime
+                        .outbound
+                        .release_reverse_user_tag_for_inbound_locked(&request.tag, reverse_tag);
+                }
+                // Xray's RemoveUser removes the reverse handler by tag even
+                // when another account shares it. Advancing the endpoint epoch
+                // also prevents pending parents from publishing after removal.
+                let _ = self
+                    .runtime
+                    .outbound
+                    .remove_user_reverse_tag_locked(reverse_tag);
+            }
             log_rpc_ok(SERVICE, "AlterInbound", &remote, "RemoveUserOperation");
             return Ok(Response::new(AlterInboundResponse {}));
         }
@@ -440,7 +551,19 @@ impl HandlerService for HandlerServiceImpl {
         let tag = outbound.tag.clone();
         self.runtime
             .outbound
-            .add_outbound(outbound)
+            .add_outbound_managed(
+                outbound,
+                Arc::clone(&self.runtime.router),
+                crate::outbound::runtime::OutboundConnectRuntime::shared(),
+                self.runtime.stats.clone(),
+                |tag| {
+                    if reverse_tag_is_referenced(&self.runtime, tag) {
+                        Err("outbound tag collides with an active Reverse user tag".to_string())
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
             .map_err(map_outbound_manager_error)?;
         self.runtime.register_outbound_stats(&tag);
         log_rpc_ok(SERVICE, "AddOutbound", &remote, "ok");
@@ -456,7 +579,8 @@ impl HandlerService for HandlerServiceImpl {
         let tag = request.into_inner().tag;
         self.runtime
             .outbound
-            .remove_outbound(&tag)
+            .remove_outbound_managed(&tag)
+            .await
             .map_err(map_outbound_manager_error)?;
         log_rpc_ok(SERVICE, "RemoveOutbound", &remote, &format!("tag={tag}"));
         Ok(Response::new(RemoveOutboundResponse {}))

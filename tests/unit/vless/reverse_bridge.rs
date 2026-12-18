@@ -1121,7 +1121,7 @@ async fn bridge_admission_owns_child_before_active_metric_publication() {
 }
 
 #[tokio::test]
-async fn bridge_supervisor_bounds_failed_initial_dial_attempts() {
+async fn bridge_supervisor_recovers_after_temporary_initial_dial_failure() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     drop(listener);
@@ -1136,10 +1136,34 @@ async fn bridge_supervisor_bounds_failed_initial_dial_attempts() {
     );
     let error = tokio::time::timeout(Duration::from_secs(12), supervisor.wait_ready())
         .await
-        .expect("initial dial retry budget is bounded")
+        .expect("startup readiness reports the bounded initial retry result")
         .expect_err("a closed local port cannot become a registered parent");
     assert_eq!(error.kind(), std::io::ErrorKind::NotConnected);
+
+    let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = tokio::time::timeout(Duration::from_secs(8), listener.accept())
+            .await
+            .expect("supervisor continues retrying after initial failures")
+            .unwrap();
+        accept_rvs_parent(&mut stream, &[0x9a, 0x06, 0x01, 0xab])
+            .await
+            .unwrap();
+        let mut remaining = Vec::new();
+        stream.read_to_end(&mut remaining).await.unwrap();
+    });
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !server.is_finished() {
+            tokio::task::yield_now().await;
+            if supervisor.test_control_message_counts().0 > 0 {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("bridge registered after portal became available");
     supervisor.shutdown().await;
+    server.await.unwrap();
 }
 
 #[tokio::test]

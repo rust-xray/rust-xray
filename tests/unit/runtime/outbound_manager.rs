@@ -9,6 +9,42 @@ fn add_freedom(manager: &Arc<RuntimeOutboundManager>, tag: &str) {
 }
 
 #[test]
+fn reverse_user_tag_reservation_blocks_collision_and_rolls_back() {
+    let runtime = crate::runtime::HandlerRuntime::for_handler_tests(Arc::new(
+        crate::stats::StatsRegistry::new(),
+    ));
+    let reservation = runtime
+        .outbound
+        .reserve_reverse_user_tags("pending-inbound", vec!["portal-tag".to_string()])
+        .expect("reserve tag while inbound installation is pending");
+    let err = runtime
+        .outbound
+        .add_outbound_managed(
+            encode_freedom_outbound("portal-tag"),
+            Arc::clone(&runtime.router),
+            crate::outbound::runtime::OutboundConnectRuntime::shared(),
+            runtime.stats.clone(),
+            |_| Ok(()),
+        )
+        .expect_err("ordinary outbound must not collide with pending Reverse user");
+    assert!(err.to_string().contains("Reverse user tag"));
+    assert!(!runtime.outbound.contains("portal-tag"));
+
+    drop(reservation);
+    runtime
+        .outbound
+        .add_outbound_managed(
+            encode_freedom_outbound("portal-tag"),
+            Arc::clone(&runtime.router),
+            crate::outbound::runtime::OutboundConnectRuntime::shared(),
+            runtime.stats.clone(),
+            |_| Ok(()),
+        )
+        .expect("failed inbound installation releases its reservation");
+    assert!(runtime.outbound.contains("portal-tag"));
+}
+
+#[test]
 fn freedom_policy_level_is_read_from_the_selected_outbound_config() {
     let manager = RuntimeOutboundManager::new();
     let outbound = crate::config::xray::raw::OutboundObject {

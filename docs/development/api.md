@@ -20,20 +20,27 @@ documented as scoped compatibility with RemnaNode 3.3.2. The integration notes
 and local harness live in [remna-compat.md](../remna-compat.md); they do not
 assert future panel or full Xray API compatibility.
 
-## Dynamic VLESS Reverse boundary
+## Dynamic VLESS Reverse
 
-Ordinary VLESS `AddUser` and `AddInbound` remain supported. A typed
-`Account.reverse` is validated before runtime mutation: valid Reverse intent is
-rejected with gRPC `UNIMPLEMENTED`, while an empty Reverse message, empty or
-whitespace tag, or Reverse sniffing is rejected with `INVALID_ARGUMENT`. Mixed
-`AddInbound` account lists are rejected transactionally, before listener,
-inbound, user, or routing state is published.
+HandlerService preserves valid `Account.reverse.tag` on `AddUser` and VLESS
+`AddInbound`. Reverse users authenticate through the same user manager as
+ordinary users, accept only RVS, and reject TCP, UDP, and Mux. Empty Reverse
+messages, missing or whitespace-only tags, and Reverse sniffing return
+`INVALID_ARGUMENT`. `AddInbound` validates all users before creating the
+listener or publishing runtime state.
 
-Typed VLESS `AddOutbound` with a distinguishable whitespace-only Reverse tag
-is invalid. A valid nonempty dynamic Reverse tag is rejected with
-`UNIMPLEMENTED` because dynamic outbound creation does not start the required
-bridge supervisor. Startup Reverse bridge configuration remains supported.
-The outbound protobuf uses a proto3 scalar string without explicit presence, so
-omitted and explicitly empty `reverse_tag` values are indistinguishable and the
-empty default continues to mean an ordinary VLESS outbound. See the
-[VLESS-5B closure](vless-5b-closure.md) for the regression and lifecycle record.
+`RemoveUser` removes the Reverse handler for its tag and advances its endpoint
+epoch, matching pinned Xray's tag scoped removal behavior. Users sharing that
+tag therefore share route availability: removing one account detaches the tag
+route for all of them until a remaining or re-added user registers a new parent.
+Pending registrations revalidate the account before commit; stale parents cannot
+recreate a removed user's route. A different tag remains unaffected.
+
+Valid Reverse-tagged VLESS `AddOutbound` installs a managed bridge supervisor
+without waiting for a remote portal. The runtime owns its config, cancellation,
+bounded parent pool, retries, and join. Temporary remote unavailability keeps
+the supervisor retrying; `RemoveOutbound` detaches the outbound and joins the
+supervisor. The proto3 `reverse_tag` scalar cannot distinguish omitted from
+explicitly empty; empty means ordinary VLESS, while whitespace-only is
+rejected. Full pinned live API parity remains part of VLESS-5D verification; see
+the [VLESS-5D closure record](vless-5d-closure.md).

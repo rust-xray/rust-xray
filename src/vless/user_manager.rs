@@ -11,6 +11,10 @@ use crate::vless::protocol::VlessRequest;
 use crate::vless::uuid_lookup::vless_lookup_uuid;
 use crate::vless::vision::vision_relay_supported;
 
+fn email_key(email: &str) -> String {
+    email.to_ascii_lowercase()
+}
+
 /// Authenticated VLESS client metadata used by the inbound relay path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VlessAuthenticatedClient {
@@ -164,7 +168,7 @@ impl VlessUserManager {
         self.email_to_id
             .read()
             .expect("email lock")
-            .contains_key(email)
+            .contains_key(&email_key(email))
     }
 
     pub fn add_user(&self, user: ManagedUser) -> Result<(), UserManagerError> {
@@ -199,32 +203,43 @@ impl VlessUserManager {
             return Ok(());
         }
 
-        if emails.contains_key(&user.email) {
+        let email_key = email_key(&user.email);
+        if emails.contains_key(&email_key) {
             return Err(UserManagerError::DuplicateEmail {
                 email: user.email.clone(),
             });
         }
 
-        emails.insert(user.email.clone(), user.id);
+        emails.insert(email_key, user.id);
         users.insert(user.id, user);
         Ok(())
     }
 
     pub fn remove_user_by_email(&self, email: &str) -> Result<(), UserManagerError> {
+        self.remove_managed_user_by_email(email).map(|_| ())
+    }
+
+    pub fn remove_managed_user_by_email(
+        &self,
+        email: &str,
+    ) -> Result<ManagedUser, UserManagerError> {
         let id = {
             let emails = self.email_to_id.read().expect("email lock");
-            emails
-                .get(email)
-                .copied()
-                .ok_or_else(|| UserManagerError::UserNotFound {
+            emails.get(&email_key(email)).copied().ok_or_else(|| {
+                UserManagerError::UserNotFound {
                     email: email.to_string(),
-                })?
+                }
+            })?
         };
         let mut users = self.users_by_id.write().expect("users lock");
         let mut emails = self.email_to_id.write().expect("email lock");
-        users.remove(&id);
-        emails.remove(email);
-        Ok(())
+        let removed = users
+            .remove(&id)
+            .ok_or_else(|| UserManagerError::UserNotFound {
+                email: email.to_string(),
+            })?;
+        emails.remove(&email_key(email));
+        Ok(removed)
     }
 
     pub fn authenticate(
@@ -308,7 +323,7 @@ impl VlessUserManager {
             .email_to_id
             .read()
             .expect("email lock")
-            .get(email)
+            .get(&email_key(email))
             .copied()?;
         self.users_by_id
             .read()
@@ -353,13 +368,14 @@ impl VlessUserManager {
         if users.contains_key(&user.id) {
             return Err(UserManagerError::DuplicateUuid { id: user.id });
         }
-        if emails.contains_key(&user.email) {
+        let email_key = email_key(&user.email);
+        if emails.contains_key(&email_key) {
             return Err(UserManagerError::DuplicateEmail {
                 email: user.email.clone(),
             });
         }
 
-        emails.insert(user.email.clone(), user.id);
+        emails.insert(email_key, user.id);
         users.insert(user.id, user);
         Ok(())
     }
@@ -383,6 +399,7 @@ pub fn managed_user_from_vless_account(
     account_seconds: u32,
     account_testseed: Option<&[u32]>,
     inbound_default_testseed: Option<&[u32]>,
+    reverse_tag: Option<String>,
 ) -> Result<ManagedUser, UserManagerError> {
     if email.trim().is_empty() {
         return Err(UserManagerError::InvalidUser(
@@ -409,7 +426,7 @@ pub fn managed_user_from_vless_account(
         } else {
             Some(account_seconds)
         },
-        reverse_tag: None,
+        reverse_tag,
     })
 }
 

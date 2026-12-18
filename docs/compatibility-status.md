@@ -58,10 +58,12 @@ the tested TCP scope. VLESS-5C.1 closes occupied-parent reclamation, stale
 session ownership, strict measured traffic, and directly attributable
 replacement evidence for plain raw/TCP Reverse. G01/G02/G03 passed on one final
 release; the official-only G04 reference remains unattributed because its logs
-do not expose stable parent identity or ACTIVE/DRAIN state. Reverse remains
-partial: general user UDP/XUDP, dynamic HandlerService Reverse accounts and
-dynamic Reverse-tagged outbounds fail closed; routing/accounting and broader
-transport combinations remain open.
+do not expose stable parent identity or ACTIVE/DRAIN state. VLESS-5D implements
+dynamic HandlerService Reverse accounts, managed Reverse bridge outbounds,
+shared-tag removal, and deterministic parent/selected-route byte accounting.
+VLESS-5D is not READY: pinned live gRPC, official-Xray, full StatsService
+reset/online, and complete API acceptance matrices remain open. General user
+UDP/XUDP and broader transport combinations also remain open.
 See the [VLESS-5B closure](development/vless-5b-closure.md) and
 [VLESS-5C closure](development/vless-5c-closure.md) and
 [VLESS-5C.1 closure](development/vless-5c1-closure.md).
@@ -313,21 +315,25 @@ execution ledger.
 
 ## Missing and deferred
 
-- **PARTIAL:** VLESS Reverse supports reverse-only startup users, accepted
+- **PARTIAL:** VLESS Reverse supports reverse-only startup and HandlerService
+  users, accepted
   `RequestCommandRvs` parents, TCP Mux children, protobuf ACTIVE/DRAIN control,
   portal drain, two-pass worker selection, and a bounded owned bridge pool.
   The focused final-release G01/G02 official Xray role combinations and G03
   Rust↔Rust case pass exact loopback payload checks; G01/G02 also exercise 257
   sequential children, DRAIN, replacement, and post-replacement transfer.
   Internal control uses UDP `New` at `reverse:0`, but does not enable user UDP or
-  XUDP Reverse forwarding. Dynamic HandlerService accounts with
-  `Account.reverse` are rejected (`UNIMPLEMENTED` for a valid tag;
-  `INVALID_ARGUMENT` for malformed Reverse fields), and dynamic Reverse-tagged
-  `AddOutbound` is rejected (`UNIMPLEMENTED`). Reverse accounting, broader
-  transport/flow applicability, and full VLESS-5 interoperability remain open.
+  XUDP Reverse forwarding. Dynamic Reverse-tagged outbounds own supervised
+  bridge pools. HandlerService removal invalidates the tag route even when
+  multiple users share it, matching Xray's tag scoped removal. Deterministic
+  parent and selected-outbound byte counters cover their declared boundaries;
+  full StatsService reset/online parity and dynamic live gRPC interoperability
+  remain open. Broader transport/flow applicability and full VLESS-5
+  interoperability remain open.
   See the [VLESS-5 Reverse audit](development/vless-5-reverse-audit.md),
-  [VLESS-5B closure](development/vless-5b-closure.md), and
-  [VLESS-5C closure](development/vless-5c-closure.md).
+  [VLESS-5B closure](development/vless-5b-closure.md),
+  [VLESS-5C closure](development/vless-5c-closure.md), and
+  [VLESS-5D closure](development/vless-5d-closure.md).
 - **PARTIAL:** VLESS outbound foundation: simplified settings, `encryption:
   "none"`, `flow: ""`, plain TCP dial, per-mux-child dialing, bridge-side
   reverse, and REALITY client transport (`security: "reality"`, X25519;

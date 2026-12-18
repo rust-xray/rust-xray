@@ -1,5 +1,13 @@
 # VLESS-5A Reverse baseline, upstream parity, and roadmap
 
+> **Historical snapshot:** The original VLESS-5A audit below records findings
+> against the accepted VLESS-5A baseline. Its statements that dynamic Reverse
+> users, managed dynamic bridge handlers, and Reverse accounting are missing
+> describe that baseline, not the current worktree. The current implementation
+> and verification status are maintained in
+> [vless-5d-closure.md](vless-5d-closure.md); that closure supersedes the old
+> finding status while preserving the original audit evidence.
+
 **Status:** audit complete; VLESS-5A READY. VLESS-5 overall is not READY.
 
 This document records the implementation at source HEAD
@@ -570,3 +578,53 @@ RVS-5A-10 is CLOSED within that scope. Official-only G04 remains
 parent.
 RVS-5A-03 and RVS-5A-04 remain CLOSED absent regression. RVS-5A-05 through
 RVS-5A-09 remain open in their documented areas; VLESS-5 remains NOT_READY.
+
+## VLESS-5D implementation addendum
+
+The VLESS-5A tables above are the historical baseline. The implementation now
+closes the two assigned source gaps, subject to the incomplete VLESS-5D
+acceptance evidence in [the VLESS-5D closure record](vless-5d-closure.md).
+
+| Finding | Current disposition | Implementation and evidence |
+| --- | --- | --- |
+| RVS-5A-08 — Dynamic Reverse handler lifecycle | Implemented; live gRPC acceptance OPEN | HandlerService preserves `Account.reverse`; `RuntimeOutboundManager` owns dynamic bridge supervisors and joins them on removal/shutdown. `RemoveUser` retires the tag handler and epoch, including shared tags, matching upstream handler removal. Focused API and supervisor tests exist; pinned live dynamic gRPC cases were not run. |
+| RVS-5A-09 — Reverse traffic accounting | Implemented at declared boundaries; full StatsService parity OPEN | RVS parents count their Mux byte stream at the authenticated user boundary, including the coalesced initial frame. Forward-to-Reverse initial TCP bytes count toward the selected Reverse outbound and user uplink once. Bridge Mux children receive selected-route StatsSession accounting. Exact local parent and routed-child tests exist; Xray oracle and reset/online RPC matrix remain unverified. |
+
+### Upstream behavior comparison
+
+The pinned VLESS account converter retains the Reverse message as a
+`MemoryAccount` property. The VLESS inbound rejects non-RVS commands for that
+account and re-reads current account state for RVS authorization. HandlerService
+`RemoveUser` calls the inbound user manager and removes the Reverse handler by
+the account's tag. Consequently a tag is the upstream ownership unit: removing
+one of several users sharing the tag removes that shared handler. Rust follows
+that externally visible tag behavior while protecting a different tag or a
+non-Reverse outbound from cleanup.
+
+The pinned VLESS bridge creates and monitors Mux server workers. Dynamic
+`AddOutbound` handler insertion itself is separate from successful remote RVS
+parent registration. Rust likewise returns after validated local installation;
+the runtime-owned supervisor keeps retrying bounded registration attempts while
+the remote portal is unavailable. Removal detaches the handler first, cancels
+the supervisor, and joins its task tree.
+
+VLESS Integrated Reverse is not the legacy generic `app/reverse` application.
+The latter's bridge/portal config and handlers are outside this scope.
+
+### Accounting boundary comparison
+
+| Boundary | Rust counter ownership | Bytes counted |
+| --- | --- | --- |
+| Authenticated Reverse parent | `user>>>email>>>traffic>>>uplink/downlink` from the parent's `StatsConnection` | RVS Mux byte stream after VLESS header handling. Includes coalesced initial Mux bytes, Mux framing, and control bytes. Uplink uses successful reads. Downlink follows Xray `SizeStatWriter` semantics and counts each logical write before its writer, including a failed/partial writer attempt. |
+| Forward user routed to Reverse | User counters on the authenticated Forward session | Initial application payload once after Reverse child creation; streamed bytes at relay completion. Does not count VLESS headers. |
+| Selected portal Reverse outbound | `outbound>>>reverse-tag>>>traffic>>>uplink/downlink` | Initial child application payload plus streamed child payload. The Reverse Mux framing is not part of this logical child boundary. A failed relay currently does not publish the aggregate `copy_bidirectional` result. |
+| Reverse bridge child selected outbound | selected child `StatsSession` from `MuxRouteEnv` | Mux child payload at `StatsIo<OutboundRelay>`; initial and streamed child bytes are counted once. Outer Mux parent/control framing is not charged to the child outbound. |
+| Inbound transport system counters | Existing accepted transport `StatsIo<InboundTransport>` | Physical transport reads/writes at that wrapper, including protocol/transport bytes observed there. This is separate from the user dispatcher boundary. |
+| Online user map | `user>>>email>>>online` on the same connection `StatsSession` | Source IP reference-counted from dispatch start to connection cleanup; removal of a user does not impersonate a disconnect. |
+
+The stats manager remains opt-in. Absent `stats`, empty `stats: {}`, policy
+system flags, and per-level user flags retain their existing policy behavior.
+The deterministic additions do not prove all `GetStats`, `QueryStats`,
+`GetSysStats`, online RPC, concurrent reset, DRAIN, dynamic removal, or shutdown
+cases against Xray 26.9.9. Those cases remain acceptance work; see the VLESS-5D
+matrix.

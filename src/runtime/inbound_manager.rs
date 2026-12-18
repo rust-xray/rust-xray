@@ -279,6 +279,22 @@ impl RuntimeInboundManager {
         let mut inbound = decoded.inbound;
         inbound.tag = Some(tag.clone());
 
+        for user in &inbound.users {
+            let Some(reverse_tag) = user.reverse_tag.as_deref() else {
+                continue;
+            };
+            if self
+                .router
+                .outbound_manager()
+                .get_protocol(reverse_tag)
+                .is_some_and(|protocol| protocol != crate::runtime::OutboundProtocol::Reverse)
+            {
+                return Err(InboundManagerError::invalid(format!(
+                    "reverse tag collides with a non-Reverse outbound: {reverse_tag}"
+                )));
+            }
+        }
+
         let user_manager = Arc::new(VlessUserManager::new_with_sniffing(
             tag.clone(),
             inbound.users.clone(),
@@ -429,6 +445,19 @@ impl RuntimeInboundManager {
     }
 
     pub async fn remove_inbound(self: &Arc<Self>, tag: &str) -> Result<(), InboundManagerError> {
+        let (_, task) = self.detach_inbound(tag)?;
+        if let Some(task) = task {
+            let _ = task.await;
+        }
+        Ok(())
+    }
+
+    /// Remove an inbound synchronously and return its Reverse tags plus the
+    /// listener task to join after the caller releases lifecycle locks.
+    pub(crate) fn detach_inbound(
+        &self,
+        tag: &str,
+    ) -> Result<(Vec<String>, Option<tokio::task::JoinHandle<()>>), InboundManagerError> {
         let tag = tag.trim();
         if tag.is_empty() {
             return Err(InboundManagerError::invalid("inbound tag is required"));
@@ -453,6 +482,18 @@ impl RuntimeInboundManager {
                 tag: tag.to_string(),
             });
         }
+
+        let reverse_tags = self
+            .user_managers
+            .get(tag)
+            .map(|manager| {
+                manager
+                    .list_managed_users()
+                    .into_iter()
+                    .filter_map(|user| user.reverse_tag)
+                    .collect()
+            })
+            .unwrap_or_default();
 
         self.user_managers.unregister_tag(tag);
 
@@ -485,7 +526,7 @@ impl RuntimeInboundManager {
             .map(|shared| shared.tags.read().expect("shared listener tags lock").len())
             .unwrap_or(0);
 
-        if remaining_tags == 0 {
+        let task = if remaining_tags == 0 {
             let shared = self
                 .listeners
                 .write()
@@ -495,13 +536,15 @@ impl RuntimeInboundManager {
                 let _ = shared.shutdown.send(true);
                 let task = shared.task.lock().expect("listener task lock").take();
                 drop(shared);
-                if let Some(task) = task {
-                    let _ = task.await;
-                }
+                task
+            } else {
+                None
             }
-        }
+        } else {
+            None
+        };
 
-        Ok(())
+        Ok((reverse_tags, task))
     }
 
     pub fn list_inbounds(

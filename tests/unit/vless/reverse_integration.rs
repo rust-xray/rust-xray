@@ -13,7 +13,8 @@ use crate::reality::tls13::{
 use crate::routing::{RouteSocketMeta, RuntimeRouter};
 use crate::runtime::{RuntimeOutboundManager, VlessInboundAuthContext};
 use crate::stats::{
-    inbound_traffic_downlink, inbound_traffic_uplink, GetStatError, StatsRegistry, StatsState,
+    inbound_traffic_downlink, inbound_traffic_uplink, outbound_traffic_downlink,
+    outbound_traffic_uplink, user_online, GetStatError, StatsRegistry, StatsState,
 };
 use crate::transport::{run_inbound_transport, AcceptedTransport, VlessHandler};
 use crate::vless::config::VlessClient;
@@ -112,12 +113,15 @@ fn test_stats_state(inbound_tag: &str) -> StatsState {
                 "levels": {
                     "0": {
                         "statsUserUplink": true,
-                        "statsUserDownlink": true
+                        "statsUserDownlink": true,
+                        "statsUserOnline": true
                     }
                 },
                 "system": {
                     "statsInboundUplink": true,
-                    "statsInboundDownlink": true
+                    "statsInboundDownlink": true,
+                    "statsOutboundUplink": true,
+                    "statsOutboundDownlink": true
                 }
             }
         }"#,
@@ -323,6 +327,125 @@ async fn reverse_child_relay_records_exact_application_byte_counts() {
             .get(&inbound_traffic_downlink("inbound"), false)
             .expect("inbound downlink"),
         0
+    );
+    assert_eq!(
+        stats_state
+            .registry
+            .get(&outbound_traffic_uplink("rvs-out"), false)
+            .expect("Reverse outbound uplink"),
+        request_len as i64,
+        "Reverse outbound accounting includes the NEW frame initial payload"
+    );
+    assert_eq!(
+        stats_state
+            .registry
+            .get(&outbound_traffic_downlink("rvs-out"), false)
+            .expect("Reverse outbound downlink"),
+        response_len as i64,
+        "Reverse outbound downlink counts application payload once"
+    );
+}
+
+#[tokio::test]
+async fn reverse_parent_counts_initial_mux_bytes_and_tracks_online_lifecycle() {
+    let registry = ReverseRegistry::new(ReverseRegistryConfig::default());
+    let outbound = RuntimeOutboundManager::new();
+    outbound.attach_reverse_registry(Arc::clone(&registry));
+    let router = RuntimeRouter::new(
+        None,
+        Arc::clone(&outbound),
+        crate::dns::DnsEngine::shared(),
+        false,
+        None,
+    )
+    .expect("router");
+    let stats_state = test_stats_state("reverse-in");
+    let user_email = "reverse-parent@test";
+    let users = Arc::new(VlessUserManager::new(
+        "reverse-in",
+        vec![VlessClient {
+            id: uuid::Uuid::from_bytes(REVERSE_USER),
+            email: Some(user_email.to_string()),
+            flow: None,
+            level: None,
+            testseed: crate::vless::UPSTREAM_DEFAULT_TESTSEED,
+            reverse_tag: Some("reverse-parent-out".to_string()),
+        }],
+    ));
+    let auth = VlessInboundAuthContext::from_single_manager(
+        Arc::clone(&users),
+        Some(Arc::new(stats_state.clone())),
+    );
+    let source_ip = "192.0.2.10".parse().unwrap();
+    let socket_meta = RouteSocketMeta {
+        source_ip: Some(source_ip),
+        ..Default::default()
+    };
+
+    let initial_mux = encode_mux_keep_data(1, &[0x10, 0x01]).expect("control keep frame");
+    let request = build_vless_rvs_request(&REVERSE_USER, &[], &initial_mux);
+    let (client_io, server_io) = duplex(65536);
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let client = tokio::spawn(async move {
+        let mut client_io = client_io;
+        client_io
+            .write_all(&request)
+            .await
+            .expect("write RVS request");
+        let mut response = [0u8; 2];
+        client_io
+            .read_exact(&mut response)
+            .await
+            .expect("read VLESS response");
+        assert_eq!(response, [0, 0]);
+        let _ = release_rx.await;
+        client_io.shutdown().await.expect("close parent uplink");
+    });
+    let inbound = tokio::spawn(async move {
+        handle_vless_tcp_inbound_with_auth_context(server_io, &auth, &socket_meta, Some(&router))
+            .await
+    });
+
+    wait_for_reverse_worker(&registry, "reverse-parent-out").await;
+    let uplink_name = "user>>>reverse-parent@test>>>traffic>>>uplink";
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while stats_state.registry.get(uplink_name, false).unwrap_or(0) != initial_mux.len() as i64
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the coalesced initial Mux frame is counted once");
+    assert_eq!(
+        stats_state.registry.get(uplink_name, false).unwrap(),
+        initial_mux.len() as i64,
+        "Reverse parent user accounting includes Mux framing"
+    );
+    assert_eq!(
+        stats_state
+            .registry
+            .get_online_map(&user_online(user_email))
+            .expect("online map")
+            .count(),
+        1,
+        "parent registration retains the authenticated source IP"
+    );
+
+    release_tx.send(()).expect("release client");
+    client.await.expect("client task");
+    tokio::time::timeout(Duration::from_secs(5), inbound)
+        .await
+        .expect("Reverse parent cleanup is bounded")
+        .expect("inbound task")
+        .expect("inbound relay");
+    assert_eq!(
+        stats_state
+            .registry
+            .get_online_map(&user_online(user_email))
+            .expect("online map remains queryable")
+            .count(),
+        0,
+        "parent disconnect releases online membership"
     );
 }
 

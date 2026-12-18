@@ -31,9 +31,11 @@ scope: official-portal/Rust-bridge, Rust-portal/official-bridge, and Rust/Rust
 roles passed exact exchange, DRAIN, distinct replacement, child continuity, and
 cleanup checks. The official-only reference passed exact traffic and showed a
 control-child End followed by another control open, but its logs cannot prove
-parent identity or direct ACTIVE/DRAIN state. Dynamic HandlerService Reverse
-accounts and dynamic Reverse outbounds still fail closed; Reverse accounting
-and general UDP/XUDP forwarding remain open. VLESS-5 overall remains
+parent identity or direct ACTIVE/DRAIN state. VLESS-5D now implements dynamic
+Reverse accounts and managed bridge outbounds, with Reverse parent and selected
+route accounting at the documented runtime boundaries. Its pinned live gRPC,
+official-Xray, and full StatsService acceptance matrix has not been completed;
+general UDP/XUDP forwarding also remains open. VLESS-5 overall remains
 NOT_READY.
 See the [VLESS-5C.1 closure record](docs/development/vless-5c1-closure.md) for
 the new finding dispositions and evidence.
@@ -48,11 +50,11 @@ Supported core behavior includes:
   HandlerService path. Occupied DRAIN parents remain owned until their
   application children finish; permanent saturation rejects new dispatches
   explicitly while preserving existing children. The control child is internal
-  lifecycle signaling and does not imply user UDP/XUDP support.
-  Dynamic HandlerService `Account.reverse` and dynamic Reverse-tagged
-  `AddOutbound` are explicitly rejected; see the
-  [VLESS-5C closure](docs/development/vless-5c-closure.md) and current
-  [VLESS-5C.1 record](docs/development/vless-5c1-closure.md).
+  lifecycle signaling and does not imply user UDP/XUDP support. HandlerService
+  preserves valid `Account.reverse` users and owns dynamic Reverse-tagged
+  bridge supervisors; removal retires the route by tag and invalidates pending
+  registrations. VLESS-5D live gRPC and official interoperability evidence is
+  still incomplete; see [VLESS-5D](docs/development/vless-5d-closure.md).
 - REALITY raw/TCP pre-auth and accepted TLS 1.3 paths, with X25519 and
   X25519MLKEM768 hybrid key exchange, target-group mirroring, ML-DSA-65,
   position-6 camouflage, post-handshake record detection, CCS tolerance,
@@ -67,8 +69,9 @@ Supported core behavior includes:
 - `RuntimeRouter`, domain/IP rules, `DomainStrategy`, GeoIP/GeoSite, protocol
   sniffing, webhooks, and random/roundRobin/leastPing/leastLoad balancers.
 - Xray-compatible gRPC APIs: Stats, Handler, Routing, Logger, Observatory, and
-  optional reflection. HandlerService can manage supported ordinary VLESS users
-  at runtime; dynamic Reverse accounts are rejected with explicit status codes.
+  optional reflection. HandlerService manages ordinary and Reverse-only VLESS
+  users, plus supported bridge outbounds. VLESS-5D StatsService and live API
+  parity remains under verification.
 - RemnaNode 3.3.2 integration verified for the currently implemented API/runtime
   surface; this is not a claim of future RemnaNode compatibility.
 

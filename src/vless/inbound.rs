@@ -32,8 +32,8 @@ use crate::vless::relay_debug::{
     log_vless_request_diagnostics, log_vless_response_header_prefix,
 };
 use crate::vless::reverse::{
-    register_rvs_parent, reject_forward_command_for_reverse_user, reject_rvs_for_forward_user,
-    revalidate_reverse_user,
+    register_rvs_parent, register_rvs_parent_for_user, reject_forward_command_for_reverse_user,
+    reject_rvs_for_forward_user, revalidate_reverse_user,
 };
 use crate::vless::udp_relay::{
     relay_vless_udp_bidirectional, relay_vless_udp_split_with_overflow_alert,
@@ -485,6 +485,7 @@ struct VlessRvsRelayPrepared<S> {
     auth: VlessAuthenticatedClient,
     initial_payload: Vec<u8>,
     reverse_tag: String,
+    user_manager: Option<Arc<VlessUserManager>>,
 }
 
 struct VlessReverseTcpRelayPrepared<S> {
@@ -677,6 +678,10 @@ where
         AuthenticatedUsers::Shared(manager) => manager.as_ref(),
         AuthenticatedUsers::Local(manager) => manager,
     };
+    let shared_user_manager = match &users {
+        AuthenticatedUsers::Shared(manager) => Some(Arc::clone(manager)),
+        AuthenticatedUsers::Local(_) => None,
+    };
 
     let stats_state = if let Some(auth_ctx) = auth_ctx {
         auth_ctx.stats_for(&auth.inbound_tag)
@@ -812,6 +817,7 @@ where
                 auth,
                 initial_payload,
                 reverse_tag,
+                user_manager: shared_user_manager,
             }),
             stats,
         ));
@@ -1148,6 +1154,11 @@ where
                             .map_err(|err| stage_error(RealityAcceptedStage::Vless, err))?;
                         if !initial_payload.is_empty() {
                             if let Some(stats) = stats.as_ref() {
+                                // The initial bytes were submitted as part of
+                                // the mux NEW frame before the relay starts.
+                                // Attribute them to the selected Reverse route
+                                // once the portal accepted that child.
+                                stats.record_outbound_uplink(initial_payload.len() as u64);
                                 stats.record_user_uplink(initial_payload.len() as u64);
                             }
                         }
@@ -2261,7 +2272,7 @@ where
 async fn run_prepared_rvs_relay<S>(
     prepared: VlessRvsRelayPrepared<S>,
     router: Option<&Arc<RuntimeRouter>>,
-    _stats: Option<&StatsConnection>,
+    stats: Option<&StatsConnection>,
 ) -> std::io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -2295,6 +2306,9 @@ where
         "VLESS reverse parent registration started"
     );
 
+    let user_id = prepared.auth.id;
+    let user_manager = prepared.user_manager.as_ref();
+    let stats_session = stats.map(|connection| connection.session().clone());
     let registration = if let Some((traffic, user_uuid)) = prepared.vision {
         let vision_direct = VisionDirectCapability::blocked_by_vless_encryption();
         let parent = PrefixedStream::new(
@@ -2306,10 +2320,36 @@ where
             ),
             prepared.initial_payload,
         );
-        register_rvs_parent(&registry, &outbound_manager, &prepared.reverse_tag, parent).await
+        let parent = StatsIo::new(parent, stats_session, StatsIoKind::ClientRelay);
+        if let Some(users) = user_manager {
+            register_rvs_parent_for_user(
+                &registry,
+                &outbound_manager,
+                users,
+                &user_id,
+                &prepared.reverse_tag,
+                parent,
+            )
+            .await
+        } else {
+            register_rvs_parent(&registry, &outbound_manager, &prepared.reverse_tag, parent).await
+        }
     } else {
         let parent = PrefixedStream::new(prepared.stream, prepared.initial_payload);
-        register_rvs_parent(&registry, &outbound_manager, &prepared.reverse_tag, parent).await
+        let parent = StatsIo::new(parent, stats_session, StatsIoKind::ClientRelay);
+        if let Some(users) = user_manager {
+            register_rvs_parent_for_user(
+                &registry,
+                &outbound_manager,
+                users,
+                &user_id,
+                &prepared.reverse_tag,
+                parent,
+            )
+            .await
+        } else {
+            register_rvs_parent(&registry, &outbound_manager, &prepared.reverse_tag, parent).await
+        }
     }
     .map_err(|err| stage_error(RealityAcceptedStage::Vless, err))?;
     registration.wait_until_closed().await;

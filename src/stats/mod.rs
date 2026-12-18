@@ -100,6 +100,16 @@ impl StatsState {
         user_level: Option<u32>,
         source_ip: Option<std::net::IpAddr>,
     ) -> Option<StatsSession> {
+        self.session_for_inbound_tag(self.inbound_tag.clone(), user_email, user_level, source_ip)
+    }
+
+    pub fn session_for_inbound_tag(
+        &self,
+        inbound_tag: String,
+        user_email: Option<String>,
+        user_level: Option<u32>,
+        source_ip: Option<std::net::IpAddr>,
+    ) -> Option<StatsSession> {
         if !self.enabled() {
             return None;
         }
@@ -107,7 +117,7 @@ impl StatsState {
             Arc::clone(&self.registry),
             self.base_policy,
             self.policy_config.as_deref(),
-            self.inbound_tag.clone(),
+            inbound_tag,
             self.outbound_tag.clone(),
             user_email,
             user_level,

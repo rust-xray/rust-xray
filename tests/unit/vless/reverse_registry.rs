@@ -6,6 +6,7 @@ use tokio::sync::Barrier;
 use super::ReverseEndpoint;
 use crate::mux::MuxClientWorker;
 use crate::runtime::RuntimeOutboundManager;
+use crate::vless::config::VlessClient;
 use crate::vless::protocol::VlessDestination;
 use crate::vless::reverse::{
     dispatch_reverse_tcp, PortalWorker, ReverseRegistry, ReverseRegistryConfig,
@@ -311,6 +312,67 @@ fn endpoint_removal_during_registration_prevents_stale_publication() {
         assert_eq!(registry.endpoint_count(), 0);
         assert_eq!(registry.pending_count_for_tag("remove-race"), 0);
         assert_eq!(outbound.get_protocol("remove-race"), None);
+    });
+}
+
+#[test]
+fn removing_reverse_user_during_registration_prevents_stale_publication() {
+    block_on(async {
+        let (registry, outbound) = test_registry(2);
+        let user_id = uuid::Uuid::parse_str("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb").unwrap();
+        let users = Arc::new(crate::vless::user_manager::VlessUserManager::new(
+            "dynamic-in",
+            vec![VlessClient {
+                id: user_id,
+                email: Some("reverse-user@test".to_string()),
+                flow: None,
+                level: None,
+                testseed: crate::vless::UPSTREAM_DEFAULT_TESTSEED,
+                reverse_tag: Some("remove-user-race".to_string()),
+            }],
+        ));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        registry.set_before_commit_pause(Arc::clone(&entered), Arc::clone(&release));
+        let (client, peer) = duplex(8192);
+        let registry_task = Arc::clone(&registry);
+        let outbound_task = Arc::clone(&outbound);
+        let users_task = Arc::clone(&users);
+        let task = tokio::spawn(async move {
+            registry_task
+                .register_parent_for_user(
+                    registry_task.config(),
+                    &outbound_task,
+                    &users_task,
+                    &user_id,
+                    "remove-user-race",
+                    client,
+                )
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(1), entered.notified())
+            .await
+            .expect("registration reached commit boundary");
+
+        {
+            let _lifecycle = outbound.reverse_lifecycle_guard();
+            users
+                .remove_user_by_email("reverse-user@test")
+                .expect("remove authenticated user");
+            outbound
+                .remove_user_reverse_tag_locked("remove-user-race")
+                .expect("retire the removed user's route epoch");
+        }
+        release.notify_one();
+        let err = match task.await.expect("registration task joined") {
+            Err(err) => err,
+            Ok(_) => panic!("removed user must not publish a parent"),
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        let _ = peer_bytes_until_eof(peer).await;
+        assert_eq!(registry.endpoint_count(), 0);
+        assert_eq!(registry.pending_count_for_tag("remove-user-race"), 0);
+        assert_eq!(outbound.get_protocol("remove-user-race"), None);
     });
 }
 

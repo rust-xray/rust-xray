@@ -1326,10 +1326,7 @@ async fn run_server(opts: RunOptions) -> std::io::Result<()> {
         );
     }
 
-    // Reverse-tagged VLESS outbounds run owned bridge supervisors. Retain the
-    // handles so shutdown can cancel and join each bounded parent pool.
-    let mut reverse_bridge_supervisors: Vec<crate::vless::reverse::ReverseBridgeSupervisor> =
-        Vec::new();
+    // Startup and HandlerService Reverse bridges share runtime ownership.
     for outbound in &xray.outbounds {
         if crate::runtime::outbound_protocol_from_object(outbound)
             .map(|protocol| protocol == crate::runtime::OutboundProtocol::Vless)
@@ -1342,20 +1339,28 @@ async fn run_server(opts: RunOptions) -> std::io::Result<()> {
                         .clone()
                         .filter(|value| !value.is_empty())
                         .unwrap_or_else(|| "vless-out".to_string());
-                    let mut supervisor = crate::vless::reverse::spawn_reverse_bridge(
-                        tag,
+                    let mut supervisor = crate::vless::reverse::spawn_reverse_bridge_with_stats(
+                        tag.clone(),
                         dial,
                         Arc::clone(&handler_runtime.router),
                         crate::outbound::OutboundConnectRuntime::shared(),
+                        Some(handler_runtime.stats.clone()),
                     );
                     if let Err(err) = supervisor.wait_ready().await {
                         supervisor.shutdown().await;
-                        for existing in reverse_bridge_supervisors.drain(..) {
-                            existing.shutdown().await;
-                        }
+                        handler_runtime.shutdown_reverse_bridges().await;
                         return Err(stage_error("failed to start Reverse bridge", err));
                     }
-                    reverse_bridge_supervisors.push(supervisor);
+                    if let Err(err) = handler_runtime
+                        .outbound
+                        .own_reverse_bridge_supervisor(&tag, supervisor)
+                    {
+                        handler_runtime.shutdown_reverse_bridges().await;
+                        return Err(stage_error(
+                            "failed to own Reverse bridge",
+                            std::io::Error::other(err.to_string()),
+                        ));
+                    }
                 }
                 Ok(_) => {}
                 Err(err) => {
@@ -1380,9 +1385,7 @@ async fn run_server(opts: RunOptions) -> std::io::Result<()> {
                             "critical task exited: api server error: {err}"
                         ));
                         error!(error = %err, "Xray API server task failed");
-                        for supervisor in reverse_bridge_supervisors.drain(..) {
-                            supervisor.shutdown().await;
-                        }
+                        handler_runtime.shutdown_reverse_bridges().await;
                         return Err(err);
                     }
                     Err(join_err) => {
@@ -1390,9 +1393,7 @@ async fn run_server(opts: RunOptions) -> std::io::Result<()> {
                             "critical task exited: api server join error: {join_err}"
                         ));
                         error!(error = %join_err, "Xray API server task join failed");
-                        for supervisor in reverse_bridge_supervisors.drain(..) {
-                            supervisor.shutdown().await;
-                        }
+                        handler_runtime.shutdown_reverse_bridges().await;
                         return Err(std::io::Error::other(join_err));
                     }
                 }
@@ -1416,9 +1417,7 @@ async fn run_server(opts: RunOptions) -> std::io::Result<()> {
         }
     }
 
-    for supervisor in reverse_bridge_supervisors.drain(..) {
-        supervisor.shutdown().await;
-    }
+    handler_runtime.shutdown_reverse_bridges().await;
 
     crate::startup_log::eprintln_bootstrap("run_server returning");
     info!("rust-xray run_server exiting");

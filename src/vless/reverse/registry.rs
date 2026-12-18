@@ -242,6 +242,10 @@ impl ReverseRegistry {
         outbound_manager: &Arc<RuntimeOutboundManager>,
         reverse_tag: &str,
         max_workers: usize,
+        user_auth: Option<(
+            &Arc<crate::vless::user_manager::VlessUserManager>,
+            &uuid::Uuid,
+        )>,
     ) -> std::io::Result<PendingReverseRegistration> {
         let tag = reverse_tag.trim();
         if tag.is_empty() {
@@ -252,6 +256,9 @@ impl ReverseRegistry {
         }
 
         let _lifecycle = outbound_manager.reverse_lifecycle_guard();
+        if let Some((users, user_id)) = user_auth {
+            crate::vless::reverse::revalidate_reverse_user(users, user_id, tag)?;
+        }
         if let Some(protocol) = outbound_manager.get_protocol(tag) {
             if protocol != OutboundProtocol::Reverse {
                 return Err(std::io::Error::new(
@@ -293,6 +300,7 @@ impl ReverseRegistry {
             portal: None,
             reservation_active: true,
             committed: false,
+            user_auth: user_auth.map(|(users, user_id)| (Arc::clone(users), *user_id)),
         })
     }
 
@@ -306,9 +314,53 @@ impl ReverseRegistry {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        self.register_parent_inner(config, outbound_manager, reverse_tag, parent, None)
+            .await
+    }
+
+    pub async fn register_parent_for_user<S>(
+        self: &Arc<Self>,
+        config: &ReverseRegistryConfig,
+        outbound_manager: &Arc<RuntimeOutboundManager>,
+        users: &Arc<crate::vless::user_manager::VlessUserManager>,
+        user_id: &uuid::Uuid,
+        reverse_tag: &str,
+        parent: S,
+    ) -> std::io::Result<ReverseRegistration>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        self.register_parent_inner(
+            config,
+            outbound_manager,
+            reverse_tag,
+            parent,
+            Some((users, user_id)),
+        )
+        .await
+    }
+
+    async fn register_parent_inner<S>(
+        self: &Arc<Self>,
+        config: &ReverseRegistryConfig,
+        outbound_manager: &Arc<RuntimeOutboundManager>,
+        reverse_tag: &str,
+        parent: S,
+        user_auth: Option<(
+            &Arc<crate::vless::user_manager::VlessUserManager>,
+            &uuid::Uuid,
+        )>,
+    ) -> std::io::Result<ReverseRegistration>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
         let (max_concurrency, max_connections) = mux_client_limits();
-        let mut pending =
-            self.reserve_registration(outbound_manager, reverse_tag, config.max_workers_per_tag)?;
+        let mut pending = self.reserve_registration(
+            outbound_manager,
+            reverse_tag,
+            config.max_workers_per_tag,
+            user_auth,
+        )?;
         let client = crate::mux::MuxClientWorker::spawn(parent, max_concurrency, max_connections)?;
         pending.client = Some(Arc::clone(&client));
 
@@ -489,6 +541,10 @@ struct PendingReverseRegistration {
     portal: Option<Arc<PortalWorker>>,
     reservation_active: bool,
     committed: bool,
+    user_auth: Option<(
+        Arc<crate::vless::user_manager::VlessUserManager>,
+        uuid::Uuid,
+    )>,
 }
 
 impl PendingReverseRegistration {
@@ -498,6 +554,9 @@ impl PendingReverseRegistration {
         _config: &ReverseRegistryConfig,
     ) -> std::io::Result<ReverseRegistration> {
         let _lifecycle = outbound_manager.reverse_lifecycle_guard();
+        if let Some((users, user_id)) = &self.user_auth {
+            crate::vless::reverse::revalidate_reverse_user(users, user_id, &self.tag)?;
+        }
         let mut state = self
             .registry
             .state

@@ -31,6 +31,7 @@ const BRIDGE_POOL_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 pub const MAX_REVERSE_BRIDGE_WORKERS: usize = 32;
 const MAX_INITIAL_CONNECT_ATTEMPTS: usize = 3;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+const BRIDGE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Owns one Reverse bridge worker pool. Runtime shutdown cancels and joins its
 /// monitor and every parent task; dropping the handle is a cancellation safety
@@ -136,6 +137,7 @@ pub async fn run_reverse_bridge_parent(
         router,
         connect_runtime,
         Arc::new(ReverseBridgeMetrics::new()),
+        None,
     )
     .await
 }
@@ -145,9 +147,10 @@ pub(crate) async fn run_reverse_bridge_parent_with_metrics(
     router: &Arc<RuntimeRouter>,
     connect_runtime: &Arc<OutboundConnectRuntime>,
     metrics: Arc<ReverseBridgeMetrics>,
+    stats: Option<crate::stats::StatsState>,
 ) -> std::io::Result<()> {
     let (mut stream, route_env) =
-        register_reverse_bridge_parent(0, dial, router, connect_runtime).await?;
+        register_reverse_bridge_parent(0, dial, router, connect_runtime, stats.as_ref()).await?;
     metrics.mark_parent_ready();
     let reverse_tag = dial.reverse_tag.as_deref().unwrap_or("unknown");
     let result = handle_reverse_mux_cool_inbound_with_env(
@@ -169,6 +172,7 @@ async fn register_reverse_bridge_parent(
     dial: &VlessOutboundDialConfig,
     router: &Arc<RuntimeRouter>,
     connect_runtime: &Arc<OutboundConnectRuntime>,
+    stats: Option<&crate::stats::StatsState>,
 ) -> std::io::Result<(VlessOutboundStream, MuxRouteEnv)> {
     let reverse_tag = dial
         .reverse_tag
@@ -223,7 +227,9 @@ async fn register_reverse_bridge_parent(
         vision_mux_udp_only: false,
         udp_idle_timeout: Duration::from_secs(300),
         policy: crate::vless::VlessInboundPolicy::default(),
-        stats: None,
+        stats: stats.and_then(|state| {
+            state.session_for_inbound_tag(reverse_tag.to_string(), None, None, None)
+        }),
         xudp: XudpManager::shared(),
         #[cfg(test)]
         test_dispatch_counter: None,
@@ -239,11 +245,22 @@ pub fn spawn_reverse_bridge(
     router: Arc<RuntimeRouter>,
     connect_runtime: Arc<OutboundConnectRuntime>,
 ) -> ReverseBridgeSupervisor {
+    spawn_reverse_bridge_with_stats(outbound_tag, dial, router, connect_runtime, None)
+}
+
+pub fn spawn_reverse_bridge_with_stats(
+    outbound_tag: String,
+    dial: VlessOutboundDialConfig,
+    router: Arc<RuntimeRouter>,
+    connect_runtime: Arc<OutboundConnectRuntime>,
+    stats: Option<crate::stats::StatsState>,
+) -> ReverseBridgeSupervisor {
     spawn_reverse_bridge_with_cap(
         outbound_tag,
         dial,
         router,
         connect_runtime,
+        stats,
         MAX_REVERSE_BRIDGE_WORKERS,
     )
 }
@@ -256,7 +273,14 @@ pub(crate) fn spawn_reverse_bridge_with_test_cap(
     connect_runtime: Arc<OutboundConnectRuntime>,
     worker_cap: usize,
 ) -> ReverseBridgeSupervisor {
-    spawn_reverse_bridge_with_cap(outbound_tag, dial, router, connect_runtime, worker_cap)
+    spawn_reverse_bridge_with_cap(
+        outbound_tag,
+        dial,
+        router,
+        connect_runtime,
+        None,
+        worker_cap,
+    )
 }
 
 fn spawn_reverse_bridge_with_cap(
@@ -264,6 +288,7 @@ fn spawn_reverse_bridge_with_cap(
     dial: VlessOutboundDialConfig,
     router: Arc<RuntimeRouter>,
     connect_runtime: Arc<OutboundConnectRuntime>,
+    stats: Option<crate::stats::StatsState>,
     worker_cap: usize,
 ) -> ReverseBridgeSupervisor {
     let (cancel, cancel_rx) = watch::channel(false);
@@ -277,6 +302,7 @@ fn spawn_reverse_bridge_with_cap(
         dial,
         router,
         connect_runtime,
+        stats,
         cancel_rx,
         startup_tx,
         worker_cap.max(1),
@@ -315,6 +341,7 @@ async fn run_reverse_bridge_pool(
     dial: VlessOutboundDialConfig,
     router: Arc<RuntimeRouter>,
     connect_runtime: Arc<OutboundConnectRuntime>,
+    stats: Option<crate::stats::StatsState>,
     mut cancel_rx: watch::Receiver<bool>,
     startup_tx: watch::Sender<Option<Result<(), String>>>,
     worker_cap: usize,
@@ -339,6 +366,7 @@ async fn run_reverse_bridge_pool(
         &dial,
         &router,
         &connect_runtime,
+        stats.as_ref(),
         cancel_rx.clone(),
         worker_ready_tx.clone(),
         #[cfg(test)]
@@ -379,7 +407,6 @@ async fn run_reverse_bridge_pool(
                             startup_tx.send_replace(Some(Err(format!(
                                 "Reverse bridge {outbound_tag} failed its initial RVS registration after {initial_attempts} attempts"
                             ))));
-                            break;
                         }
                     }
                     Some(Err(join_error)) => {
@@ -390,7 +417,6 @@ async fn run_reverse_bridge_pool(
                             startup_tx.send_replace(Some(Err(format!(
                                 "Reverse bridge {outbound_tag} failed its initial worker task after {initial_attempts} attempts"
                             ))));
-                            break;
                         }
                     }
                     None => break,
@@ -401,7 +427,7 @@ async fn run_reverse_bridge_pool(
                 monitor_tick_tx.send_modify(|ticks| *ticks = ticks.wrapping_add(1));
                 let now = tokio::time::Instant::now();
                 if !startup_complete {
-                    if workers.is_empty() && initial_attempts < MAX_INITIAL_CONNECT_ATTEMPTS && now >= retry_at {
+                    if workers.is_empty() && now >= retry_at {
                         spawn_bridge_worker(
                             &mut tasks,
                             &mut workers,
@@ -409,13 +435,14 @@ async fn run_reverse_bridge_pool(
                             &dial,
                             &router,
                             &connect_runtime,
+                            stats.as_ref(),
                             cancel_rx.clone(),
                             worker_ready_tx.clone(),
                             #[cfg(test)]
                             &test_metrics,
                         );
                         next_worker_id = next_worker_id.wrapping_add(1);
-                        initial_attempts += 1;
+                        initial_attempts = initial_attempts.saturating_add(1);
                     }
                     continue;
                 }
@@ -465,6 +492,7 @@ async fn run_reverse_bridge_pool(
                         &dial,
                         &router,
                         &connect_runtime,
+                        stats.as_ref(),
                         cancel_rx.clone(),
                         worker_ready_tx.clone(),
                         #[cfg(test)]
@@ -520,6 +548,7 @@ fn spawn_bridge_worker(
     dial: &VlessOutboundDialConfig,
     router: &Arc<RuntimeRouter>,
     connect_runtime: &Arc<OutboundConnectRuntime>,
+    stats: Option<&crate::stats::StatsState>,
     cancel_rx: watch::Receiver<bool>,
     ready_tx: mpsc::Sender<u64>,
     #[cfg(test)] test_metrics: &std::sync::Mutex<Vec<Arc<ReverseBridgeMetrics>>>,
@@ -550,6 +579,7 @@ fn spawn_bridge_worker(
     let dial = dial.clone();
     let router = Arc::clone(router);
     let connect_runtime = Arc::clone(connect_runtime);
+    let stats = stats.cloned();
     let task_id = tasks
         .spawn(async move {
             let result = run_managed_bridge_worker(
@@ -558,6 +588,7 @@ fn spawn_bridge_worker(
                 &router,
                 &connect_runtime,
                 worker_metrics,
+                stats,
                 cancel_rx,
                 ready_tx,
             )
@@ -578,13 +609,21 @@ async fn run_managed_bridge_worker(
     router: &Arc<RuntimeRouter>,
     connect_runtime: &Arc<OutboundConnectRuntime>,
     metrics: Arc<ReverseBridgeMetrics>,
+    stats: Option<crate::stats::StatsState>,
     mut cancel_rx: watch::Receiver<bool>,
     ready_tx: mpsc::Sender<u64>,
 ) -> std::io::Result<()> {
-    let (stream, route_env) = tokio::select! {
+    let registration = tokio::select! {
         _ = wait_for_cancel(&mut cancel_rx) => return Ok(()),
-        result = register_reverse_bridge_parent(id, dial, router, connect_runtime) => result?,
+        result = tokio::time::timeout(
+            BRIDGE_CONNECT_TIMEOUT,
+            register_reverse_bridge_parent(id, dial, router, connect_runtime, stats.as_ref()),
+        ) => result.map_err(|_| Error::new(
+            ErrorKind::TimedOut,
+            format!("Reverse bridge parent registration exceeded {BRIDGE_CONNECT_TIMEOUT:?}"),
+        ))??,
     };
+    let (stream, route_env) = registration;
     metrics.mark_parent_ready();
     let mut parent_task = JoinSet::new();
     let parent_metrics = Arc::clone(&metrics);

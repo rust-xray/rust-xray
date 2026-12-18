@@ -9,8 +9,8 @@ mod portal;
 mod registry;
 
 pub use bridge::{
-    run_reverse_bridge_parent, spawn_reverse_bridge, ReverseBridgeSupervisor,
-    BRIDGE_RECONNECT_DELAY, MAX_REVERSE_BRIDGE_WORKERS,
+    run_reverse_bridge_parent, spawn_reverse_bridge, spawn_reverse_bridge_with_stats,
+    ReverseBridgeSupervisor, BRIDGE_RECONNECT_DELAY, MAX_REVERSE_BRIDGE_WORKERS,
 };
 pub use control::{
     decode_reverse_control, encode_reverse_control, encode_reverse_control_active,
@@ -113,6 +113,33 @@ where
 {
     registry
         .register_parent(registry.config(), outbound_manager, reverse_tag, parent)
+        .await
+}
+
+/// Register a parent only while the authenticated dynamic user still owns the
+/// requested Reverse tag. Validation is repeated at reservation under the
+/// same lifecycle lock used by removal; endpoint epochs reject a later stale
+/// commit if removal wins while the mux control session is being prepared.
+pub async fn register_rvs_parent_for_user<S>(
+    registry: &Arc<ReverseRegistry>,
+    outbound_manager: &Arc<RuntimeOutboundManager>,
+    users: &Arc<VlessUserManager>,
+    user_id: &uuid::Uuid,
+    reverse_tag: &str,
+    parent: S,
+) -> std::io::Result<ReverseRegistration>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    registry
+        .register_parent_for_user(
+            registry.config(),
+            outbound_manager,
+            users,
+            user_id,
+            reverse_tag,
+            parent,
+        )
         .await
 }
 

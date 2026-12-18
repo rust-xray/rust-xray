@@ -78,8 +78,7 @@ fn decode_typed<T: Message + Default>(
         .map_err(|err| HandlerConfigError::invalid(format!("failed to decode {expected}: {err}")))
 }
 
-/// Dynamic HandlerService currently cannot preserve the Reverse-only account
-/// lifecycle. Reject any present Reverse intent before creating runtime state.
+/// Validate the reduced Reverse account shape accepted by HandlerService.
 pub fn validate_dynamic_vless_reverse_account(
     reverse: Option<&VlessAccountReverse>,
 ) -> Result<(), HandlerConfigError> {
@@ -96,9 +95,7 @@ pub fn validate_dynamic_vless_reverse_account(
             "vless account reverse.tag is required and must be nonempty",
         ));
     }
-    Err(HandlerConfigError::unsupported(
-        "dynamic VLESS Reverse accounts are not supported",
-    ))
+    Ok(())
 }
 
 fn encode_typed<T: Message>(message: &T, type_name: &str) -> TypedMessage {
@@ -380,7 +377,18 @@ fn vless_client_from_proto(user: &ProtoUser) -> Result<VlessClientObject, Handle
     let vless = Account::decode(account.value.as_slice()).map_err(|err| {
         HandlerConfigError::invalid(format!("failed to decode vless account: {err}"))
     })?;
+    if !vless.encryption.trim().is_empty() && !vless.encryption.trim().eq_ignore_ascii_case("none")
+    {
+        return Err(HandlerConfigError::invalid(format!(
+            "unsupported vless account encryption: {}",
+            vless.encryption
+        )));
+    }
     validate_dynamic_vless_reverse_account(vless.reverse.as_ref())?;
+    let reverse_tag = vless
+        .reverse
+        .as_ref()
+        .map(|reverse| reverse.tag.trim().to_string());
     Ok(VlessClientObject {
         id: vless.id,
         email: if user.email.is_empty() {
@@ -403,7 +411,10 @@ fn vless_client_from_proto(user: &ProtoUser) -> Result<VlessClientObject, Handle
         } else {
             Some(vless.testseed.clone())
         },
-        reverse: None,
+        reverse: reverse_tag.map(|tag| crate::config::xray::raw::VlessReverseClientConfig {
+            tag,
+            sniffing: None,
+        }),
         extra: Default::default(),
     })
 }
@@ -449,6 +460,25 @@ fn inbound_object_from_handler_config(
         .iter()
         .map(vless_client_from_proto)
         .collect::<Result<Vec<_>, _>>()?;
+
+    let built_clients = crate::vless::config::build_vless_clients(&clients)
+        .map_err(|err| HandlerConfigError::invalid(err.to_string()))?;
+    let mut ids = std::collections::HashSet::new();
+    let mut emails = std::collections::HashSet::new();
+    for (client, built) in clients.iter().zip(built_clients) {
+        if !ids.insert(built.id) {
+            return Err(HandlerConfigError::invalid(
+                "duplicate VLESS user id in dynamic inbound",
+            ));
+        }
+        if let Some(email) = client.email.as_deref().filter(|email| !email.is_empty()) {
+            if !emails.insert(email.to_ascii_lowercase()) {
+                return Err(HandlerConfigError::invalid(
+                    "duplicate VLESS user email in dynamic inbound",
+                ));
+            }
+        }
+    }
 
     let settings = VlessInboundSettings {
         clients: clients.clone(),
@@ -518,6 +548,7 @@ fn inbound_object_from_handler_config(
                     "email": client.email,
                     "flow": client.flow,
                     "level": client.level,
+                    "reverse": client.reverse.as_ref().map(|reverse| serde_json::json!({"tag": reverse.tag})),
                 })
             }).collect::<Vec<_>>(),
             "decryption": settings.decryption,
@@ -574,9 +605,13 @@ pub fn decode_inbound_handler_config(
 
 fn managed_user_to_proto(user: &ManagedUser) -> ProtoUser {
     let account = Account {
-        id: user.id.to_string(),
+        id: user.account_wire_id.to_string(),
         flow: user.flow.clone().unwrap_or_default(),
         encryption: "none".to_string(),
+        reverse: user.reverse_tag.as_ref().map(|tag| VlessAccountReverse {
+            tag: tag.clone(),
+            sniffing: None,
+        }),
         ..Default::default()
     };
     ProtoUser {

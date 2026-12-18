@@ -101,6 +101,10 @@ impl HandlerRuntime {
         }
     }
 
+    pub async fn shutdown_reverse_bridges(&self) {
+        self.outbound.shutdown_reverse_bridges().await;
+    }
+
     pub fn register_outbound_stats(&self, tag: &str) {
         self.stats.register_outbound_tag(tag);
     }

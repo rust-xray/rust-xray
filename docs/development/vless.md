@@ -70,13 +70,12 @@ Rules:
 - `reverse.tag` must be non-empty; inbound `reverse.sniffing` is rejected.
 - Legacy top-level reverse JSON is unsupported in rust-xray config.
 
-Dynamic HandlerService account conversion fails closed. An absent
-`Account.reverse` retains ordinary VLESS behavior. A present valid Reverse
-message returns `UNIMPLEMENTED` at the dynamic boundary; a present empty
-message, missing/empty/whitespace tag, or Reverse sniffing returns
-`INVALID_ARGUMENT`. `AddInbound` validates all users before creating the
-listener or publishing the inbound. This does not disable startup-configured
-Reverse users.
+HandlerService preserves valid Reverse intent. An absent `Account.reverse`
+retains ordinary VLESS behavior. A present valid Reverse tag creates a
+Reverse-only managed user; empty messages, missing/empty/whitespace tags, or
+Reverse sniffing return `INVALID_ARGUMENT`. `AddInbound` validates every user
+before creating its listener or publishing users. Dynamic and startup users use
+the same authentication and command authorization path.
 
 ### Runtime (portal side)
 
@@ -288,13 +287,16 @@ user is supported. `OutboundProtocol::Vless` entries store the dial parameters
 in the proto config and decode on demand at dial time
 (`vless_outbound_dial_from_handler_config`).
 
-Dynamic `AddOutbound` rejects a valid Reverse-tagged VLESS config with
-`UNIMPLEMENTED` until dynamic bridge supervisor ownership exists. The typed
-outbound `reverse_tag` is a proto3 scalar with no presence bit: an omitted and
-explicitly empty scalar are wire-identical, so empty continues to represent an
-ordinary outbound; a nonempty whitespace-only scalar is distinguishable and
-rejected. This boundary is temporary and does not close RVS-5A-08, assigned to
-VLESS-5D.
+Dynamic `AddOutbound` installs a runtime-owned bridge supervisor for a valid
+Reverse-tagged VLESS config. Add returns after local validation and publication;
+remote parent registration is asynchronous and retried while the supervisor is
+alive. `RemoveOutbound` removes the outbound handler, cancels and joins its
+worker pool, and releases owned resources. The typed outbound `reverse_tag` is
+a proto3 scalar with no presence bit: omitted and explicitly empty values are
+wire-identical and mean ordinary VLESS; whitespace-only is rejected.
+VLESS-5D provides exact byte-boundary tests for Reverse parents and selected
+portal outbounds; complete StatsService and pinned live gRPC parity remains
+unverified. See [VLESS-5D](vless-5d-closure.md).
 
 ### Runtime
 

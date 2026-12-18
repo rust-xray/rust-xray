@@ -1,7 +1,7 @@
 //! Runtime registry for static and dynamic outbound handlers.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 
 use prost::Message;
 
@@ -85,6 +85,9 @@ pub struct RuntimeOutboundManager {
     registry: RwLock<OutboundRegistry>,
     commander_listener: RwLock<Option<Arc<CommanderOutboundListener>>>,
     reverse_registry: RwLock<Option<Arc<ReverseRegistry>>>,
+    reverse_bridge_supervisors:
+        Mutex<HashMap<String, crate::vless::reverse::ReverseBridgeSupervisor>>,
+    reverse_user_tag_owners: Mutex<HashMap<String, HashSet<String>>>,
 }
 
 impl Default for RuntimeOutboundManager {
@@ -94,6 +97,32 @@ impl Default for RuntimeOutboundManager {
             registry: RwLock::new(OutboundRegistry::default()),
             commander_listener: RwLock::new(None),
             reverse_registry: RwLock::new(None),
+            reverse_bridge_supervisors: Mutex::new(HashMap::new()),
+            reverse_user_tag_owners: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+pub(crate) struct ReverseUserTagReservation {
+    manager: Weak<RuntimeOutboundManager>,
+    inbound_tag: String,
+    committed: bool,
+}
+
+impl ReverseUserTagReservation {
+    pub(crate) fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for ReverseUserTagReservation {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        if let Some(manager) = self.manager.upgrade() {
+            let _lifecycle = manager.reverse_lifecycle_guard();
+            manager.release_reverse_user_tags_locked(&self.inbound_tag);
         }
     }
 }
@@ -133,9 +162,224 @@ impl RuntimeOutboundManager {
         self.insert_outbound(config, true)
     }
 
-    pub fn remove_outbound(self: &Arc<Self>, tag: &str) -> Result<(), OutboundManagerError> {
+    /// Install a HandlerService outbound and own a managed bridge supervisor
+    /// when its VLESS config carries `reverse_tag`.
+    pub fn add_outbound_managed(
+        self: &Arc<Self>,
+        config: OutboundHandlerConfig,
+        router: Arc<crate::routing::RuntimeRouter>,
+        connect_runtime: Arc<crate::outbound::runtime::OutboundConnectRuntime>,
+        stats: crate::stats::StatsState,
+        validate_tag: impl FnOnce(&str) -> Result<(), String>,
+    ) -> Result<(), OutboundManagerError> {
+        let (protocol, config) =
+            decode_outbound_handler_config(&config).map_err(map_config_error)?;
+        let bridge_dial = if protocol == OutboundProtocol::Vless {
+            let dial = crate::runtime::vless_outbound_dial_from_handler_config(&config)
+                .map_err(map_config_error)?;
+            dial.reverse_tag.is_some().then_some(dial)
+        } else {
+            None
+        };
+        let outbound_tag = config.tag.trim().to_string();
+        let mut supervisor = bridge_dial.map(|dial| {
+            crate::vless::reverse::spawn_reverse_bridge_with_stats(
+                outbound_tag.clone(),
+                dial,
+                router,
+                connect_runtime,
+                Some(stats),
+            )
+        });
+
         let _lifecycle = self.reverse_lifecycle_guard();
-        self.remove_outbound_locked(tag)
+        if self.is_reverse_user_tag_reserved_locked(&outbound_tag) {
+            return Err(OutboundManagerError::InvalidConfig {
+                message: "outbound tag collides with a Reverse user tag being installed"
+                    .to_string(),
+            });
+        }
+        validate_tag(&outbound_tag)
+            .map_err(|message| OutboundManagerError::InvalidConfig { message })?;
+        self.insert_outbound(config, true)?;
+        if let Some(supervisor) = supervisor.take() {
+            self.reverse_bridge_supervisors
+                .lock()
+                .expect("Reverse bridge supervisor lock")
+                .insert(outbound_tag, supervisor);
+        }
+        Ok(())
+    }
+
+    /// Reserve Reverse user tags while an AddInbound listener is being bound.
+    /// The reservation blocks a concurrent AddOutbound collision without
+    /// holding the lifecycle lock across the asynchronous listener setup.
+    pub(crate) fn reserve_reverse_user_tags(
+        self: &Arc<Self>,
+        inbound_tag: &str,
+        tags: Vec<String>,
+    ) -> Result<ReverseUserTagReservation, OutboundManagerError> {
+        let owner = inbound_tag.trim();
+        if owner.is_empty() {
+            return Err(OutboundManagerError::InvalidConfig {
+                message: "inbound tag is required for Reverse user tag ownership".to_string(),
+            });
+        }
+        let tags: HashSet<String> = tags
+            .into_iter()
+            .map(|tag| tag.trim().to_string())
+            .filter(|tag| !tag.is_empty())
+            .collect();
+        let _lifecycle = self.reverse_lifecycle_guard();
+        let mut owners = self
+            .reverse_user_tag_owners
+            .lock()
+            .expect("Reverse user tag owner lock");
+        if owners
+            .values()
+            .any(|existing_owners| existing_owners.contains(owner))
+        {
+            return Err(OutboundManagerError::AlreadyExists {
+                tag: owner.to_string(),
+            });
+        }
+        for tag in &tags {
+            if self
+                .get_protocol(tag)
+                .is_some_and(|protocol| protocol != OutboundProtocol::Reverse)
+            {
+                return Err(OutboundManagerError::InvalidConfig {
+                    message: format!("reverse tag collides with a non-Reverse outbound: {tag}"),
+                });
+            }
+        }
+        for tag in &tags {
+            owners
+                .entry(tag.clone())
+                .or_default()
+                .insert(owner.to_string());
+        }
+        Ok(ReverseUserTagReservation {
+            manager: Arc::downgrade(self),
+            inbound_tag: owner.to_string(),
+            committed: false,
+        })
+    }
+
+    pub(crate) fn is_reverse_user_tag_reserved(&self, tag: &str) -> bool {
+        self.reverse_user_tag_owners
+            .lock()
+            .expect("Reverse user tag owner lock")
+            .get(tag.trim())
+            .is_some_and(|owners| !owners.is_empty())
+    }
+
+    pub(crate) fn release_reverse_user_tags_locked(&self, inbound_tag: &str) {
+        let owner = inbound_tag.trim();
+        let mut owners = self
+            .reverse_user_tag_owners
+            .lock()
+            .expect("Reverse user tag owner lock");
+        owners.retain(|_, inbound_owners| {
+            inbound_owners.remove(owner);
+            !inbound_owners.is_empty()
+        });
+    }
+
+    pub(crate) fn release_reverse_user_tag_for_inbound_locked(
+        &self,
+        inbound_tag: &str,
+        reverse_tag: &str,
+    ) {
+        let owner = inbound_tag.trim();
+        let tag = reverse_tag.trim();
+        let mut owners = self
+            .reverse_user_tag_owners
+            .lock()
+            .expect("Reverse user tag owner lock");
+        if let Some(inbound_owners) = owners.get_mut(tag) {
+            inbound_owners.remove(owner);
+            if inbound_owners.is_empty() {
+                owners.remove(tag);
+            }
+        }
+    }
+
+    fn is_reverse_user_tag_reserved_locked(&self, tag: &str) -> bool {
+        self.is_reverse_user_tag_reserved(tag)
+    }
+
+    /// Transfer an already-ready startup bridge into runtime ownership.
+    pub fn own_reverse_bridge_supervisor(
+        &self,
+        outbound_tag: &str,
+        supervisor: crate::vless::reverse::ReverseBridgeSupervisor,
+    ) -> Result<(), OutboundManagerError> {
+        let _lifecycle = self.reverse_lifecycle_guard();
+        let tag = outbound_tag.trim();
+        if !self.contains(tag) {
+            return Err(OutboundManagerError::NotFound {
+                tag: tag.to_string(),
+            });
+        }
+        let mut supervisors = self
+            .reverse_bridge_supervisors
+            .lock()
+            .expect("Reverse bridge supervisor lock");
+        if supervisors.contains_key(tag) {
+            return Err(OutboundManagerError::AlreadyExists {
+                tag: tag.to_string(),
+            });
+        }
+        supervisors.insert(tag.to_string(), supervisor);
+        Ok(())
+    }
+
+    /// Detach all managed bridge handles before awaiting task shutdown.
+    pub async fn shutdown_reverse_bridges(&self) {
+        let supervisors = {
+            let _lifecycle = self.reverse_lifecycle_guard();
+            let mut owned = self
+                .reverse_bridge_supervisors
+                .lock()
+                .expect("Reverse bridge supervisor lock");
+            std::mem::take(&mut *owned)
+        };
+        for (_, supervisor) in supervisors {
+            supervisor.shutdown().await;
+        }
+    }
+
+    /// Remove an outbound, then join its owned supervisor outside manager locks.
+    pub async fn remove_outbound_managed(
+        self: &Arc<Self>,
+        tag: &str,
+    ) -> Result<(), OutboundManagerError> {
+        let supervisor = {
+            let _lifecycle = self.reverse_lifecycle_guard();
+            self.remove_outbound_locked(tag)?;
+            self.reverse_bridge_supervisors
+                .lock()
+                .expect("Reverse bridge supervisor lock")
+                .remove(tag.trim())
+        };
+        if let Some(supervisor) = supervisor {
+            supervisor.shutdown().await;
+        }
+        Ok(())
+    }
+
+    pub fn remove_outbound(self: &Arc<Self>, tag: &str) -> Result<(), OutboundManagerError> {
+        let supervisor = {
+            let _lifecycle = self.reverse_lifecycle_guard();
+            self.remove_outbound_locked(tag)?;
+            self.reverse_bridge_supervisors
+                .lock()
+                .expect("Reverse bridge supervisor lock")
+                .remove(tag.trim())
+        };
+        drop(supervisor);
+        Ok(())
     }
 
     fn remove_outbound_locked(&self, tag: &str) -> Result<(), OutboundManagerError> {
@@ -193,6 +437,27 @@ impl RuntimeOutboundManager {
             reverse_registry.remove_endpoint_sync(tag);
         }
         Ok(true)
+    }
+
+    /// Retire the endpoint epoch when its final Reverse user is removed. An
+    /// absent outbound can still have a registration in flight, so its epoch
+    /// must advance even when no route has committed yet.
+    pub(crate) fn remove_user_reverse_tag_locked(
+        &self,
+        tag: &str,
+    ) -> Result<(), OutboundManagerError> {
+        match self.get_protocol(tag) {
+            Some(OutboundProtocol::Reverse) => {
+                let _ = self.remove_reverse_outbound_locked(tag)?;
+            }
+            Some(_) => {}
+            None => {
+                if let Some(registry) = self.reverse_registry() {
+                    registry.remove_endpoint_sync(tag);
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn list_outbounds(&self) -> Vec<OutboundHandlerConfig> {
@@ -397,6 +662,14 @@ impl RuntimeOutboundManager {
             .collect();
         tags.sort();
         tags
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reverse_bridge_supervisor_count(&self) -> usize {
+        self.reverse_bridge_supervisors
+            .lock()
+            .expect("Reverse bridge supervisor lock")
+            .len()
     }
 
     /// Registration order of outbound tags (includes Commander when installed).
