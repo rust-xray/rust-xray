@@ -19,7 +19,7 @@ use crate::vless::outbound::{
 use crate::vless::protocol::{
     encode_vless_request, VlessCommand, VlessDestination, VlessRequest, RVS_MARKER_DOMAIN,
 };
-use crate::vless::reverse::control::{ControlState, ReverseBridgeMetrics};
+use crate::vless::reverse::control::ReverseBridgeMetrics;
 use crate::vless::user_manager::VlessAuthenticatedClient;
 
 /// Backoff between failed or completed bridge parent attempts.
@@ -42,6 +42,8 @@ pub struct ReverseBridgeSupervisor {
     task: Option<tokio::task::JoinHandle<()>>,
     #[cfg(test)]
     test_metrics: Arc<std::sync::Mutex<Vec<Arc<ReverseBridgeMetrics>>>>,
+    #[cfg(test)]
+    monitor_tick_rx: watch::Receiver<u64>,
 }
 
 impl std::fmt::Debug for ReverseBridgeSupervisor {
@@ -98,6 +100,20 @@ impl ReverseBridgeSupervisor {
                 (active + next_active, drain + next_drain)
             })
     }
+
+    #[cfg(test)]
+    pub(crate) fn test_monitor_tick_count(&self) -> u64 {
+        *self.monitor_tick_rx.borrow()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_for_monitor_tick_after(&mut self, previous: u64) {
+        while *self.monitor_tick_rx.borrow_and_update() <= previous {
+            if self.monitor_tick_rx.changed().await.is_err() {
+                return;
+            }
+        }
+    }
 }
 
 impl Drop for ReverseBridgeSupervisor {
@@ -131,7 +147,7 @@ pub(crate) async fn run_reverse_bridge_parent_with_metrics(
     metrics: Arc<ReverseBridgeMetrics>,
 ) -> std::io::Result<()> {
     let (mut stream, route_env) =
-        register_reverse_bridge_parent(dial, router, connect_runtime).await?;
+        register_reverse_bridge_parent(0, dial, router, connect_runtime).await?;
     metrics.mark_parent_ready();
     let reverse_tag = dial.reverse_tag.as_deref().unwrap_or("unknown");
     let result = handle_reverse_mux_cool_inbound_with_env(
@@ -149,6 +165,7 @@ pub(crate) async fn run_reverse_bridge_parent_with_metrics(
 }
 
 async fn register_reverse_bridge_parent(
+    parent_id: u64,
     dial: &VlessOutboundDialConfig,
     router: &Arc<RuntimeRouter>,
     connect_runtime: &Arc<OutboundConnectRuntime>,
@@ -184,7 +201,10 @@ async fn register_reverse_bridge_parent(
             format!("reverse bridge: unsupported portal response version: {version}"),
         ));
     }
-    info!(reverse_tag, "reverse bridge parent registered with portal");
+    info!(
+        parent_id,
+        reverse_tag, "reverse bridge parent registered with portal"
+    );
 
     let route_env = MuxRouteEnv {
         router: Arc::clone(router),
@@ -250,6 +270,8 @@ fn spawn_reverse_bridge_with_cap(
     let (startup_tx, startup_rx) = watch::channel(None::<Result<(), String>>);
     #[cfg(test)]
     let test_metrics = Arc::new(std::sync::Mutex::new(Vec::new()));
+    #[cfg(test)]
+    let (monitor_tick_tx, monitor_tick_rx) = watch::channel(0u64);
     let task = tokio::spawn(run_reverse_bridge_pool(
         outbound_tag.clone(),
         dial,
@@ -260,6 +282,8 @@ fn spawn_reverse_bridge_with_cap(
         worker_cap.max(1),
         #[cfg(test)]
         Arc::clone(&test_metrics),
+        #[cfg(test)]
+        monitor_tick_tx,
     ));
 
     ReverseBridgeSupervisor {
@@ -269,6 +293,8 @@ fn spawn_reverse_bridge_with_cap(
         task: Some(task),
         #[cfg(test)]
         test_metrics,
+        #[cfg(test)]
+        monitor_tick_rx,
     }
 }
 
@@ -293,6 +319,7 @@ async fn run_reverse_bridge_pool(
     startup_tx: watch::Sender<Option<Result<(), String>>>,
     worker_cap: usize,
     #[cfg(test)] test_metrics: Arc<std::sync::Mutex<Vec<Arc<ReverseBridgeMetrics>>>>,
+    #[cfg(test)] monitor_tick_tx: watch::Sender<u64>,
 ) {
     let (worker_ready_tx, mut worker_ready_rx) = mpsc::channel::<u64>(worker_cap);
     let mut workers = Vec::new();
@@ -301,6 +328,7 @@ async fn run_reverse_bridge_pool(
     let mut initial_attempts = 1usize;
     let mut startup_complete = false;
     let mut retry_at = tokio::time::Instant::now();
+    let mut saturation_reported = false;
     let mut monitor = tokio::time::interval(BRIDGE_MONITOR_INTERVAL);
     monitor.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -369,6 +397,8 @@ async fn run_reverse_bridge_pool(
                 }
             }
             _ = monitor.tick() => {
+                #[cfg(test)]
+                monitor_tick_tx.send_modify(|ticks| *ticks = ticks.wrapping_add(1));
                 let now = tokio::time::Instant::now();
                 if !startup_complete {
                     if workers.is_empty() && initial_attempts < MAX_INITIAL_CONNECT_ATTEMPTS && now >= retry_at {
@@ -395,10 +425,16 @@ async fn run_reverse_bridge_pool(
                         && worker.metrics.control_opened()
                         && worker.metrics.active_connections() == 0
                     {
-                        // Upstream retains a dead worker until its idle timer;
-                        // releasing an empty draining parent makes room for a
-                        // replacement without touching live application children.
-                        worker.metrics.request_shutdown();
+                        // Load metrics may lag a Mux admission that is awaiting
+                        // setup. Retirement shares the owner-side admission gate.
+                        if worker.metrics.request_empty_parent_retirement() {
+                            info!(
+                                outbound_tag,
+                                worker_id = worker.id,
+                                retirement_reason = "empty_draining_parent",
+                                "Reverse bridge parent retirement requested"
+                            );
+                        }
                     }
                 }
 
@@ -421,6 +457,7 @@ async fn run_reverse_bridge_pool(
                     workers.len(),
                     worker_cap,
                 ) {
+                    saturation_reported = false;
                     spawn_bridge_worker(
                         &mut tasks,
                         &mut workers,
@@ -435,28 +472,16 @@ async fn run_reverse_bridge_pool(
                     );
                     next_worker_id = next_worker_id.wrapping_add(1);
                 } else if need_worker && workers.len() >= worker_cap {
-                    let states = workers
-                        .iter()
-                        .map(|worker| (worker.id, worker.metrics.as_ref()))
-                        .collect::<Vec<_>>();
-                    if let Some(worker_id) = request_draining_capacity_reap(&states) {
-                        if let Some(worker) = workers.iter().find(|worker| worker.id == worker_id) {
-                            // At the hard resource limit, a draining parent with a
-                            // live child can otherwise occupy a slot forever. Keep
-                            // it intact while capacity remains; under saturation,
-                            // close the least-loaded draining parent and retain
-                            // ownership until its parent task has actually joined.
-                            warn!(
-                                outbound_tag,
-                                worker_id,
-                                active_connections = worker.metrics.active_connections(),
-                                worker_cap,
-                                "closing least-loaded draining bridge worker to release saturated capacity"
-                            );
-                        }
-                    } else {
-                        warn!(outbound_tag, worker_cap, "Reverse bridge worker cap reached with no draining worker available to reap");
+                    if !saturation_reported {
+                        warn!(
+                            outbound_tag,
+                            worker_cap,
+                            "Reverse bridge worker cap reached; preserving owned parents and waiting for capacity"
+                        );
                     }
+                    saturation_reported = true;
+                } else {
+                    saturation_reported = false;
                 }
             }
         }
@@ -473,6 +498,13 @@ async fn run_reverse_bridge_pool(
         tasks.abort_all();
         while tasks.join_next().await.is_some() {}
     }
+    workers.clear();
+    info!(
+        outbound_tag,
+        remaining_owned_workers = workers.len(),
+        remaining_parent_tasks = tasks.len(),
+        "Reverse bridge supervisor stopped"
+    );
     if !startup_complete && startup_tx.borrow().is_none() {
         startup_tx.send_replace(Some(Err(format!(
             "Reverse bridge {outbound_tag} supervisor stopped before initial registration"
@@ -492,7 +524,23 @@ fn spawn_bridge_worker(
     ready_tx: mpsc::Sender<u64>,
     #[cfg(test)] test_metrics: &std::sync::Mutex<Vec<Arc<ReverseBridgeMetrics>>>,
 ) {
+    let owned_workers = workers.len() + 1;
+    let pending_dials = workers
+        .iter()
+        .filter(|worker| {
+            !worker.metrics.control_opened() && !worker.metrics.is_shutdown_requested()
+        })
+        .count()
+        + 1;
+    info!(
+        outbound_tag = dial.reverse_tag.as_deref().unwrap_or("unknown"),
+        worker_id = id,
+        owned_workers,
+        pending_dials,
+        "Reverse bridge worker task spawned"
+    );
     let metrics = Arc::new(ReverseBridgeMetrics::new());
+    metrics.set_parent_id(id);
     #[cfg(test)]
     test_metrics
         .lock()
@@ -535,7 +583,7 @@ async fn run_managed_bridge_worker(
 ) -> std::io::Result<()> {
     let (stream, route_env) = tokio::select! {
         _ = wait_for_cancel(&mut cancel_rx) => return Ok(()),
-        result = register_reverse_bridge_parent(dial, router, connect_runtime) => result?,
+        result = register_reverse_bridge_parent(id, dial, router, connect_runtime) => result?,
     };
     metrics.mark_parent_ready();
     let mut parent_task = JoinSet::new();
@@ -559,7 +607,10 @@ async fn run_managed_bridge_worker(
                 let _ = ready_tx.try_send(id);
             }
             joined = parent_task.join_next() => {
-                return map_parent_join(joined);
+                let result = map_parent_join(joined);
+                #[cfg(test)]
+                metrics.wait_worker_completion_barrier().await;
+                return result;
             }
             _ = wait_for_cancel(&mut cancel_rx) => {
                 metrics.request_shutdown();
@@ -625,26 +676,10 @@ fn should_spawn_bridge_worker(
     need_worker && !has_pending_dial && retry_ready && owned_workers < worker_cap
 }
 
-fn request_draining_capacity_reap(workers: &[(u64, &ReverseBridgeMetrics)]) -> Option<u64> {
-    let (worker_id, metrics) = workers
-        .iter()
-        .filter(|(_, metrics)| {
-            metrics.control_opened()
-                && metrics.state() == ControlState::Drain
-                && !metrics.is_shutdown_requested()
-        })
-        .min_by_key(|(_, metrics)| metrics.active_connections())?;
-    metrics.request_shutdown();
-    Some(*worker_id)
-}
-
 #[cfg(test)]
 mod pool_tests {
-    use super::{
-        bridge_pool_needs_worker, request_draining_capacity_reap, should_spawn_bridge_worker,
-        MAX_REVERSE_BRIDGE_WORKERS,
-    };
-    use crate::vless::reverse::control::{ControlState, ReverseBridgeMetrics};
+    use super::{bridge_pool_needs_worker, should_spawn_bridge_worker, MAX_REVERSE_BRIDGE_WORKERS};
+    use crate::vless::reverse::control::ReverseBridgeMetrics;
 
     #[test]
     fn scaling_uses_empty_pool_and_strict_integer_average_threshold() {
@@ -697,36 +732,7 @@ mod pool_tests {
     }
 
     #[test]
-    fn saturated_pool_reaps_least_loaded_draining_worker_only() {
-        let active = ReverseBridgeMetrics::new();
-        active.mark_control_open();
-        active.accept_payload(&[0x9a, 0x06, 0x01, 0xaa]).unwrap();
-        active.set_active_connections(100);
-
-        let unregistered = ReverseBridgeMetrics::new();
-        unregistered.set_active_connections(0);
-
-        let already_closing = draining_worker(1);
-        already_closing.request_shutdown();
-
-        let drain_with_four_children = draining_worker(4);
-        let drain_with_two_children = draining_worker(2);
-        let workers = [
-            (1, &active),
-            (2, &unregistered),
-            (3, &already_closing),
-            (4, &drain_with_four_children),
-            (5, &drain_with_two_children),
-        ];
-
-        assert_eq!(active.state(), ControlState::Active);
-        assert_eq!(
-            request_draining_capacity_reap(&workers),
-            Some(5),
-            "keep active, unregistered, and already-closing workers out of the reap set"
-        );
-        assert!(drain_with_two_children.is_shutdown_requested());
-        assert!(!drain_with_four_children.is_shutdown_requested());
+    fn saturated_pool_waits_for_owned_capacity_to_release() {
         assert!(!should_spawn_bridge_worker(
             true,
             false,
@@ -743,14 +749,132 @@ mod pool_tests {
         ));
     }
 
-    fn draining_worker(active_connections: usize) -> ReverseBridgeMetrics {
-        let metrics = ReverseBridgeMetrics::new();
+    #[test]
+    fn empty_retirement_is_idempotent_and_preserves_owned_children() {
+        let empty = std::sync::Arc::new(ReverseBridgeMetrics::new());
+        let mut shutdown = empty.shutdown_receiver();
+        assert!(empty.request_empty_parent_retirement());
+        assert!(shutdown.has_changed().unwrap());
+        shutdown.borrow_and_update();
+        assert!(!empty.request_empty_parent_retirement());
+        empty.request_shutdown();
+        assert!(!shutdown.has_changed().unwrap());
+
+        let occupied = std::sync::Arc::new(ReverseBridgeMetrics::new());
+        occupied.set_application_child_count(2);
+        assert!(!occupied.request_empty_parent_retirement());
+        assert!(!occupied.is_shutdown_requested());
+        occupied.set_application_child_count(0);
+        assert!(occupied.request_empty_parent_retirement());
+        assert!(occupied.is_shutdown_requested());
+    }
+
+    #[tokio::test]
+    async fn pending_admission_and_retirement_have_a_single_ordering() {
+        let metrics = std::sync::Arc::new(ReverseBridgeMetrics::new());
+        let admission = metrics.begin_child_admission().expect("admission accepted");
+        assert_eq!(metrics.pending_admission_count(), 1);
+        assert!(!metrics.request_empty_parent_retirement());
+        admission.complete(1);
+        assert_eq!(metrics.pending_admission_count(), 0);
+        assert_eq!(metrics.application_child_count(), 1);
+        assert!(!metrics.request_empty_parent_retirement());
+
+        metrics.set_application_child_count(0);
+        assert!(metrics.request_empty_parent_retirement());
+        assert!(metrics.begin_child_admission().is_none());
+    }
+
+    #[test]
+    fn drain_and_control_end_leave_fallback_admission_open_until_retirement() {
+        let metrics = std::sync::Arc::new(ReverseBridgeMetrics::new());
         metrics.mark_control_open();
         metrics
             .accept_payload(&[0x08, 0x01, 0x9a, 0x06, 0x01, 0xab])
-            .unwrap();
-        metrics.set_active_connections(active_connections);
-        metrics
+            .expect("valid DRAIN control");
+        metrics.mark_control_end();
+        metrics.set_active_connections(0);
+
+        let admission = metrics
+            .begin_child_admission()
+            .expect("DRAIN remains a fallback parent until retirement wins");
+        admission.complete(1);
+        assert!(!metrics.request_empty_parent_retirement());
+        assert_eq!(metrics.application_child_count(), 1);
+    }
+
+    #[test]
+    fn canceled_child_setup_releases_pending_ownership_during_shutdown() {
+        let metrics = std::sync::Arc::new(ReverseBridgeMetrics::new());
+        let admission = metrics.begin_child_admission().expect("admission accepted");
+        assert_eq!(metrics.pending_admission_count(), 1);
+        metrics.request_shutdown();
+        drop(admission);
+
+        assert_eq!(metrics.pending_admission_count(), 0);
+        assert_eq!(metrics.application_child_count(), 0);
+        assert!(metrics.begin_child_admission().is_none());
+    }
+
+    #[test]
+    fn failed_child_setup_releases_pending_ownership_for_retirement() {
+        let metrics = std::sync::Arc::new(ReverseBridgeMetrics::new());
+        let admission = metrics.begin_child_admission().expect("admission accepted");
+        assert_eq!(metrics.pending_admission_count(), 1);
+
+        // A setup error returns before `complete`; dropping the guard is the
+        // same synchronous cleanup path used by the Mux loop's `?` exits.
+        drop(admission);
+
+        assert_eq!(metrics.pending_admission_count(), 0);
+        assert_eq!(metrics.application_child_count(), 0);
+        assert!(metrics.request_empty_parent_retirement());
+    }
+
+    #[test]
+    fn concurrent_admission_and_retirement_share_one_linearization_point() {
+        for _ in 0..64 {
+            let metrics = std::sync::Arc::new(ReverseBridgeMetrics::new());
+            let start = std::sync::Arc::new(std::sync::Barrier::new(3));
+            let finish_admission = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let (admission_tx, admission_rx) = std::sync::mpsc::channel();
+            let (retirement_tx, retirement_rx) = std::sync::mpsc::channel();
+
+            let admission_metrics = std::sync::Arc::clone(&metrics);
+            let admission_start = std::sync::Arc::clone(&start);
+            let admission_finish = std::sync::Arc::clone(&finish_admission);
+            let admission_task = std::thread::spawn(move || {
+                admission_start.wait();
+                let admission = admission_metrics.begin_child_admission();
+                admission_tx.send(admission.is_some()).unwrap();
+                admission_finish.wait();
+                if let Some(admission) = admission {
+                    admission.complete(1);
+                }
+            });
+
+            let retirement_metrics = std::sync::Arc::clone(&metrics);
+            let retirement_start = std::sync::Arc::clone(&start);
+            let retirement_task = std::thread::spawn(move || {
+                retirement_start.wait();
+                retirement_tx
+                    .send(retirement_metrics.request_empty_parent_retirement())
+                    .unwrap();
+            });
+
+            start.wait();
+            let admitted = admission_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("admission thread did not reach its decision");
+            let retired = retirement_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("retirement thread did not reach its decision");
+            assert_ne!(admitted, retired);
+            finish_admission.wait();
+            admission_task.join().unwrap();
+            retirement_task.join().unwrap();
+            assert_eq!(metrics.application_child_count() == 1, admitted);
+        }
     }
 
     #[tokio::test(start_paused = true)]

@@ -54,11 +54,17 @@ recorded in the audit. VLESS-5B closes dynamic Reverse account downgrade,
 distinguishable empty Reverse outbound configuration, and transactional parent
 registration. VLESS-5C closes the Control wire codec, internal control-session,
 portal drain, worker-selection, and bounded bridge-pool lifecycle findings for
-the tested TCP scope. Reverse remains partial: general user UDP/XUDP, dynamic
-HandlerService Reverse accounts and dynamic Reverse-tagged outbounds fail
-closed; routing/accounting and broader transport combinations remain open.
+the tested TCP scope. VLESS-5C.1 closes occupied-parent reclamation, stale
+session ownership, strict measured traffic, and directly attributable
+replacement evidence for plain raw/TCP Reverse. G01/G02/G03 passed on one final
+release; the official-only G04 reference remains unattributed because its logs
+do not expose stable parent identity or ACTIVE/DRAIN state. Reverse remains
+partial: general user UDP/XUDP, dynamic HandlerService Reverse accounts and
+dynamic Reverse-tagged outbounds fail closed; routing/accounting and broader
+transport combinations remain open.
 See the [VLESS-5B closure](development/vless-5b-closure.md) and
-[VLESS-5C closure](development/vless-5c-closure.md).
+[VLESS-5C closure](development/vless-5c-closure.md) and
+[VLESS-5C.1 closure](development/vless-5c1-closure.md).
 This scoped status does not establish full Xray-core parity or production
 readiness.
 
@@ -296,7 +302,7 @@ is absent from the raw/REALITY transport.
 | `scripts/live_vless_encryption_smoke/run-live-vless-encryption-smoke.sh` | LIVE PASS | Encrypted 1RTT TCP, Vision, Mux, XUDP, UDP and modes |
 | `scripts/live_vless_encryption_smoke/run-live-vless-encryption-0rtt-smoke.sh` | LIVE PASS | All 24 candidate rows: native, xorpub, and random resumed TCP, Vision, Native UDP, Mux TCP, Generic Mux UDP, XUDP, Vision+XUDP, and mixed Mux |
 | `scripts/live_vless_reverse_smoke/run-live-vless-reverse-smoke.sh` | Historical LIVE PASS; VLESS-5A rerun failed at the half-close payload assertion | Pinned Xray 26.9.9 reached the Rust REALITY portal, registered an Rvs parent, and routed a child to the local echo target; the runner's `shutdown(SHUT_WR)` probe received an empty response. Pinned upstream Mux treats `End` as terminal. The old pass is not backed by a checked-in report and was not reproduced in 5A. |
-| `scripts/vless_5c/official_reverse_interop.py` | VLESS-5C LIVE PASS (focused local loopback roles) | G01 official portal + Rust bridge and G02 Rust portal + official bridge each transfer 257 exact sequential payloads, observe ACTIVE and DRAIN/replacement; G03 Rust↔Rust and G04 official reference verify exact payloads and heartbeat continuity. Detailed final-release evidence is in the VLESS-5C artifact directory. |
+| `scripts/vless_5c/official_reverse_interop.py` | VLESS-5C.1: G01/G02/G03 `LIVE_VERIFIED`; G04 `REFERENCE_ONLY_UNATTRIBUTED` | On release SHA-256 `c463af27…63227c` with pinned Xray 26.9.9, G01 and G02 each completed 259 exact exchanges (257 sequential before replacement evidence), zero measured retries/failures, distinct DRAIN→ACTIVE replacement, replacement-child attribution, original-child continuity, and process/resource cleanup. G03 completed 321 exact exchanges, including 32 simultaneous children, DRAIN/replacement, and zero remaining Rust workers, tasks, application sessions, or control sessions. G04 completed 259 exact exchanges and observed an ordered control-child End/open, but cannot prove parent identity, direct state, or child attribution from official logs. Full ordered evidence and counters are in the [VLESS-5C.1 artifact directory](../../rust-xray-artifacts/vless-5c.1/official-interop/final-release-c463af27/role-matrix.json). |
 
 The scripts produce their own reports; this repository does not store a single
 current aggregate report, so no new test counts are invented here. Upstream

@@ -660,7 +660,7 @@ fn runtime_config_from_xray(xray: &XrayConfig) -> std::io::Result<InboundListene
         .ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "no supported VLESS TCP REALITY inbound found",
+                "no supported VLESS TCP inbound found",
             )
         })
 }
@@ -780,13 +780,14 @@ fn reject_duplicate_uuid_across_logical_inbounds(
     Ok(())
 }
 
-fn merged_normalized_reality_inbounds(
+fn merged_normalized_inbounds(
     normalized: &NormalizedConfig,
 ) -> std::io::Result<
     Vec<(
         VlessRealityInbound,
         Vec<String>,
         BTreeMap<String, Vec<VlessClient>>,
+        bool,
     )>,
 > {
     let mut groups: Vec<(
@@ -794,24 +795,33 @@ fn merged_normalized_reality_inbounds(
         VlessRealityInbound,
         Vec<String>,
         BTreeMap<String, Vec<VlessClient>>,
+        bool,
     )> = Vec::new();
-    for inbound in normalized
-        .inbounds
-        .iter()
-        .filter_map(|inbound| match inbound {
-            NormalizedInbound::VlessReality(inbound) => Some(inbound),
-            _ => None,
-        })
-    {
+    for inbound in &normalized.inbounds {
+        let (inbound, plain_vless) = match inbound {
+            NormalizedInbound::VlessReality(inbound) => (inbound, false),
+            NormalizedInbound::VlessPlain(inbound) => (inbound, true),
+            _ => continue,
+        };
         let key = normalized_reality_merge_key(inbound);
         let tag = inbound
             .tag
             .clone()
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| "reality-in".to_string());
-        if let Some((_, existing, tags, logical_users)) = groups
+        if plain_vless {
+            let mut logical_users = BTreeMap::new();
+            logical_users.insert(tag.clone(), inbound.users.clone());
+            groups.push((
+                format!("plain-startup:{tag}"),
+                inbound.clone(),
+                vec![tag],
+                logical_users,
+                true,
+            ));
+        } else if let Some((_, existing, tags, logical_users, _)) = groups
             .iter_mut()
-            .find(|(group_key, _, _, _)| group_key == &key)
+            .find(|(group_key, _, _, _, is_plain)| group_key == &key && !*is_plain)
         {
             push_unique_string(tags, tag.clone());
             reject_duplicate_uuid_across_logical_inbounds(logical_users, &tag, &inbound.users)?;
@@ -833,13 +843,15 @@ fn merged_normalized_reality_inbounds(
             let tags = vec![tag.clone()];
             let mut logical_users = BTreeMap::new();
             logical_users.insert(tag, inbound.users.clone());
-            groups.push((key, inbound.clone(), tags, logical_users));
+            groups.push((key, inbound.clone(), tags, logical_users, false));
         }
     }
 
     Ok(groups
         .into_iter()
-        .map(|(_, inbound, tags, logical_users)| (inbound, tags, logical_users))
+        .map(|(_, inbound, tags, logical_users, plain_vless)| {
+            (inbound, tags, logical_users, plain_vless)
+        })
         .collect())
 }
 
@@ -856,17 +868,17 @@ fn runtime_config_from_normalized(
     xray: &XrayConfig,
     stats_registry: Arc<StatsRegistry>,
 ) -> std::io::Result<ServerRuntimeConfig> {
-    let runtimes = merged_normalized_reality_inbounds(normalized)?;
+    let runtimes = merged_normalized_inbounds(normalized)?;
     if runtimes.is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "no supported VLESS TCP REALITY inbound found",
+            "no supported VLESS TCP inbound found",
         ));
     }
     let stats_enabled = StatsState::from_xray_config(xray, None).enabled();
     let mut inbounds = Vec::with_capacity(runtimes.len());
 
-    for (inbound, merged_inbound_tags, logical_users) in runtimes {
+    for (inbound, merged_inbound_tags, logical_users, plain_vless) in runtimes {
         let _inbound_tag = inbound
             .tag
             .clone()
@@ -886,31 +898,43 @@ fn runtime_config_from_normalized(
             inbound,
             merged_inbound_tags,
             auth,
-            plain_vless: false,
+            plain_vless,
             router: None,
             encryption_server,
         };
         validate_reality_runtime_feature_gates(&listener_config)?;
 
-        info!(tag = ?listener_config.inbound.tag, "using VLESS REALITY inbound");
-
-        if listener_config.inbound.reality.show {
-            info!("REALITY show mode enabled in config");
+        if listener_config.plain_vless {
+            info!(tag = ?listener_config.inbound.tag, "using plain VLESS TCP inbound");
+        } else {
+            info!(tag = ?listener_config.inbound.tag, "using VLESS REALITY inbound");
+            if listener_config.inbound.reality.show {
+                info!("REALITY show mode enabled in config");
+            }
         }
 
         let total_users = listener_config.auth.auth_set().manager_count();
-        info!(
-            listen = %listener_config.inbound.listen_addr,
-            dest = %listener_config.inbound.reality.dest_addr,
-            server_names = ?listener_config.inbound.reality.server_names,
-            short_id_count = listener_config.inbound.reality.short_ids.len(),
-            transport = transport_log_label(&listener_config.inbound.transport),
-            max_time_diff = listener_config.inbound.reality.max_time_diff,
-            logical_inbound_count = total_users,
-            merged_inbound_tags = ?listener_config.merged_inbound_tags,
-            vless_fallback_count = listener_config.inbound.fallbacks.len(),
-            "loaded REALITY inbound settings"
-        );
+        if listener_config.plain_vless {
+            info!(
+                listen = %listener_config.inbound.listen_addr,
+                logical_inbound_count = total_users,
+                merged_inbound_tags = ?listener_config.merged_inbound_tags,
+                "loaded plain VLESS inbound settings"
+            );
+        } else {
+            info!(
+                listen = %listener_config.inbound.listen_addr,
+                dest = %listener_config.inbound.reality.dest_addr,
+                server_names = ?listener_config.inbound.reality.server_names,
+                short_id_count = listener_config.inbound.reality.short_ids.len(),
+                transport = transport_log_label(&listener_config.inbound.transport),
+                max_time_diff = listener_config.inbound.reality.max_time_diff,
+                logical_inbound_count = total_users,
+                merged_inbound_tags = ?listener_config.merged_inbound_tags,
+                vless_fallback_count = listener_config.inbound.fallbacks.len(),
+                "loaded REALITY inbound settings"
+            );
+        }
 
         for (index, fallback) in listener_config.inbound.fallbacks.iter().enumerate() {
             info!(
@@ -1160,23 +1184,23 @@ async fn run_server(opts: RunOptions) -> std::io::Result<()> {
     })?;
     let tunnel_handles = start_api_tunnel_inbounds(&normalized, &handler_runtime).await?;
 
-    info!("loading REALITY runtime");
+    info!("loading supported VLESS runtime");
     let mut server_config = load_runtime_config(&xray, stats_registry)
-        .map_err(|err| stage_error("failed to load REALITY runtime", err))?;
+        .map_err(|err| stage_error("failed to load VLESS runtime", err))?;
     for inbound in &mut server_config.inbounds {
         inbound.router = Some(Arc::clone(&handler_runtime.router));
     }
     if server_config.inbounds.is_empty() {
         return Err(stage_error(
-            "failed to load REALITY runtime",
+            "failed to load VLESS runtime",
             std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "no supported VLESS TCP REALITY inbound found",
+                "no supported VLESS TCP inbound found",
             ),
         ));
     }
     crate::startup_log::eprintln_bootstrap(format!(
-        "REALITY runtime loaded OK listener_count={}",
+        "VLESS runtime loaded OK listener_count={}",
         server_config.inbounds.len()
     ));
     for inbound in &server_config.inbounds {
@@ -1184,13 +1208,14 @@ async fn run_server(opts: RunOptions) -> std::io::Result<()> {
             listen = %inbound.inbound.listen_addr,
             tag = ?inbound.inbound.tag,
             transport = transport_log_label(&inbound.inbound.transport),
-            "REALITY runtime loaded OK"
+            "VLESS runtime loaded OK"
         );
     }
 
     let probe_inbounds: Vec<VlessRealityInbound> = server_config
         .inbounds
         .iter()
+        .filter(|inbound| !inbound.plain_vless)
         .map(|inbound| inbound.inbound.clone())
         .collect();
     start_reality_post_handshake_probes(&probe_inbounds);
@@ -1231,19 +1256,23 @@ async fn run_server(opts: RunOptions) -> std::io::Result<()> {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        let handler_config =
-            encode_inbound_handler_config(&inbound.inbound, &users).map_err(|err| {
-                stage_error(
-                    "failed to encode startup inbound handler config",
-                    std::io::Error::new(std::io::ErrorKind::InvalidInput, err.to_string()),
-                )
-            })?;
+        let handler_config = (if inbound.plain_vless {
+            crate::runtime::encode_plain_vless_inbound_handler_config(&inbound.inbound, &users)
+        } else {
+            encode_inbound_handler_config(&inbound.inbound, &users)
+        })
+        .map_err(|err| {
+            stage_error(
+                "failed to encode startup inbound handler config",
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, err.to_string()),
+            )
+        })?;
 
         info!(
             addr = %inbound.inbound.listen_addr,
             inbound_tag = %inbound_tag,
             transport = transport_log_label(&inbound.inbound.transport),
-            "REALITY inbound starting"
+            "VLESS inbound starting"
         );
         if let InboundTransportConfig::XHttp(xhttp) = &inbound.inbound.transport {
             info!(
@@ -1286,14 +1315,14 @@ async fn run_server(opts: RunOptions) -> std::io::Result<()> {
             })?;
 
         crate::startup_log::eprintln_bootstrap(format!(
-            "REALITY listener started addr={} tag={inbound_tag}",
+            "VLESS listener started addr={} tag={inbound_tag}",
             inbound.inbound.listen_addr
         ));
         info!(
             addr = %inbound.inbound.listen_addr,
             inbound_tag = %inbound_tag,
             transport = transport_log_label(&inbound.inbound.transport),
-            "REALITY listener started"
+            "VLESS listener started"
         );
     }
 

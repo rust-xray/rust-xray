@@ -4,7 +4,7 @@ use prost::Message;
 use rand::{Rng, RngCore};
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tokio::sync::{watch, Notify};
@@ -58,8 +58,10 @@ pub struct ReverseControl {
 /// interceptor. Each bridge parent receives its own instance.
 #[derive(Debug)]
 pub struct ReverseBridgeMetrics {
+    parent_id: AtomicU64,
     state: AtomicI32,
     active_connections: AtomicU32,
+    admission: Mutex<ReverseAdmissionState>,
     control_opened: AtomicBool,
     active_message_seen: AtomicBool,
     control_ended: AtomicBool,
@@ -71,14 +73,44 @@ pub struct ReverseBridgeMetrics {
     active_messages: AtomicUsize,
     #[cfg(test)]
     drain_messages: AtomicUsize,
+    #[cfg(test)]
+    admission_metric_barrier: Mutex<
+        Option<(
+            std::sync::Arc<tokio::sync::Barrier>,
+            std::sync::Arc<tokio::sync::Barrier>,
+        )>,
+    >,
+    #[cfg(test)]
+    worker_completion_barrier: Mutex<
+        Option<(
+            std::sync::Arc<tokio::sync::Barrier>,
+            std::sync::Arc<tokio::sync::Barrier>,
+        )>,
+    >,
+}
+
+#[derive(Debug, Default)]
+struct ReverseAdmissionState {
+    pending: usize,
+    application_children: usize,
+    retiring: bool,
+}
+
+/// A pending application child setup reserves its parent against empty-parent
+/// retirement before the Mux owner awaits routing or outbound connection work.
+pub(crate) struct ReverseChildAdmission {
+    metrics: std::sync::Arc<ReverseBridgeMetrics>,
+    completed: bool,
 }
 
 impl ReverseBridgeMetrics {
     pub fn new() -> Self {
         let (shutdown_tx, _) = watch::channel(false);
         Self {
+            parent_id: AtomicU64::new(0),
             state: AtomicI32::new(CONTROL_ACTIVE_VALUE),
             active_connections: AtomicU32::new(0),
+            admission: Mutex::new(ReverseAdmissionState::default()),
             control_opened: AtomicBool::new(false),
             active_message_seen: AtomicBool::new(false),
             control_ended: AtomicBool::new(false),
@@ -90,11 +122,23 @@ impl ReverseBridgeMetrics {
             active_messages: AtomicUsize::new(0),
             #[cfg(test)]
             drain_messages: AtomicUsize::new(0),
+            #[cfg(test)]
+            admission_metric_barrier: Mutex::new(None),
+            #[cfg(test)]
+            worker_completion_barrier: Mutex::new(None),
         }
     }
 
     pub fn state(&self) -> ControlState {
         ControlState::from_i32(self.state.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn set_parent_id(&self, parent_id: u64) {
+        self.parent_id.store(parent_id, Ordering::Release);
+    }
+
+    pub(crate) fn parent_id(&self) -> u64 {
+        self.parent_id.load(Ordering::Acquire)
     }
 
     pub fn is_active(&self) -> bool {
@@ -152,7 +196,124 @@ impl ReverseBridgeMetrics {
     }
 
     pub fn request_shutdown(&self) {
+        let mut admission = self
+            .admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !admission.retiring {
+            admission.retiring = true;
+            self.shutdown_tx.send_replace(true);
+        }
+    }
+
+    /// Begin an application-child admission before the Mux owner performs any
+    /// asynchronous setup. Empty-parent retirement and admission share this
+    /// lock, so exactly one operation wins their ordering.
+    pub(crate) fn begin_child_admission(
+        self: &std::sync::Arc<Self>,
+    ) -> Option<ReverseChildAdmission> {
+        let mut admission = self
+            .admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if admission.retiring {
+            return None;
+        }
+        admission.pending += 1;
+        Some(ReverseChildAdmission {
+            metrics: std::sync::Arc::clone(self),
+            completed: false,
+        })
+    }
+
+    /// Request retirement only when the authoritative Mux owner reports no
+    /// pending setup and no admitted application children. The state transition
+    /// is linearized with `begin_child_admission`.
+    pub(crate) fn request_empty_parent_retirement(&self) -> bool {
+        let mut admission = self
+            .admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if admission.retiring || admission.pending != 0 || admission.application_children != 0 {
+            return false;
+        }
+        admission.retiring = true;
         self.shutdown_tx.send_replace(true);
+        true
+    }
+
+    pub(crate) fn set_application_child_count(&self, count: usize) {
+        self.admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .application_children = count;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn application_child_count(&self) -> usize {
+        self.admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .application_children
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_admission_count(&self) -> usize {
+        self.admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pending
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_admission_metric_barrier(
+        &self,
+        after_admission: std::sync::Arc<tokio::sync::Barrier>,
+        before_metric_publish: std::sync::Arc<tokio::sync::Barrier>,
+    ) {
+        *self
+            .admission_metric_barrier
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((after_admission, before_metric_publish));
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_admission_metric_barrier(&self) {
+        let barrier = self
+            .admission_metric_barrier
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some((after_admission, before_metric_publish)) = barrier {
+            after_admission.wait().await;
+            before_metric_publish.wait().await;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_worker_completion_barrier(
+        &self,
+        entered: std::sync::Arc<tokio::sync::Barrier>,
+        release: std::sync::Arc<tokio::sync::Barrier>,
+    ) {
+        *self
+            .worker_completion_barrier
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((entered, release));
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_worker_completion_barrier(&self) {
+        let barrier = self
+            .worker_completion_barrier
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some((entered, release)) = barrier {
+            entered.wait().await;
+            release.wait().await;
+        }
     }
 
     pub(crate) fn shutdown_receiver(&self) -> watch::Receiver<bool> {
@@ -200,7 +361,11 @@ impl ReverseBridgeMetrics {
             ControlState::Unknown(_) => unreachable!("unknown states returned above"),
         }
         self.state.store(control.state.as_i32(), Ordering::Release);
-        debug!(state = ?control.state, "Reverse bridge control message received");
+        debug!(
+            parent_id = self.parent_id(),
+            state = ?control.state,
+            "Reverse bridge control message received"
+        );
         if control.state == ControlState::Active
             && !self.active_message_seen.swap(true, Ordering::AcqRel)
         {
@@ -234,6 +399,35 @@ impl ReverseBridgeMetrics {
 impl Default for ReverseBridgeMetrics {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl ReverseChildAdmission {
+    /// Publish the Mux owner's current session-table count and release the
+    /// pending reservation atomically after setup has either succeeded or
+    /// failed. The control child is excluded from this count.
+    pub(crate) fn complete(mut self, application_children: usize) {
+        let mut admission = self
+            .metrics
+            .admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        admission.pending = admission.pending.saturating_sub(1);
+        admission.application_children = application_children;
+        self.completed = true;
+    }
+}
+
+impl Drop for ReverseChildAdmission {
+    fn drop(&mut self) {
+        if !self.completed {
+            let mut admission = self
+                .metrics
+                .admission
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            admission.pending = admission.pending.saturating_sub(1);
+        }
     }
 }
 

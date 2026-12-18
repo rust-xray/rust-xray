@@ -1,6 +1,6 @@
 //! Portal worker lifecycle over one mux client parent.
 
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,6 +23,7 @@ const DRAIN_TOTAL_CONNECTIONS: u32 = 256;
 #[derive(Debug)]
 pub struct PortalWorker {
     client: Arc<MuxClientWorker>,
+    parent_id: Arc<AtomicU64>,
     control_state: Arc<AtomicI32>,
     heartbeat_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -31,6 +32,7 @@ impl PortalWorker {
     pub async fn spawn(client: Arc<MuxClientWorker>) -> std::io::Result<Arc<Self>> {
         let worker = Arc::new(Self {
             client: Arc::clone(&client),
+            parent_id: Arc::new(AtomicU64::new(0)),
             control_state: Arc::new(AtomicI32::new(CONTROL_ACTIVE_VALUE)),
             heartbeat_task: std::sync::Mutex::new(None),
         });
@@ -45,6 +47,7 @@ impl PortalWorker {
         let control_session = self.client.open_udp_session(&destination, None).await?;
         debug!("Reverse portal opened internal UDP control session");
         let client = Arc::clone(&self.client);
+        let parent_id = Arc::clone(&self.parent_id);
         let control_state = Arc::clone(&self.control_state);
         let task = tokio::spawn(async move {
             let mut control_session = Some(control_session);
@@ -64,7 +67,10 @@ impl PortalWorker {
                                 Ordering::AcqRel,
                                 Ordering::Acquire,
                             ).is_ok() {
-                                debug!("Reverse portal sent terminal DRAIN control message");
+                                debug!(
+                                    parent_id = parent_id.load(Ordering::Acquire),
+                                    "Reverse portal sent terminal DRAIN control message"
+                                );
                                 if control_session
                                     .as_ref()
                                     .expect("Reverse control session is owned until close")
@@ -83,7 +89,6 @@ impl PortalWorker {
                         counter = (counter + 1) % 5;
                         if counter == 1 && control_state.load(Ordering::Acquire) == CONTROL_ACTIVE_VALUE {
                             let payload = encode_reverse_control_active();
-                            debug!("Reverse portal sent ACTIVE control heartbeat");
                             if control_session
                                 .as_ref()
                                 .expect("Reverse control session is owned until close")
@@ -97,6 +102,11 @@ impl PortalWorker {
                                 }
                                 break;
                             }
+                            debug!(
+                                parent_id = parent_id.load(Ordering::Acquire),
+                                control_state = "ACTIVE",
+                                "Reverse portal sent ACTIVE control heartbeat"
+                            );
                         }
                     }
                 }
@@ -136,6 +146,14 @@ impl PortalWorker {
 
     pub fn client(&self) -> &Arc<MuxClientWorker> {
         &self.client
+    }
+
+    pub(crate) fn set_parent_id(&self, parent_id: u64) {
+        self.parent_id.store(parent_id, Ordering::Release);
+    }
+
+    pub(crate) fn parent_id(&self) -> u64 {
+        self.parent_id.load(Ordering::Acquire)
     }
 
     pub fn closed(&self) -> bool {

@@ -96,6 +96,26 @@ fn runtime_config_from_xray_builds_vless_clients() {
 }
 
 #[test]
+fn runtime_config_from_xray_builds_startup_plain_vless_listener() {
+    let plain_json =
+        VLESS_REALITY_CONFIG.replace(r#""security": "reality""#, r#""security": "none""#);
+    let xray: XrayConfig = serde_json::from_str(&plain_json).expect("parse plain VLESS config");
+    let config = runtime_config_from_xray(&xray).expect("build plain VLESS runtime config");
+
+    assert!(config.plain_vless);
+    assert_eq!(config.inbound.listen_addr, "127.0.0.1:443");
+    assert_eq!(
+        config
+            .auth
+            .auth_set()
+            .get_manager("reality-in")
+            .expect("manager")
+            .user_count(),
+        1
+    );
+}
+
+#[test]
 fn runtime_listener_merge_keeps_different_fallback_limits_separate() {
     let mut xray: XrayConfig = serde_json::from_str(VLESS_REALITY_CONFIG).expect("parse config");
     let mut upload_limited = xray.inbounds[0].clone();

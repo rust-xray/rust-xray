@@ -182,6 +182,9 @@ where
     let mux_parent_id = NEXT_MUX_PARENT_ID.fetch_add(1, Ordering::Relaxed);
     info!(
         mux_parent_id,
+        reverse_parent_id = reverse_control
+            .as_ref()
+            .map_or(0, |metrics| metrics.parent_id()),
         conn_id = trace.map(|trace| trace.conn_id),
         elapsed_ms_since_conn_start = trace.map(|trace| trace.conn_started.elapsed().as_millis()),
         "mux session started"
@@ -255,6 +258,22 @@ where
                     match frame {
                         Ok(frame) => {
                             let is_new_session = frame.status == MuxStatus::New;
+                            let application_new = reverse_control.is_some()
+                                && is_new_session
+                                && !is_reverse_control_new(&frame);
+                            // Reserve before the first await in child setup. A
+                            // supervisor retirement either wins this gate and
+                            // the frame is explicitly ended, or admission wins
+                            // and protects the child through setup/publication.
+                            let admission = if application_new {
+                                reverse_control
+                                    .as_ref()
+                                    .and_then(|metrics| metrics.begin_child_admission())
+                            } else {
+                                None
+                            };
+                            let reject_admission = application_new && admission.is_none();
+                            let frame_id = frame.mux_id;
                             let (command_kind, xudp_global_id_present) = match &frame.command {
                                 MuxCommand::Tcp { .. } => ("tcp", false),
                                 MuxCommand::Udp { global_id, .. } => {
@@ -266,6 +285,7 @@ where
                             };
                             debug!(
                                 mux_parent_id,
+                                reverse_parent_id = reverse_control.as_ref().map_or(0, |metrics| metrics.parent_id()),
                                 conn_id = trace.map(|trace| trace.conn_id),
                                 mux_id = frame.id(),
                                 status = ?frame.status,
@@ -275,7 +295,10 @@ where
                                     trace.map(|trace| trace.conn_started.elapsed().as_millis()),
                                 "first/next mux frame received"
                             );
-                            let actions = if let Some(metrics) = reverse_control.as_ref() {
+                            let actions = if reject_admission {
+                                debug!(mux_parent_id, mux_id = frame_id, "rejected child admission because parent retirement already started");
+                                mux_actions(vec![encode_mux_end(frame_id)])
+                            } else if let Some(metrics) = reverse_control.as_ref() {
                                 if let Some(actions) = handle_reverse_control_frame(
                                     &frame,
                                     &mut reverse_control_sessions,
@@ -320,6 +343,39 @@ where
                             write_mux_actions(&mut stream, &actions).await?;
                             if is_new_session {
                                 session_add_count = session_add_count.wrapping_add(1);
+                            }
+                            if let Some(admission) = admission {
+                                let application_children = active_mux_session_count(
+                                    active_tcp.len(),
+                                    &packet_sessions,
+                                    &xudp_sessions,
+                                )
+                                .await;
+                                admission.complete(application_children);
+                                let active_tcp_contains_child = active_tcp.contains(frame_id);
+                                if application_session_exists(
+                                    frame_id,
+                                    active_tcp_contains_child,
+                                    &packet_sessions,
+                                    &xudp_sessions,
+                                )
+                                .await
+                                {
+                                    info!(
+                                        reverse_parent_id = reverse_control
+                                            .as_ref()
+                                            .map_or(0, |metrics| metrics.parent_id()),
+                                        mux_parent_id,
+                                        mux_id = frame_id,
+                                        "Reverse application child admitted"
+                                    );
+                                }
+                                #[cfg(test)]
+                                if application_children != 0 {
+                                    if let Some(metrics) = reverse_control.as_ref() {
+                                        metrics.wait_admission_metric_barrier().await;
+                                    }
+                                }
                             }
                         }
                         Err(err) if err.kind() == ErrorKind::UnexpectedEof => break,
@@ -405,6 +461,7 @@ where
                 )
                 .await
                     + reverse_control_sessions.len();
+                metrics.set_application_child_count(active_sessions - reverse_control_sessions.len());
                 metrics.set_active_connections(active_sessions);
             }
         }
@@ -414,9 +471,6 @@ where
 
     active_tcp.shutdown().await;
     packet_sessions.shutdown_all().await;
-    if let Some(metrics) = reverse_control.as_ref() {
-        metrics.set_active_connections(0);
-    }
     if let Some(route_env) = route_env.as_ref() {
         for (mux_id, attachment) in xudp_sessions.entries().await {
             route_env
@@ -427,6 +481,24 @@ where
                 .remove_if_current(mux_id, attachment.owner_id)
                 .await;
         }
+    }
+    let remaining_application_sessions =
+        active_mux_session_count(active_tcp.len(), &packet_sessions, &xudp_sessions).await;
+    reverse_control_sessions.clear();
+    info!(
+        reverse_parent_id = reverse_control
+            .as_ref()
+            .map_or(0, |metrics| metrics.parent_id()),
+        mux_parent_id,
+        remaining_application_sessions,
+        remaining_control_sessions = reverse_control_sessions.len(),
+        "Reverse parent resources cleaned up"
+    );
+    if let Some(metrics) = reverse_control.as_ref() {
+        metrics.set_application_child_count(remaining_application_sessions);
+        metrics.set_active_connections(
+            remaining_application_sessions + reverse_control_sessions.len(),
+        );
     }
 
     if relay_result.is_ok() {
@@ -468,6 +540,21 @@ async fn active_mux_session_count(
     tcp_sessions + packet_sessions + xudp_sessions
 }
 
+async fn application_session_exists(
+    mux_id: u16,
+    active_tcp_contains_child: bool,
+    packet_sessions: &MuxUdpSessionManager,
+    xudp_sessions: &XudpMuxSessions,
+) -> bool {
+    if active_tcp_contains_child {
+        return true;
+    }
+    if packet_sessions.contains_session(mux_id).await {
+        return true;
+    }
+    xudp_sessions.global_id(mux_id).await.is_some()
+}
+
 async fn handle_reverse_control_frame(
     frame: &MuxFrame,
     control_sessions: &mut HashSet<u16>,
@@ -477,16 +564,7 @@ async fn handle_reverse_control_frame(
     xudp_sessions: &XudpMuxSessions,
 ) -> std::io::Result<Option<MuxFrameActions>> {
     let id = frame.mux_id;
-    let reserved_new = frame.status == MuxStatus::New
-        && matches!(
-            &frame.command,
-            MuxCommand::Udp { destination, .. }
-                if destination.network == MuxNetwork::Udp
-                    && destination.destination
-                        == crate::vless::protocol::VlessDestination::Domain(
-                            REVERSE_INTERNAL_DOMAIN.to_string(), 0
-                        )
-        );
+    let reserved_new = is_reverse_control_new(frame);
 
     if control_sessions.contains(&id) && frame.status == MuxStatus::New {
         return Err(std::io::Error::new(
@@ -584,10 +662,24 @@ async fn handle_reverse_control_frame(
     }
 }
 
+fn is_reverse_control_new(frame: &MuxFrame) -> bool {
+    frame.status == MuxStatus::New
+        && matches!(
+            &frame.command,
+            MuxCommand::Udp { destination, .. }
+                if destination.network == MuxNetwork::Udp
+                    && destination.destination
+                        == crate::vless::protocol::VlessDestination::Domain(
+                            REVERSE_INTERNAL_DOMAIN.to_string(), 0
+                        )
+        )
+}
+
 struct ReverseMetricsCleanup(Arc<ReverseBridgeMetrics>);
 
 impl Drop for ReverseMetricsCleanup {
     fn drop(&mut self) {
+        self.0.set_application_child_count(0);
         self.0.set_active_connections(0);
     }
 }

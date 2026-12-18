@@ -186,22 +186,34 @@ The monitor evaluates immediately and every 2 seconds. It starts a worker when
 there are no ACTIVE workers, or when integer average ACTIVE child count is
 greater than 16. Each pending dial is owned and at most one dial is pending per
 outbound; startup registration gets three bounded attempts. The pool owns at
-most 32 connecting, ACTIVE, and DRAIN workers combined. DRAIN workers remain
-owned while application children are active; an empty DRAIN parent is closed
-to free capacity for replacement. If the pool reaches its hard cap while a
-replacement is required, it requests shutdown of the least-loaded eligible
-DRAIN parent and retains its ownership until the task exits. That overload
-path can close children on the selected parent; it bounds resources and avoids
-permanent replacement starvation. Other live DRAIN parents remain usable.
-Shutdown cancels pending dials and joins the supervisor and parent tasks. Each
-outbound has independent state.
+most 32 connecting, ACTIVE, DRAIN, or closing parent resources combined.
 
-The implementation intentionally retains finite retry and worker caps,
-reclaims empty DRAIN parents, and may evict the least-loaded DRAIN parent if the
-hard cap is saturated. These are bounded-resource hardening differences from
-upstream's unbounded worker creation. General Reverse user UDP/XUDP, dynamic
-Reverse outbounds, Reverse accounting expansion, and other transport/flow
-combinations remain outside this stage.
+A DRAIN parent remains owned while it has admitted application children or
+pending child setup. Empty-parent retirement shares a synchronous admission
+gate with child setup, so a stale active-load metric cannot make the owner
+retire a parent after a child has been accepted. Closing parents remain in the
+owned JoinSet until their task finishes. An empty DRAIN parent releases its
+slot, after which a bounded replacement attempt may start. At the hard cap the
+supervisor preserves occupied DRAIN parents, logs saturation once, and waits
+for a parent to become empty or close naturally. It does not create overflow
+workers or promise immediate replacement while all slots are occupied.
+
+Portal registration uses a per-tag reservation cap of 32 for this Rust
+runtime. A remote or independently configured portal may enforce another
+limit; failed registration is rolled back and retried with bounded backoff,
+without reclaiming healthy parents. Portal application dispatch first selects
+an ACTIVE worker and falls back to a DRAIN worker only when no ACTIVE worker
+has room. If every owned portal worker is full, a new dispatch fails with
+`no mux client worker available`; it is not queued without bound. Bridge-side
+Mux admission against a parent already retiring receives an explicit terminal
+End. These bounded admission failures preserve existing children and recovery
+continues after capacity returns.
+
+Finite retry and worker caps, safe empty-parent retirement, owner-side
+admission ordering, and held task ownership are Rust hardening differences
+from upstream's unbounded worker creation. General Reverse user UDP/XUDP,
+dynamic Reverse outbounds, Reverse accounting expansion, and other
+transport/flow combinations remain outside this stage.
 
 Routed dispatch to a reverse-tagged VLESS outbound is an explicit
 `InvalidInput` error: a bridge outbound is not a forward proxy target.

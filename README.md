@@ -24,22 +24,35 @@ remains partial. VLESS-5B closes dynamic Reverse account authorization
 downgrade, present-empty Reverse outbound tag normalization, and transactional
 portal parent registration. VLESS-5C closes the pinned Control codec, internal
 control session, portal drain, worker picker, and bounded bridge-pool lifecycle
-findings for the tested TCP scope. Dynamic HandlerService Reverse accounts and
-dynamic Reverse outbounds still fail closed; Reverse accounting and general
-UDP/XUDP forwarding remain open. The focused VLESS-5C loopback matrix verifies
-both official Xray roles with exact payload checks. VLESS-5 overall remains
+findings for the tested TCP scope. VLESS-5C.1 corrects occupied-parent capacity
+reclamation and authoritative child ownership, and makes measured exchanges
+strict. VLESS-5C.1 is READY for the tested plain raw/TCP Reverse lifecycle
+scope: official-portal/Rust-bridge, Rust-portal/official-bridge, and Rust/Rust
+roles passed exact exchange, DRAIN, distinct replacement, child continuity, and
+cleanup checks. The official-only reference passed exact traffic and showed a
+control-child End followed by another control open, but its logs cannot prove
+parent identity or direct ACTIVE/DRAIN state. Dynamic HandlerService Reverse
+accounts and dynamic Reverse outbounds still fail closed; Reverse accounting
+and general UDP/XUDP forwarding remain open. VLESS-5 overall remains
 NOT_READY.
+See the [VLESS-5C.1 closure record](docs/development/vless-5c1-closure.md) for
+the new finding dispositions and evidence.
 This does not establish full Xray-core parity or production readiness.
 
 Supported core behavior includes:
 
 - VLESS Reverse portal: `RequestCommandRvs` (`0x04`), reverse-only inbound
   startup users, protobuf ACTIVE/DRAIN control over its private UDP Mux child,
-  drained-worker selection, and bounded TCP bridge pools. The control child is
-  internal lifecycle signaling and does not imply user UDP/XUDP support.
+  drained-worker selection, and bounded TCP bridge pools. Startup plain
+  VLESS raw/TCP now uses the same listener/auth path already used by the
+  HandlerService path. Occupied DRAIN parents remain owned until their
+  application children finish; permanent saturation rejects new dispatches
+  explicitly while preserving existing children. The control child is internal
+  lifecycle signaling and does not imply user UDP/XUDP support.
   Dynamic HandlerService `Account.reverse` and dynamic Reverse-tagged
   `AddOutbound` are explicitly rejected; see the
-  [VLESS-5C closure](docs/development/vless-5c-closure.md).
+  [VLESS-5C closure](docs/development/vless-5c-closure.md) and current
+  [VLESS-5C.1 record](docs/development/vless-5c1-closure.md).
 - REALITY raw/TCP pre-auth and accepted TLS 1.3 paths, with X25519 and
   X25519MLKEM768 hybrid key exchange, target-group mirroring, ML-DSA-65,
   position-6 camouflage, post-handshake record detection, CCS tolerance,
@@ -124,9 +137,10 @@ TCP/UDP have scoped official-client evidence over each tested XHTTP
 `stream-one`, `stream-up`, and `packet-up` mode (18/18 combinations on the
 identified 5D release). These combinations remain experimental and HTTP/2 over
 REALITY only. Startup JSON VLESS listeners require
-REALITY; plain VLESS raw/TCP is available through the supported HandlerService
-dynamic path. TLS-only VLESS and plaintext/TLS-only XHTTP are rejected during
-configuration normalization instead of falling through to raw VLESS.
+REALITY or plain VLESS raw/TCP. The startup plain listener uses the same shared
+VLESS handler path as a supported HandlerService listener. TLS-only VLESS and
+plaintext/TLS-only XHTTP are rejected during configuration normalization
+instead of falling through to raw VLESS.
 
 ## Build and test
 
@@ -202,10 +216,12 @@ connection rather than falling back to `dest`.
 1. VLESS-5A Reverse baseline and roadmap audit (READY)
 2. VLESS-5B Reverse authorization and portal registration ownership (READY for
    its scoped findings; Reverse remains partial)
-3. VLESS-5C control-channel and bridge lifecycle parity (closed for its scoped findings)
-4. VLESS-5D routing and Reverse accounting closure
-5. VLESS-5E Reverse transport and Encryption applicability
-6. VLESS-5F role interoperability matrix and VLESS-5G final closure
+3. VLESS-5C control-channel and bridge lifecycle parity (historical scoped closure)
+4. VLESS-5C.1 non-disruptive Reverse lifecycle and strict evidence (READY for
+   the tested plain raw/TCP scope)
+5. VLESS-5D routing and Reverse accounting closure
+6. VLESS-5E Reverse transport and Encryption applicability
+7. VLESS-5F role interoperability matrix and VLESS-5G final closure
 
 The audit in [docs/development/vless-5-reverse-audit.md](docs/development/vless-5-reverse-audit.md)
 records current gaps and may merge or narrow these provisional stages.

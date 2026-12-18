@@ -161,15 +161,18 @@ fn xhttp_rejects_non_reality_security_during_normalization() {
 }
 
 #[test]
-fn startup_plain_vless_and_tls_only_inbounds_are_explicitly_rejected() {
+fn startup_plain_vless_is_normalized_and_tls_only_remains_rejected() {
     let plain = vless_reality_json("tcp", false)
         .replace(r#""security": "reality""#, r#""security": "none""#);
     let config: XrayConfig = serde_json::from_str(&plain).expect("parse plain VLESS config");
-    let err = normalize_config(&config).expect_err("startup plain VLESS is not a listener path");
-    assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
-    assert!(err
-        .to_string()
-        .contains("HandlerService dynamic configuration"));
+    let normalized = normalize_config(&config).expect("normalize startup plain VLESS");
+    let NormalizedInbound::VlessPlain(inbound) = &normalized.inbounds[0] else {
+        panic!("expected VlessPlain inbound");
+    };
+    assert_eq!(inbound.listen_addr, "127.0.0.1:443");
+    assert_eq!(inbound.transport, InboundTransportConfig::RawTcp);
+    assert_eq!(inbound.users.len(), 1);
+    assert!(inbound.reality.private_key.is_empty());
 
     let tls = vless_reality_json("tcp", false)
         .replace(r#""security": "reality""#, r#""security": "tls""#);

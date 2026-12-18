@@ -525,3 +525,48 @@ RVS-5A-08 dynamic Reverse outbound management, or RVS-5A-09 Reverse
 accounting. The corrected probe behavior is included in the VLESS-5C harness;
 broader transport and role coverage remains for later scoped work. VLESS-5
 overall remains NOT_READY.
+
+## VLESS-5C.1 addendum — non-disruptive bridge lifecycle
+
+VLESS-5C.1 preserves the VLESS-5A/5B findings above as historical source and
+evidence. It corrects the former capacity policy that could terminate the
+least-loaded DRAIN parent while its application child was still healthy. The
+replacement regression keeps all children on occupied DRAIN parents usable
+under repeated monitor evaluations, then releases a slot only after natural
+child completion or parent closure.
+
+The bridge's 32-worker cap counts connecting, ACTIVE, DRAIN, and closing
+resources. It does not create overflow capacity or reclaim healthy children at
+saturation. One pending registration attempt is owned per supervisor; pending
+dial and retry backoff suppress duplicate attempts. Empty-parent retirement
+uses the authoritative Mux owner and is serialized with child admission.
+`active_connections` remains a load metric, not ownership authority.
+
+`ReverseChildAdmission` reserves before async child setup and is completed from
+the Mux TCP/UDP/XUDP session tables. A child racing retirement is either
+admitted under the reservation or explicitly ended before successful
+admission. Setup failure and cancellation drop the reservation. A deterministic
+metric-publication barrier reproduces the stale-metric window while the owner
+still reports the admitted child; retirement remains rejected.
+
+The official Reverse harness now separates readiness retries from measured
+traffic. Each measured exchange makes one attempt and requires exact bytes and
+length. H01–H12 prove connection, negotiation, EOF, reset, timeout, and payload
+failures are terminal and durable. Parent replacement evidence requires DRAIN,
+a distinct later registration, ACTIVE, replacement-child attribution, and
+original-child continuity. Official Xray-only logs do not expose enough stable
+identity to prove those events, so the reference case remains
+`REFERENCE_ONLY_UNATTRIBUTED`.
+
+Plain startup VLESS raw/TCP normalization was added for the mandated
+plain-transport Reverse role matrix. It uses the existing listener/auth/routing
+path. Dynamic Reverse accounts and outbounds remain fail-closed. The complete
+5C.1 finding dispositions, capacity/ownership matrices, final source and
+release digests, test totals, and official-role evidence are in
+[VLESS-5C.1 closure](vless-5c1-closure.md) and the external artifact ledger.
+VLESS-5C.1 is READY for the tested plain raw/TCP Reverse lifecycle scope, and
+RVS-5A-10 is CLOSED within that scope. Official-only G04 remains
+`REFERENCE_ONLY_UNATTRIBUTED`; it is not evidence of an identified replacement
+parent.
+RVS-5A-03 and RVS-5A-04 remain CLOSED absent regression. RVS-5A-05 through
+RVS-5A-09 remain open in their documented areas; VLESS-5 remains NOT_READY.

@@ -94,6 +94,20 @@ async fn accept_rvs_parent(
     stream.write_all(&control).await
 }
 
+async fn reject_rvs_parent(stream: &mut tokio::net::TcpStream) -> std::io::Result<()> {
+    let mut request = [0u8; 19];
+    stream.read_exact(&mut request).await?;
+    let expected = encode_vless_request(&VlessRequest {
+        version: 0,
+        user_id: uuid::Uuid::from_bytes(REVERSE_USER),
+        command: VlessCommand::Rvs,
+        destination: VlessDestination::Domain(RVS_MARKER_DOMAIN.to_string(), 0),
+        additional_info: Vec::new(),
+    })?;
+    assert_eq!(request.as_slice(), expected.as_slice());
+    stream.write_all(&[1, 0]).await
+}
+
 fn outbound_manager_with_freedom() -> Arc<RuntimeOutboundManager> {
     let manager = RuntimeOutboundManager::new();
     manager.attach_reverse_registry(ReverseRegistry::new(
@@ -345,7 +359,7 @@ async fn bridge_supervisor_cancellation_owns_pending_rvs_registration() {
 }
 
 #[tokio::test]
-async fn bridge_pool_reclaims_least_loaded_draining_parent_and_replaces_at_capacity() {
+async fn bridge_pool_preserves_occupied_draining_parents_and_recovers_after_natural_release() {
     let (echo_addr, echo_task) = spawn_echo_server().await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -385,6 +399,10 @@ async fn bridge_pool_reclaims_least_loaded_draining_parent_and_replaces_at_capac
         assert_mux_payload(&mut first_parent, id, payload.as_bytes()).await;
     }
 
+    let before_scale_evaluation = supervisor.test_monitor_tick_count();
+    supervisor
+        .wait_for_monitor_tick_after(before_scale_evaluation)
+        .await;
     let (mut second_parent, _) = tokio::time::timeout(Duration::from_secs(8), listener.accept())
         .await
         .expect("17 active connections did not cause a second parent")
@@ -392,6 +410,15 @@ async fn bridge_pool_reclaims_least_loaded_draining_parent_and_replaces_at_capac
     accept_rvs_parent(&mut second_parent, &[0x9a, 0x06, 0x01, 0xb2])
         .await
         .unwrap();
+    for index in 0..16u16 {
+        let id = index + 2;
+        let payload = format!("first-child-after-scale-{index:02}");
+        first_parent
+            .write_all(&crate::mux::encode_mux_keep_data(id, payload.as_bytes()).unwrap())
+            .await
+            .unwrap();
+        assert_mux_payload(&mut first_parent, id, payload.as_bytes()).await;
+    }
     second_parent
         .write_all(&crate::mux::encode_mux_new_tcp(
             2,
@@ -402,6 +429,7 @@ async fn bridge_pool_reclaims_least_loaded_draining_parent_and_replaces_at_capac
         .unwrap();
     assert_mux_payload(&mut second_parent, 2, b"least-loaded-drain-child").await;
 
+    let before_drain_evaluation = supervisor.test_monitor_tick_count();
     for (parent, random) in [(&mut first_parent, 0xb3), (&mut second_parent, 0xb4)] {
         let drain = [0x08, 0x01, 0x9a, 0x06, 0x01, random];
         parent
@@ -414,27 +442,680 @@ async fn bridge_pool_reclaims_least_loaded_draining_parent_and_replaces_at_capac
             .unwrap();
     }
 
+    for index in 0..16u16 {
+        let id = index + 2;
+        let payload = format!("first-child-after-drain-{index:02}");
+        first_parent
+            .write_all(&crate::mux::encode_mux_keep_data(id, payload.as_bytes()).unwrap())
+            .await
+            .unwrap();
+        assert_mux_payload(&mut first_parent, id, payload.as_bytes()).await;
+    }
+    second_parent
+        .write_all(&crate::mux::encode_mux_keep_data(2, b"second-child-after-drain").unwrap())
+        .await
+        .unwrap();
+    assert_mux_payload(&mut second_parent, 2, b"second-child-after-drain").await;
+
+    // Force a real monitor evaluation under saturation. Both occupied DRAIN
+    // parents and their children must remain alive; no overflow worker is
+    // created and neither parent is reclaimed.
+    let worker_metrics = supervisor.test_metrics.lock().unwrap().clone();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while worker_metrics.len() < 2
+            || worker_metrics
+                .iter()
+                .any(|metrics| metrics.state() != crate::vless::reverse::ControlState::Drain)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("both registered parents must process DRAIN");
+    supervisor
+        .wait_for_monitor_tick_after(before_drain_evaluation)
+        .await;
+    for index in 0..16u16 {
+        let id = index + 2;
+        let payload = format!("first-child-under-saturation-{index:02}");
+        first_parent
+            .write_all(&crate::mux::encode_mux_keep_data(id, payload.as_bytes()).unwrap())
+            .await
+            .unwrap();
+        assert_mux_payload(&mut first_parent, id, payload.as_bytes()).await;
+    }
+    second_parent
+        .write_all(&crate::mux::encode_mux_keep_data(2, b"second-child-under-saturation").unwrap())
+        .await
+        .unwrap();
+    assert_mux_payload(&mut second_parent, 2, b"second-child-under-saturation").await;
+
+    // Repeated evaluations at a fully occupied pool cannot cascade through
+    // the still-healthy draining parents.
+    for index in 0..3 {
+        let before_monitor = supervisor.test_monitor_tick_count();
+        supervisor.wait_for_monitor_tick_after(before_monitor).await;
+        for child_index in 0..16u16 {
+            let id = child_index + 2;
+            let payload = format!("both-draining-monitor-{index}-{child_index:02}");
+            first_parent
+                .write_all(&crate::mux::encode_mux_keep_data(id, payload.as_bytes()).unwrap())
+                .await
+                .unwrap();
+            assert_mux_payload(&mut first_parent, id, payload.as_bytes()).await;
+        }
+        let payload = format!("both-draining-monitor-{index}");
+        second_parent
+            .write_all(&crate::mux::encode_mux_keep_data(2, payload.as_bytes()).unwrap())
+            .await
+            .unwrap();
+        assert_mux_payload(&mut second_parent, 2, payload.as_bytes()).await;
+    }
+
+    // Natural child End makes the empty draining parent safe to retire. The
+    // slot is not reused until its owned parent task completes.
+    second_parent
+        .write_all(&crate::mux::encode_mux_end(2))
+        .await
+        .unwrap();
+    let child_end = tokio::time::timeout(
+        Duration::from_secs(3),
+        crate::mux::read_mux_frame(&mut second_parent),
+    )
+    .await
+    .expect("natural child close response timed out")
+    .expect("read child End response");
+    assert_eq!(child_end.mux_id, 2);
+    assert_eq!(child_end.status, crate::mux::MuxStatus::End);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while worker_metrics[1].application_child_count() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("natural child End must release its parent ownership");
+    let before_empty_retirement = supervisor.test_monitor_tick_count();
+    supervisor
+        .wait_for_monitor_tick_after(before_empty_retirement)
+        .await;
+    assert_parent_closed(&mut second_parent).await;
+    let before_replacement_evaluation = supervisor.test_monitor_tick_count();
+    supervisor
+        .wait_for_monitor_tick_after(before_replacement_evaluation)
+        .await;
+
     let (mut replacement_parent, _) =
         tokio::time::timeout(Duration::from_secs(8), listener.accept())
             .await
-            .expect("saturated drained pool did not register a replacement")
+            .expect("capacity did not recover after the drained parent became empty")
             .expect("accept replacement parent");
     accept_rvs_parent(&mut replacement_parent, &[0x9a, 0x06, 0x01, 0xb5])
         .await
         .unwrap();
-
-    // The worker with one child is reaped before the parent with sixteen;
-    // that surviving child continues exact traffic while the new parent runs.
-    assert_parent_closed(&mut second_parent).await;
-    first_parent
-        .write_all(&crate::mux::encode_mux_keep_data(2, b"survives-cap-replacement").unwrap())
+    let replacement_metrics = supervisor
+        .test_metrics
+        .lock()
+        .unwrap()
+        .get(2)
+        .cloned()
+        .expect("first replacement metrics");
+    replacement_parent
+        .write_all(&crate::mux::encode_mux_new_tcp(
+            2,
+            &destination,
+            b"replacement-child-exact",
+        ))
         .await
         .unwrap();
-    assert_mux_payload(&mut first_parent, 2, b"survives-cap-replacement").await;
+    assert_mux_payload(&mut replacement_parent, 2, b"replacement-child-exact").await;
+
+    for index in 0..16u16 {
+        let id = index + 2;
+        let payload = format!("first-child-after-replacement-{index:02}");
+        first_parent
+            .write_all(&crate::mux::encode_mux_keep_data(id, payload.as_bytes()).unwrap())
+            .await
+            .unwrap();
+        assert_mux_payload(&mut first_parent, id, payload.as_bytes()).await;
+    }
+
+    // The same long-lived child spans a second DRAIN/replacement cycle.
+    replacement_parent
+        .write_all(
+            &crate::mux::encode_mux_keep_data(1, &[0x08, 0x01, 0x9a, 0x06, 0x01, 0xb6]).unwrap(),
+        )
+        .await
+        .unwrap();
+    replacement_parent
+        .write_all(&crate::mux::encode_mux_end(1))
+        .await
+        .unwrap();
+    let before_second_cycle = supervisor.test_monitor_tick_count();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while replacement_metrics.state() != crate::vless::reverse::ControlState::Drain {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("replacement parent must enter DRAIN");
+    supervisor
+        .wait_for_monitor_tick_after(before_second_cycle)
+        .await;
+    replacement_parent
+        .write_all(&crate::mux::encode_mux_keep_data(2, b"second-cycle-still-live").unwrap())
+        .await
+        .unwrap();
+    first_parent
+        .write_all(&crate::mux::encode_mux_keep_data(2, b"original-child-second-cycle").unwrap())
+        .await
+        .unwrap();
+    assert_mux_payload(&mut replacement_parent, 2, b"second-cycle-still-live").await;
+    assert_mux_payload(&mut first_parent, 2, b"original-child-second-cycle").await;
+    replacement_parent
+        .write_all(&crate::mux::encode_mux_end(2))
+        .await
+        .unwrap();
+    let replacement_child_end = tokio::time::timeout(
+        Duration::from_secs(3),
+        crate::mux::read_mux_frame(&mut replacement_parent),
+    )
+    .await
+    .expect("second replacement child close timed out")
+    .expect("read second replacement child End");
+    assert_eq!(replacement_child_end.status, crate::mux::MuxStatus::End);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while replacement_metrics.application_child_count() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("second replacement child End must release owner count");
+    let before_second_empty_retirement = supervisor.test_monitor_tick_count();
+    supervisor
+        .wait_for_monitor_tick_after(before_second_empty_retirement)
+        .await;
+    assert_parent_closed(&mut replacement_parent).await;
+
+    let (mut second_replacement_parent, _) =
+        tokio::time::timeout(Duration::from_secs(8), listener.accept())
+            .await
+            .expect("capacity did not recover after the second natural release")
+            .expect("accept second replacement parent");
+    accept_rvs_parent(&mut second_replacement_parent, &[0x9a, 0x06, 0x01, 0xb7])
+        .await
+        .unwrap();
+    second_replacement_parent
+        .write_all(&crate::mux::encode_mux_new_tcp(
+            2,
+            &destination,
+            b"second-replacement-child-exact",
+        ))
+        .await
+        .unwrap();
+    assert_mux_payload(
+        &mut second_replacement_parent,
+        2,
+        b"second-replacement-child-exact",
+    )
+    .await;
+    for index in 0..16u16 {
+        let id = index + 2;
+        let payload = format!("original-child-after-two-replacements-{index:02}");
+        first_parent
+            .write_all(&crate::mux::encode_mux_keep_data(id, payload.as_bytes()).unwrap())
+            .await
+            .unwrap();
+        assert_mux_payload(&mut first_parent, id, payload.as_bytes()).await;
+    }
 
     supervisor.shutdown().await;
     assert_parent_closed(&mut first_parent).await;
+    assert_parent_closed(&mut second_replacement_parent).await;
+    echo_task.abort();
+    let _ = echo_task.await;
+}
+
+#[tokio::test]
+async fn bridge_child_end_id_reuse_and_duplicate_end_preserve_owner_order() {
+    let (echo_addr, echo_task) = spawn_echo_server().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let router = RuntimeRouter::new(
+        None,
+        outbound_manager_with_freedom(),
+        DnsEngine::shared(),
+        false,
+        None,
+    )
+    .unwrap();
+    let mut supervisor = super::spawn_reverse_bridge_with_test_cap(
+        "bridge-child-id-reuse".to_string(),
+        bridge_dial(port, "bridge-child-id-reuse"),
+        router,
+        crate::outbound::OutboundConnectRuntime::shared(),
+        1,
+    );
+    let (mut parent, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+        .await
+        .expect("initial parent dial timeout")
+        .expect("accept parent");
+    accept_rvs_parent(&mut parent, &[0x9a, 0x06, 0x01, 0xe1])
+        .await
+        .unwrap();
+    supervisor.wait_ready().await.unwrap();
+
+    let metrics = supervisor
+        .test_metrics
+        .lock()
+        .unwrap()
+        .first()
+        .cloned()
+        .expect("parent metrics");
+    let destination = VlessDestination::Ip("127.0.0.1".parse().unwrap(), echo_addr.port());
+    parent
+        .write_all(&crate::mux::encode_mux_new_tcp(
+            2,
+            &destination,
+            b"first-child-generation",
+        ))
+        .await
+        .unwrap();
+    assert_mux_payload(&mut parent, 2, b"first-child-generation").await;
+    assert_eq!(metrics.application_child_count(), 1);
+
+    // A concurrent monitor's empty-parent decision cannot retire an admitted
+    // child. Once the first generation ends, a duplicate End is harmless and
+    // the same parent-local ID may be admitted as a new generation.
+    assert!(!metrics.request_empty_parent_retirement());
+    parent
+        .write_all(&crate::mux::encode_mux_end(2))
+        .await
+        .unwrap();
+    let first_end = tokio::time::timeout(
+        Duration::from_secs(3),
+        crate::mux::read_mux_frame(&mut parent),
+    )
+    .await
+    .expect("first child End response timed out")
+    .expect("read first child End");
+    assert_eq!(first_end.mux_id, 2);
+    assert_eq!(first_end.status, crate::mux::MuxStatus::End);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while metrics.application_child_count() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("first child generation releases owner count");
+
+    parent
+        .write_all(&crate::mux::encode_mux_end(2))
+        .await
+        .unwrap();
+    parent
+        .write_all(&crate::mux::encode_mux_new_tcp(
+            2,
+            &destination,
+            b"reused-child-generation",
+        ))
+        .await
+        .unwrap();
+    assert_mux_payload(&mut parent, 2, b"reused-child-generation").await;
+    assert_eq!(metrics.application_child_count(), 1);
+    parent
+        .write_all(&crate::mux::encode_mux_keep_data(2, b"reused-child-still-live").unwrap())
+        .await
+        .unwrap();
+    assert_mux_payload(&mut parent, 2, b"reused-child-still-live").await;
+
+    supervisor.shutdown().await;
+    assert_parent_closed(&mut parent).await;
+    echo_task.abort();
+    let _ = echo_task.await;
+}
+
+#[tokio::test]
+async fn closing_parent_remains_owned_until_worker_task_completion() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let router = RuntimeRouter::new(
+        None,
+        outbound_manager_with_freedom(),
+        DnsEngine::shared(),
+        false,
+        None,
+    )
+    .unwrap();
+    let mut supervisor = super::spawn_reverse_bridge_with_test_cap(
+        "bridge-closing-owned-slot".to_string(),
+        bridge_dial(port, "bridge-closing-owned-slot"),
+        router,
+        crate::outbound::OutboundConnectRuntime::shared(),
+        1,
+    );
+    let (mut parent, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+        .await
+        .expect("initial parent dial timeout")
+        .expect("accept parent");
+    accept_rvs_parent(&mut parent, &[0x9a, 0x06, 0x01, 0xe2])
+        .await
+        .unwrap();
+    supervisor.wait_ready().await.unwrap();
+
+    let metrics = supervisor
+        .test_metrics
+        .lock()
+        .unwrap()
+        .first()
+        .cloned()
+        .expect("parent metrics");
+    let worker_entered = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    let release_worker = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    metrics.install_worker_completion_barrier(
+        std::sync::Arc::clone(&worker_entered),
+        std::sync::Arc::clone(&release_worker),
+    );
+
+    parent
+        .write_all(
+            &crate::mux::encode_mux_keep_data(1, &[0x08, 0x01, 0x9a, 0x06, 0x01, 0xe3]).unwrap(),
+        )
+        .await
+        .unwrap();
+    parent
+        .write_all(&crate::mux::encode_mux_end(1))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), worker_entered.wait())
+        .await
+        .expect("parent worker did not reach the deterministic closing barrier");
+    assert_parent_closed(&mut parent).await;
+
+    // The parent Mux task has closed, but the worker's owned task has not
+    // completed. At the one-worker cap, a monitor pass cannot reuse that slot.
+    let before_closing_tick = supervisor.test_monitor_tick_count();
+    supervisor
+        .wait_for_monitor_tick_after(before_closing_tick)
+        .await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), listener.accept())
+            .await
+            .is_err(),
+        "closing worker slot must remain owned until its task completes"
+    );
+
+    release_worker.wait().await;
+    let (mut replacement, _) = tokio::time::timeout(Duration::from_secs(8), listener.accept())
+        .await
+        .expect("released worker slot did not recover")
+        .expect("accept replacement parent");
+    accept_rvs_parent(&mut replacement, &[0x9a, 0x06, 0x01, 0xe4])
+        .await
+        .unwrap();
+    supervisor.shutdown().await;
+    assert_parent_closed(&mut replacement).await;
+}
+
+#[tokio::test]
+async fn failed_replacement_registration_preserves_occupied_draining_child() {
+    let (echo_addr, echo_task) = spawn_echo_server().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let router = RuntimeRouter::new(
+        None,
+        outbound_manager_with_freedom(),
+        DnsEngine::shared(),
+        false,
+        None,
+    )
+    .unwrap();
+    let mut supervisor = super::spawn_reverse_bridge_with_test_cap(
+        "bridge-failed-replacement-preserves-child".to_string(),
+        bridge_dial(port, "bridge-failed-replacement-preserves-child"),
+        router,
+        crate::outbound::OutboundConnectRuntime::shared(),
+        2,
+    );
+
+    let (mut original_parent, _) = listener.accept().await.unwrap();
+    accept_rvs_parent(&mut original_parent, &[0x9a, 0x06, 0x01, 0xd1])
+        .await
+        .unwrap();
+    supervisor.wait_ready().await.unwrap();
+    let destination = VlessDestination::Ip("127.0.0.1".parse().unwrap(), echo_addr.port());
+    for id in 2..18u16 {
+        let payload = format!("kept-child-{id}");
+        original_parent
+            .write_all(&crate::mux::encode_mux_new_tcp(
+                id,
+                &destination,
+                payload.as_bytes(),
+            ))
+            .await
+            .unwrap();
+        assert_mux_payload(&mut original_parent, id, payload.as_bytes()).await;
+    }
+    let before_scale = supervisor.test_monitor_tick_count();
+    supervisor.wait_for_monitor_tick_after(before_scale).await;
+
+    let (mut empty_parent, _) = tokio::time::timeout(Duration::from_secs(8), listener.accept())
+        .await
+        .expect("load must register a second parent")
+        .unwrap();
+    accept_rvs_parent(&mut empty_parent, &[0x9a, 0x06, 0x01, 0xd2])
+        .await
+        .unwrap();
+    for (parent, random) in [(&mut original_parent, 0xd3), (&mut empty_parent, 0xd4)] {
+        parent
+            .write_all(
+                &crate::mux::encode_mux_keep_data(1, &[0x08, 0x01, 0x9a, 0x06, 0x01, random])
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        parent
+            .write_all(&crate::mux::encode_mux_end(1))
+            .await
+            .unwrap();
+    }
+    assert_parent_closed(&mut empty_parent).await;
+
+    let (mut failed_replacement, _) =
+        tokio::time::timeout(Duration::from_secs(8), listener.accept())
+            .await
+            .expect("replacement registration attempt did not start")
+            .unwrap();
+    reject_rvs_parent(&mut failed_replacement).await.unwrap();
+    assert_parent_closed(&mut failed_replacement).await;
+    for id in 2..18u16 {
+        let payload = format!("healthy-during-failed-replacement-{id}");
+        original_parent
+            .write_all(&crate::mux::encode_mux_keep_data(id, payload.as_bytes()).unwrap())
+            .await
+            .unwrap();
+        assert_mux_payload(&mut original_parent, id, payload.as_bytes()).await;
+    }
+
+    let (mut recovered_parent, _) = tokio::time::timeout(Duration::from_secs(8), listener.accept())
+        .await
+        .expect("bounded retry did not recover after failed registration")
+        .unwrap();
+    accept_rvs_parent(&mut recovered_parent, &[0x9a, 0x06, 0x01, 0xd5])
+        .await
+        .unwrap();
+    recovered_parent
+        .write_all(&crate::mux::encode_mux_new_tcp(
+            2,
+            &destination,
+            b"recovered-replacement-payload",
+        ))
+        .await
+        .unwrap();
+    assert_mux_payload(&mut recovered_parent, 2, b"recovered-replacement-payload").await;
+    for id in 2..18u16 {
+        let payload = format!("healthy-after-recovery-{id}");
+        original_parent
+            .write_all(&crate::mux::encode_mux_keep_data(id, payload.as_bytes()).unwrap())
+            .await
+            .unwrap();
+        assert_mux_payload(&mut original_parent, id, payload.as_bytes()).await;
+    }
+
+    supervisor.shutdown().await;
+    assert_parent_closed(&mut original_parent).await;
+    assert_parent_closed(&mut recovered_parent).await;
+    echo_task.abort();
+    let _ = echo_task.await;
+}
+
+#[tokio::test]
+async fn drain_then_parent_eof_reconnects_without_leaking_old_worker() {
+    let (echo_addr, echo_task) = spawn_echo_server().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let router = RuntimeRouter::new(
+        None,
+        outbound_manager_with_freedom(),
+        DnsEngine::shared(),
+        false,
+        None,
+    )
+    .unwrap();
+    let mut supervisor = spawn_reverse_bridge(
+        "bridge-drain-and-eof".to_string(),
+        bridge_dial(port, "bridge-drain-and-eof"),
+        router,
+        crate::outbound::OutboundConnectRuntime::shared(),
+    );
+    let (mut original_parent, _) = listener.accept().await.unwrap();
+    accept_rvs_parent(&mut original_parent, &[0x9a, 0x06, 0x01, 0xd6])
+        .await
+        .unwrap();
+    supervisor.wait_ready().await.unwrap();
+
+    let destination = VlessDestination::Ip("127.0.0.1".parse().unwrap(), echo_addr.port());
+    original_parent
+        .write_all(&crate::mux::encode_mux_new_tcp(
+            2,
+            &destination,
+            b"before-parent-eof",
+        ))
+        .await
+        .unwrap();
+    assert_mux_payload(&mut original_parent, 2, b"before-parent-eof").await;
+    original_parent
+        .write_all(
+            &crate::mux::encode_mux_keep_data(1, &[0x08, 0x01, 0x9a, 0x06, 0x01, 0xd7]).unwrap(),
+        )
+        .await
+        .unwrap();
+    original_parent
+        .write_all(&crate::mux::encode_mux_end(1))
+        .await
+        .unwrap();
+    original_parent.shutdown().await.unwrap();
+
+    let (mut replacement_parent, _) =
+        tokio::time::timeout(Duration::from_secs(8), listener.accept())
+            .await
+            .expect("DRAIN followed by parent EOF must trigger reconnect")
+            .unwrap();
+    accept_rvs_parent(&mut replacement_parent, &[0x9a, 0x06, 0x01, 0xd8])
+        .await
+        .unwrap();
+    replacement_parent
+        .write_all(&crate::mux::encode_mux_new_tcp(
+            2,
+            &destination,
+            b"replacement-after-parent-eof",
+        ))
+        .await
+        .unwrap();
+    assert_mux_payload(&mut replacement_parent, 2, b"replacement-after-parent-eof").await;
+    assert_parent_closed(&mut original_parent).await;
+
+    supervisor.shutdown().await;
     assert_parent_closed(&mut replacement_parent).await;
+    echo_task.abort();
+    let _ = echo_task.await;
+}
+
+#[tokio::test]
+async fn bridge_admission_owns_child_before_active_metric_publication() {
+    let (echo_addr, echo_task) = spawn_echo_server().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let outbounds = outbound_manager_with_freedom();
+    let router = RuntimeRouter::new(None, outbounds, DnsEngine::shared(), false, None).unwrap();
+    let mut supervisor = super::spawn_reverse_bridge_with_test_cap(
+        "bridge-admission-retirement-order".to_string(),
+        bridge_dial(port, "bridge-admission-retirement-order"),
+        router,
+        crate::outbound::OutboundConnectRuntime::shared(),
+        1,
+    );
+
+    let (mut parent, _) = listener.accept().await.expect("initial bridge dial");
+    accept_rvs_parent(&mut parent, &[0x9a, 0x06, 0x01, 0xc1])
+        .await
+        .unwrap();
+    supervisor.wait_ready().await.unwrap();
+    let metrics = supervisor
+        .test_metrics
+        .lock()
+        .unwrap()
+        .first()
+        .cloned()
+        .expect("owned parent metrics");
+
+    // End the control child so the observational active metric is exactly zero.
+    parent
+        .write_all(
+            &crate::mux::encode_mux_keep_data(1, &[0x08, 0x01, 0x9a, 0x06, 0x01, 0xc2]).unwrap(),
+        )
+        .await
+        .unwrap();
+    parent
+        .write_all(&crate::mux::encode_mux_end(1))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while metrics.active_connections() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("control End should publish zero observational connections");
+
+    let admitted = Arc::new(tokio::sync::Barrier::new(2));
+    let resume_metrics = Arc::new(tokio::sync::Barrier::new(2));
+    metrics.install_admission_metric_barrier(Arc::clone(&admitted), Arc::clone(&resume_metrics));
+    let payload = b"admitted-before-metric-publication";
+    let destination = VlessDestination::Ip("127.0.0.1".parse().unwrap(), echo_addr.port());
+    parent
+        .write_all(&crate::mux::encode_mux_new_tcp(2, &destination, payload))
+        .await
+        .unwrap();
+
+    // The Mux owner has inserted the child but is paused before publishing the
+    // observational metric. Retirement must consult the admission owner state.
+    admitted.wait().await;
+    assert_eq!(metrics.active_connections(), 0);
+    assert_eq!(metrics.application_child_count(), 1);
+    assert!(!metrics.request_empty_parent_retirement());
+    resume_metrics.wait().await;
+
+    assert_mux_payload(&mut parent, 2, payload).await;
+    parent
+        .write_all(
+            &crate::mux::encode_mux_keep_data(2, b"still-usable-after-retirement-check").unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_mux_payload(&mut parent, 2, b"still-usable-after-retirement-check").await;
+
+    supervisor.shutdown().await;
+    assert_parent_closed(&mut parent).await;
     echo_task.abort();
     let _ = echo_task.await;
 }
@@ -548,6 +1229,149 @@ async fn bridge_supervisor_reconnects_after_unexpected_parent_eof() {
         .unwrap();
     supervisor.shutdown().await;
     assert_eq!(server.await.unwrap(), 2);
+}
+
+#[tokio::test]
+async fn saturated_pool_shutdown_joins_all_occupied_draining_parents() {
+    let (echo_addr, echo_task) = spawn_echo_server().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let outbounds = outbound_manager_with_freedom();
+    let router = RuntimeRouter::new(None, outbounds, DnsEngine::shared(), false, None).unwrap();
+    let mut supervisor = super::spawn_reverse_bridge_with_test_cap(
+        "saturated-pool-shutdown".to_string(),
+        bridge_dial(port, "saturated-pool-shutdown"),
+        router,
+        crate::outbound::OutboundConnectRuntime::shared(),
+        2,
+    );
+
+    let (mut first_parent, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+        .await
+        .expect("initial parent dial timeout")
+        .expect("accept initial parent");
+    accept_rvs_parent(&mut first_parent, &[0x9a, 0x06, 0x01, 0xd1])
+        .await
+        .unwrap();
+    supervisor.wait_ready().await.unwrap();
+    let metrics = Arc::clone(&supervisor.test_metrics);
+    let first_metrics = metrics.lock().unwrap()[0].clone();
+    let destination = VlessDestination::Ip("127.0.0.1".parse().unwrap(), echo_addr.port());
+
+    first_parent
+        .write_all(&crate::mux::encode_mux_new_tcp(
+            2,
+            &destination,
+            b"first-child-before-full-pool-drain",
+        ))
+        .await
+        .unwrap();
+    assert_mux_payload(&mut first_parent, 2, b"first-child-before-full-pool-drain").await;
+    first_parent
+        .write_all(
+            &crate::mux::encode_mux_keep_data(1, &[0x08, 0x01, 0x9a, 0x06, 0x01, 0xd2]).unwrap(),
+        )
+        .await
+        .unwrap();
+    first_parent
+        .write_all(&crate::mux::encode_mux_end(1))
+        .await
+        .unwrap();
+
+    let before_replacement = supervisor.test_monitor_tick_count();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while first_metrics.state() != crate::vless::reverse::ControlState::Drain {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("first parent must enter DRAIN");
+    supervisor
+        .wait_for_monitor_tick_after(before_replacement)
+        .await;
+
+    let (mut second_parent, _) = tokio::time::timeout(Duration::from_secs(8), listener.accept())
+        .await
+        .expect("DRAIN did not schedule the second owned parent")
+        .expect("accept second parent");
+    accept_rvs_parent(&mut second_parent, &[0x9a, 0x06, 0x01, 0xd3])
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let workers = metrics.lock().unwrap().clone();
+            if workers.len() >= 2
+                && workers[1].control_opened()
+                && workers[1].state() == crate::vless::reverse::ControlState::Active
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("second parent must be an owned ACTIVE worker");
+
+    second_parent
+        .write_all(&crate::mux::encode_mux_new_tcp(
+            2,
+            &destination,
+            b"second-child-before-saturated-drain",
+        ))
+        .await
+        .unwrap();
+    assert_mux_payload(
+        &mut second_parent,
+        2,
+        b"second-child-before-saturated-drain",
+    )
+    .await;
+    second_parent
+        .write_all(
+            &crate::mux::encode_mux_keep_data(1, &[0x08, 0x01, 0x9a, 0x06, 0x01, 0xd4]).unwrap(),
+        )
+        .await
+        .unwrap();
+    second_parent
+        .write_all(&crate::mux::encode_mux_end(1))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let workers = metrics.lock().unwrap().clone();
+            if workers.len() >= 2
+                && workers[1].state() == crate::vless::reverse::ControlState::Drain
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("second parent must enter DRAIN");
+
+    for _ in 0..2 {
+        let before_monitor = supervisor.test_monitor_tick_count();
+        supervisor.wait_for_monitor_tick_after(before_monitor).await;
+    }
+    first_parent
+        .write_all(&crate::mux::encode_mux_keep_data(2, b"first-child-before-shutdown").unwrap())
+        .await
+        .unwrap();
+    assert_mux_payload(&mut first_parent, 2, b"first-child-before-shutdown").await;
+    second_parent
+        .write_all(&crate::mux::encode_mux_keep_data(2, b"second-child-before-shutdown").unwrap())
+        .await
+        .unwrap();
+    assert_mux_payload(&mut second_parent, 2, b"second-child-before-shutdown").await;
+
+    // Both worker slots are occupied by draining parents with healthy children.
+    // Explicit supervisor shutdown must still join and close every owner.
+    supervisor.shutdown().await;
+    assert_parent_closed(&mut first_parent).await;
+    assert_parent_closed(&mut second_parent).await;
+    echo_task.abort();
+    let _ = echo_task.await;
 }
 
 #[tokio::test]

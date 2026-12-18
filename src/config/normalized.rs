@@ -34,6 +34,7 @@ pub struct NormalizedConfig {
 #[allow(clippy::large_enum_variant)]
 pub enum NormalizedInbound {
     VlessReality(VlessRealityInbound),
+    VlessPlain(VlessRealityInbound),
     Api(ApiInbound),
     Unsupported(UnsupportedInbound),
 }
@@ -222,17 +223,22 @@ fn normalize_inbound(
             .trim();
         let is_xhttp =
             eq_ignore_ascii_case(network, "xhttp") || eq_ignore_ascii_case(network, "splithttp");
+        if !is_xhttp
+            && !eq_ignore_ascii_case(security, "tls")
+            && !eq_ignore_ascii_case(security, "reality")
+            && stream.is_some()
+            && (eq_ignore_ascii_case(network, "tcp") || eq_ignore_ascii_case(network, "raw"))
+        {
+            return Ok(NormalizedInbound::VlessPlain(
+                normalize_vless_plain_tcp_inbound(inbound)?,
+            ));
+        }
         let reason = if is_xhttp {
             "VLESS XHTTP requires REALITY security with realitySettings; standalone plaintext or TLS-only XHTTP is unsupported"
         } else if eq_ignore_ascii_case(security, "tls") {
             "TLS-only VLESS inbound transport is not supported"
         } else if eq_ignore_ascii_case(security, "reality") {
             "VLESS REALITY inbound requires realitySettings"
-        } else if stream.is_none()
-            || eq_ignore_ascii_case(network, "tcp")
-            || eq_ignore_ascii_case(network, "raw")
-        {
-            "plain VLESS raw/TCP is supported through HandlerService dynamic configuration, not startup JSON"
         } else {
             "unsupported VLESS startup transport/security combination"
         };

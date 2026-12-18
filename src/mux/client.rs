@@ -131,6 +131,10 @@ impl Drop for MuxClientUdpSession {
 }
 
 impl MuxClientStream {
+    pub(crate) fn session_id(&self) -> u16 {
+        self.session_id
+    }
+
     fn new(
         session_id: u16,
         uplink_tx: mpsc::Sender<Bytes>,

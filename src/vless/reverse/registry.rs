@@ -1,10 +1,11 @@
 //! Reverse endpoint registry and worker selection.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::io::{AsyncRead, AsyncWrite};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::mux::MuxClientStream;
 use crate::runtime::{OutboundProtocol, RuntimeOutboundManager};
@@ -32,6 +33,7 @@ struct ReverseEndpointInner {
     tag: String,
     generation: u64,
     workers: Mutex<Vec<Arc<PortalWorker>>>,
+    next_parent_id: AtomicU64,
 }
 
 /// One dynamically exposed reverse route target (outbound tag).
@@ -47,6 +49,7 @@ impl ReverseEndpoint {
                 tag: tag.into(),
                 generation,
                 workers: Mutex::new(Vec::new()),
+                next_parent_id: AtomicU64::new(1),
             }),
         }
     }
@@ -78,6 +81,14 @@ impl ReverseEndpoint {
                 format!("reverse worker pool full for tag {}", self.inner.tag),
             ));
         }
+        let parent_id = self.inner.next_parent_id.fetch_add(1, Ordering::Relaxed);
+        worker.set_parent_id(parent_id);
+        info!(
+            parent_id,
+            reverse_tag = %self.inner.tag,
+            control_state = "ACTIVE",
+            "Reverse portal parent registration committed"
+        );
         workers.push(worker);
         Ok(())
     }
@@ -173,6 +184,11 @@ impl ReverseRegistration {
 
 impl Drop for ReverseRegistration {
     fn drop(&mut self) {
+        info!(
+            parent_id = self.portal.parent_id(),
+            reverse_tag = %self.endpoint.tag(),
+            "Reverse portal parent registration closed"
+        );
         // Pointer identity keeps an old registration from deleting a later
         // worker or a worker installed into a replacement endpoint.
         self.endpoint.remove_worker(&self.client);
@@ -360,7 +376,14 @@ impl ReverseRegistry {
                 break;
             };
             match worker.client().open_tcp(destination, initial_payload).await {
-                Ok(stream) => return Ok(stream),
+                Ok(stream) => {
+                    info!(
+                        parent_id = worker.parent_id(),
+                        mux_id = stream.session_id(),
+                        "Reverse portal selected parent for application child"
+                    );
+                    return Ok(stream);
+                }
                 Err(err) if err.kind() == std::io::ErrorKind::ResourceBusy => continue,
                 Err(err) => return Err(err),
             }
